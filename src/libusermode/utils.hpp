@@ -105,6 +105,7 @@
 #pragma once
 
 #include <cstdint>
+#include <libdrakvuf/libdrakvuf.h>
 #include <string>
 #include <sstream>
 #include <vector>
@@ -116,6 +117,28 @@ enum target_hook_type
 {
     HOOK_BY_NAME,
     HOOK_BY_OFFSET
+};
+
+// Where a hooked function's arguments are. A hook list says so for the
+// functions that do not follow the platform's C convention.
+enum class argument_abi
+{
+    PLATFORM,
+    // Go's register convention ("goabi"): amd64 since Go 1.17. Integer words
+    // in RAX, RBX, RCX, RDI, RSI, R8, R9, R10, R11, then the stack. A string
+    // is two words (pointer, length), a slice three, an interface two.
+    GO_REGISTERS,
+    // Go's stack convention ("goabi0"): every argument on the stack above the
+    // return address, a word each. All of Go before 1.17, all of 32-bit Go,
+    // and the functions written in assembly to this day.
+    GO_STACK,
+    // The CLR's managed convention ("clrcall"). On x64 it is the platform's.
+    // On x86 the first two arguments are in ECX and EDX and the others are
+    // pushed left to right, so the LAST is nearest the return address: where
+    // one is depends on how many there are. Exact when every argument is a
+    // word; a list's writer leaves out the arguments of a method with a
+    // 64-bit, floating point or by-value struct argument.
+    CLR,
 };
 
 struct HookActions
@@ -152,6 +175,14 @@ struct plugin_target_config_entry_t
     std::string clsid;
     uint64_t offset;
     bool no_retval{false};
+    argument_abi abi{argument_abi::PLATFORM};
+    // "when:<hex>": the bytes the function starts with, -1 for one that may
+    // be anything ("??"). The hook is placed once they are at its address
+    // and not before. For code that is not in the file: what a packer
+    // unpacks in place, found in a first run's memory (sandboxd/stagehints.py).
+    // Until it is there the address holds something else, which may be
+    // running, and a breakpoint inside another instruction corrupts it.
+    std::vector<int16_t> expect;
     HookActions actions;
     std::vector<std::unique_ptr<ArgumentPrinter>> argument_printers;
 
@@ -169,3 +200,45 @@ struct plugin_target_config_entry_t
 };
 
 plugin_target_config_entry_t parse_entry(std::stringstream& ss, PrinterConfig& config);
+
+// The longest "when:" pattern
+static constexpr size_t HOOK_EXPECT_MAX = 32;
+
+// Whether the `size` bytes read from where a "when:" hook goes are the code it
+// waits for. Fewer bytes than the pattern (the rest is on a page not read)
+// are compared as far as they go; none is no match.
+bool hook_code_matches(const std::vector<int16_t>& expect, const uint8_t* bytes, size_t size);
+
+// The same, reading `va` of the address space `dtb`: false when any of it is
+// not resident.
+bool hook_code_present(drakvuf_t drakvuf, const std::vector<int16_t>& expect, addr_t dtb, addr_t va);
+
+/*
+ * The lines a hook list has gained since it was loaded. A list written for
+ * one job grows while the trace runs: what the sample drops and then runs is
+ * read on the host as it is written, and its functions are added at the end
+ * (sandboxd/stagehooks.py). Lines are only ever added after what was there,
+ * so what was read stays read, whether the file was appended to or replaced.
+ */
+class hook_list_tail
+{
+public:
+    // The list as it is now counts as read. No path: nothing ever comes.
+    void start(const char* list_path);
+
+    // The complete lines added since the last call, comments and empty ones
+    // left out. Looks at the file at most every few hundred milliseconds,
+    // being called from callbacks that stall the guest.
+    std::vector<std::string> new_lines();
+
+private:
+    std::string path;
+    uint64_t consumed = 0;
+    int64_t last_look_ms = 0;
+};
+
+// Argument `number` (from 1) of the function a breakpoint at its entry was
+// hit in, read the way `abi` has it. `total`: how many the function takes,
+// which the CLR's x86 convention needs.
+uint64_t read_hook_argument(drakvuf_t drakvuf, drakvuf_trap_info_t* info, argument_abi abi, int number,
+    int total = 0);

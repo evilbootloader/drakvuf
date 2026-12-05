@@ -129,16 +129,86 @@
 #include <libvmi/peparse.h>
 #include <libdrakvuf/libdrakvuf.h>
 #include <assert.h>
+#include <algorithm>
 
 #include "userhook.hpp"
 #include "utils.hpp"
 #include "uh-private.hpp"
+#include "plugins/helpers/trap_owner_scope.h"
 
 static bool g_injection_mode_enabled = false;
+
+void drakvuf_userhook_lists_changed(drakvuf_t drakvuf)
+{
+    userhook::get_instance(drakvuf).lists_generation++;
+}
 
 void userhooks_set_injection_mode(bool enable)
 {
     g_injection_mode_enabled = enable;
+}
+
+static std::vector<std::string> g_target_processes;
+
+void userhooks_set_target_processes(const std::vector<std::string>& names)
+{
+    g_target_processes = names;
+}
+
+static bool is_target_image_name(const char* path)
+{
+    if (!path)
+        return false;
+
+    // proc_data.name may hold the full path
+    const char* base = path;
+    for (const char* c = path; *c; c++)
+        if (*c == 0x5c || *c == 0x2f)
+            base = c + 1;
+
+    return std::any_of(g_target_processes.begin(), g_target_processes.end(),
+            [base](const std::string& name)
+    {
+        return !g_ascii_strcasecmp(base, name.c_str());
+    });
+}
+
+bool userhook::is_target_process(drakvuf_t drakvuf, const proc_data_t& proc_data)
+{
+    if (g_target_processes.empty())
+        return true;
+
+    // Keyed by ppid as well so that a reused pid is evaluated again.
+    const std::pair<vmi_pid_t, vmi_pid_t> key{proc_data.pid, proc_data.ppid};
+    if (target_procs.count(key))
+        return true;
+    if (not_target_procs.count(key))
+        return false;
+
+    // The process is selected if it, or any of its ancestors, has one of the
+    // target image names. Ancestors are looked up in the live process list since they
+    // may have been running before we attached.
+    constexpr int max_depth = 32;
+    bool found = is_target_image_name(proc_data.name);
+    vmi_pid_t ppid = proc_data.ppid;
+
+    for (int depth = 0; !found && depth < max_depth && ppid > 0; depth++)
+    {
+        addr_t eprocess = 0;
+        vmi_pid_t next_ppid = 0;
+        if (!drakvuf_find_process(drakvuf, ppid, nullptr, &eprocess) ||
+            !drakvuf_get_process_ppid(drakvuf, eprocess, &next_ppid))
+            break;
+
+        char* name = drakvuf_get_process_name(drakvuf, eprocess, true);
+        found = is_target_image_name(name);
+        g_free(name);
+
+        ppid = next_ppid;
+    }
+
+    (found ? target_procs : not_target_procs).insert(key);
+    return found;
 }
 
 userhook& userhook::get_instance(drakvuf_t drakvuf)
@@ -149,6 +219,14 @@ userhook& userhook::get_instance(drakvuf_t drakvuf)
 
 static void wrap_delete(drakvuf_trap_t* trap)
 {
+    g_slice_free(drakvuf_trap_t, trap);
+}
+
+// The data of a shared breakpoint is freed with it: removing it defers the free
+// until no vCPU thread runs its callback any more
+static void free_shared_trap(drakvuf_trap_t* trap)
+{
+    delete static_cast<userhook::shared_hook*>(trap->data);
     g_slice_free(drakvuf_trap_t, trap);
 }
 
@@ -312,12 +390,26 @@ bool make_trap(vmi_instance_t vmi, drakvuf_t drakvuf, addr_t process_dtb, hook_t
 
     // during CoW we need to find all traps placed on the same physical page
     // that's why we'll manually resolve vaddr and store paddr under trap->breakpoint.addr
-    addr_t pa;
+    page_info_t page = {};
 
-    if (vmi_pagetable_lookup(vmi, process_dtb, exec_func, &pa) != VMI_SUCCESS)
+    if (vmi_pagetable_lookup_extended(vmi, process_dtb, exec_func, &page) != VMI_SUCCESS)
     {
         PRINT_DEBUG("[USERHOOK] Failed to lookup paddr in make_trap\n");
         return false;
+    }
+    addr_t pa = page.paddr;
+
+    // An export that is data, such as msvcrt's _pgmptr, is never called. Its breakpoint
+    // would only copy the page again on every write to it, with the VM paused.
+    if (vmi_get_page_mode(vmi, 0) == VMI_PM_IA32E)
+    {
+        const auto& entries = page.x86_ia32e;
+        addr_t levels = entries.pml4e_value | entries.pdpte_value | entries.pgd_value | entries.pte_value;
+        if (VMI_GET_BIT(levels, 63))
+        {
+            PRINT_DEBUG("[USERHOOK] %s is not in executable memory, not hooked\n", target->target_name.c_str());
+            return false;
+        }
     }
 
     drakvuf_trap_t* trap = g_slice_new0(drakvuf_trap_t);
@@ -339,6 +431,211 @@ bool make_trap(vmi_instance_t vmi, drakvuf_t drakvuf, addr_t process_dtb, hook_t
     PRINT_DEBUG("[USERHOOK] Failed to add trap :(\n");
     g_slice_free(drakvuf_trap_t, trap);
     return false;
+}
+
+static userhook::image_key_t image_key(const dll_t& dll)
+{
+    return { dll.v.mmvad.prototype_pte, dll.v.real_dll_base };
+}
+
+// The plugins and hook lists that fill a dll_t are the same in every process, but a
+// plugin may hook in some processes only
+static bool same_targets(const dll_t& a, const dll_t& b)
+{
+    if (a.targets.size() != b.targets.size())
+        return false;
+
+    for (size_t i = 0; i < a.targets.size(); i++)
+    {
+        const auto& x = a.targets[i];
+        const auto& y = b.targets[i];
+        if (x.target_name != y.target_name || x.callback != y.callback || x.plugin != y.plugin)
+            return false;
+    }
+    return true;
+}
+
+// A shared breakpoint: calls the target of the process that hit it
+static event_response_t shared_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto hook = static_cast<const userhook::shared_hook*>(info->trap->data);
+    auto& plugin = userhook::get_instance(drakvuf);
+
+    // The target stays while the callback runs without the lock: it is the calling
+    // thread's process's, which is not cleaned up while the thread waits here
+    hook_target_entry_t* target = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> lock(plugin.dlls_mtx);
+        auto it = plugin.loaded_dlls.find(get_proc_data(drakvuf, info).pid);
+        if (it == plugin.loaded_dlls.end())
+            return VMI_EVENT_RESPONSE_NONE;
+
+        for (auto& dll : it->second)
+        {
+            if (!dll.shares_image || image_key(dll) != hook->image)
+                continue;
+
+            // After a copy-on-write of the page the process has its own breakpoint
+            if (dll.targets[hook->slot].shared)
+                target = &dll.targets[hook->slot];
+            break;
+        }
+    }
+
+    // A process whose DLLs were not seen being loaded, not hooked before either
+    if (!target)
+        return VMI_EVENT_RESPONSE_NONE;
+
+    drakvuf_trap_t trap = *info->trap;
+    trap.data = target;
+    drakvuf_trap_info_t target_info = *info;
+    target_info.trap = &trap;
+    return target->callback(drakvuf, &target_info);
+}
+
+// The first process sharing an image whose processes are hooked
+static const dll_t* image_model(userhook* plugin, const userhook::image_key_t& key)
+{
+    for (const auto& [pid, dlls] : plugin->loaded_dlls)
+        for (const auto& dll : dlls)
+            if (dll.shares_image && image_key(dll) == key)
+                return &dll;
+    return nullptr;
+}
+
+static void notify_hooked(drakvuf_t drakvuf, userhook* plugin, dll_t* dll_meta)
+{
+    std::vector<hook_target_view_t> targets;
+
+    for (const auto& target : dll_meta->targets)
+    {
+        targets.emplace_back(target.target_name, target.offset, target.state);
+    }
+
+    for (const auto& reg : plugin->plugins)
+    {
+        reg.post_cb(drakvuf, (const dll_view_t*)dll_meta, targets, reg.extra);
+    }
+}
+
+/*
+ * A process done hooking a DLL: its breakpoints become the image's, or, when another
+ * process got there first, its breakpoints are replaced by the image's
+ */
+static void share_image(drakvuf_t drakvuf, userhook* plugin, dll_t* dll_meta)
+{
+    if (!dll_meta->v.mmvad.prototype_pte)
+        return;
+
+    auto key = image_key(*dll_meta);
+    auto it = plugin->shared_images.find(key);
+    if (it == plugin->shared_images.end())
+    {
+        auto& image = plugin->shared_images[key];
+        for (size_t i = 0; i < dll_meta->targets.size(); i++)
+        {
+            auto& target = dll_meta->targets[i];
+            if (target.state != HOOK_OK)
+                continue;
+
+            auto hook = std::make_unique<userhook::shared_hook>(userhook::shared_hook{ key, i, target.trap, target.offset, target.target_name });
+            target.trap->name = hook->name.c_str();
+            target.trap->cb = shared_hook_cb;
+            target.trap->data = hook.get();
+            target.trap->mt_safe = target.mt_safe;
+            target.shared = true;
+            image.hooks.push_back(std::move(hook));
+        }
+        image.processes = 1;
+        dll_meta->shares_image = true;
+        PRINT_DEBUG("[USERHOOK] Shared image 0x%lx at 0x%lx: %zu hooks\n", key.first, key.second, image.hooks.size());
+        return;
+    }
+
+    auto model = image_model(plugin, key);
+    if (!model || !same_targets(*model, *dll_meta))
+    {
+        PRINT_DEBUG("[USERHOOK] Shared image 0x%lx at 0x%lx: other targets, %zu here and %zu there\n",
+            key.first, key.second, dll_meta->targets.size(), model ? model->targets.size() : 0);
+        return;
+    }
+    PRINT_DEBUG("[USERHOOK] Shared image 0x%lx at 0x%lx: joined after hooking\n", key.first, key.second);
+
+    for (const auto& hook : it->second.hooks)
+    {
+        auto& target = dll_meta->targets[hook->slot];
+        if (target.state == HOOK_OK && target.trap)
+            drakvuf_remove_trap(drakvuf, target.trap, wrap_delete);
+        target.trap = hook->trap;
+        target.state = HOOK_OK;
+        target.shared = true;
+    }
+    it->second.processes++;
+    dll_meta->shares_image = true;
+}
+
+/*
+ * A process maps an image that is hooked already: its targets use the image's
+ * breakpoints, without hooking anything. The targets that failed to hook in the
+ * first process fail here too.
+ */
+static bool join_shared_image(drakvuf_t drakvuf, userhook* plugin, dll_t* dll_meta, vmi_pid_t pid)
+{
+    auto key = image_key(*dll_meta);
+    auto it = plugin->shared_images.find(key);
+    if (!dll_meta->v.mmvad.prototype_pte || it == plugin->shared_images.end())
+        return false;
+
+    auto model = image_model(plugin, key);
+    if (!model || !same_targets(*model, *dll_meta))
+    {
+        PRINT_DEBUG("[USERHOOK] Shared image 0x%lx at 0x%lx: other targets, %zu here and %zu there\n",
+            key.first, key.second, dll_meta->targets.size(), model ? model->targets.size() : 0);
+        return false;
+    }
+
+    for (size_t i = 0; i < dll_meta->targets.size(); i++)
+    {
+        auto& target = dll_meta->targets[i];
+        // Unpacked code is on pages of this process's own: not the image's
+        // to share, and waited for here as it was there
+        target.state = target.expect.empty() ? HOOK_FAILED : HOOK_WAITING;
+        dll_meta->has_waiting = dll_meta->has_waiting || !target.expect.empty();
+        target.pid = pid;
+        target.offset = model->targets[i].offset;
+        target.target_addr = model->targets[i].target_addr;
+    }
+
+    for (const auto& hook : it->second.hooks)
+    {
+        auto& target = dll_meta->targets[hook->slot];
+        target.pid = pid;
+        target.trap = hook->trap;
+        target.state = HOOK_OK;
+        target.shared = true;
+    }
+    it->second.processes++;
+    dll_meta->shares_image = true;
+    dll_meta->v.is_hooked = true;
+
+    PRINT_DEBUG("[USERHOOK] pid %d: DLL at 0x%lx shares the hooks of its image\n", pid, dll_meta->v.real_dll_base);
+    notify_hooked(drakvuf, plugin, dll_meta);
+    return true;
+}
+
+// A process sharing the image is gone: the image's breakpoints go with the last one
+static void release_shared_image(drakvuf_t drakvuf, userhook* plugin, const userhook::image_key_t& key)
+{
+    auto it = plugin->shared_images.find(key);
+    if (it == plugin->shared_images.end() || --it->second.processes)
+        return;
+
+    for (auto& hook : it->second.hooks)
+    {
+        auto data = hook.release();
+        drakvuf_remove_trap(drakvuf, data->trap, free_shared_trap);
+    }
+    plugin->shared_images.erase(it);
 }
 
 bool is_pagetable_loaded(vmi_instance_t vmi, addr_t vaddr, addr_t process_dtb)
@@ -378,6 +675,22 @@ void resolve_dll_targets(vmi_instance_t vmi, dll_t* dll_meta, addr_t process_dtb
     }
 }
 
+// Whether the code a "when:" target waits for is at its address
+static bool code_is_there(vmi_instance_t vmi, addr_t process_dtb, const hook_target_entry_t& target)
+{
+    uint8_t bytes[HOOK_EXPECT_MAX];
+    if (target.expect.size() > sizeof(bytes))
+        return false;
+
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = process_dtb,
+        .addr = target.target_addr
+    );
+    return VMI_SUCCESS == vmi_read(vmi, &ctx, target.expect.size(), bytes, nullptr)
+        && hook_code_matches(target.expect, bytes, target.expect.size());
+}
+
 void trap_loaded_dll_targets(drakvuf_t drakvuf, dll_t* dll_meta, addr_t process_dtb, const proc_data_t& proc_data)
 {
     auto vmi = vmi_lock_guard(drakvuf);
@@ -387,6 +700,16 @@ void trap_loaded_dll_targets(drakvuf_t drakvuf, dll_t* dll_meta, addr_t process_
         if (target.state == HOOK_FIRST_TRY || target.state == HOOK_PAGEFAULT_RETRY)
         {
             addr_t exec_func = target.target_addr;
+
+            // Code that is unpacked later: no page is asked for and nothing
+            // is placed until the code is there (place_waiting_targets)
+            if (!target.expect.empty() && !code_is_there(vmi, process_dtb, target))
+            {
+                target.pid = proc_data.pid;
+                target.state = HOOK_WAITING;
+                dll_meta->has_waiting = true;
+                continue;
+            }
 
             if (is_pagetable_loaded(vmi, exec_func, process_dtb))
             {
@@ -414,6 +737,9 @@ void trap_loaded_dll_targets(drakvuf_t drakvuf, dll_t* dll_meta, addr_t process_
 
 static event_response_t perform_hooking(drakvuf_t drakvuf, drakvuf_trap_info* info, userhook* plugin, dll_t* dll_meta)
 {
+    if (!plugin->is_target_process(drakvuf, get_proc_data(drakvuf, info)))
+        return VMI_EVENT_RESPONSE_NONE;
+
     bool was_hooked = dll_meta->v.is_hooked;
 
     event_response_t ret;
@@ -424,17 +750,8 @@ static event_response_t perform_hooking(drakvuf_t drakvuf, drakvuf_trap_info* in
 
     if (!was_hooked && dll_meta->v.is_hooked)
     {
-        std::vector<hook_target_view_t> targets;
-
-        for (const auto& target : dll_meta->targets)
-        {
-            targets.emplace_back(target.target_name, target.offset, target.state);
-        }
-
-        for (const auto& reg : plugin->plugins)
-        {
-            reg.post_cb(drakvuf, (const dll_view_t*)dll_meta, targets, reg.extra);
-        }
+        share_image(drakvuf, plugin, dll_meta);
+        notify_hooked(drakvuf, plugin, dll_meta);
     }
 
     return ret;
@@ -463,60 +780,81 @@ static event_response_t hook_dll(drakvuf_t drakvuf, drakvuf_trap_info_t* info, a
         auto mmvad = get_module_mmvad(drakvuf, proc_data.base_addr, dll_base);
         if (mmvad)
             dll_meta = create_dll_meta(drakvuf, info, plugin, &*mmvad);
+        if (dll_meta && join_shared_image(drakvuf, plugin, dll_meta, proc_data.pid))
+            return VMI_EVENT_RESPONSE_NONE;
     }
 
     return dll_meta ? perform_hooking(drakvuf, info, plugin, dll_meta) : VMI_EVENT_RESPONSE_NONE;
+}
+
+namespace
+{
+struct ntdll_mmvad_visitor_ctx_t
+{
+    std::string name;
+    mmvad_info_t mmvad;
+};
+} // namespace
+
+static bool find_ntdll_mmvad_visitor(drakvuf_t drakvuf, mmvad_info_t* mmvad, void* callback_data)
+{
+    auto* vctx = reinterpret_cast<ntdll_mmvad_visitor_ctx_t*>(callback_data);
+
+    if (!mmvad->file_name_ptr)
+        return false;
+
+    if (drakvuf_mmvad_type(drakvuf, mmvad) != VAD_TYPE_DLL)
+        return false;
+
+    if (auto name = drakvuf_read_unicode(drakvuf, mmvad->file_name_ptr); !name.empty())
+    {
+        if (is_dll_name_matched(name, vctx->name))
+        {
+            vctx->mmvad = *mmvad;
+            return true;
+        }
+    }
+
+    return false;
 }
 
 static void try_hook_ntdll(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhook* plugin)
 {
     auto proc_data = get_proc_data(drakvuf, info);
 
+    // A bounded number of retries covers the race where ntdll.dll's VAD is
+    // not visible yet on the very first NtMapViewOfSection/
+    // NtProtectVirtualMemory call seen for a brand new process (see
+    // ntdll_lookup_retries in uh-private.hpp) instead of giving up on that
+    // process for good after a single failed lookup.
+    constexpr unsigned int max_ntdll_lookup_retries = 20;
+
     userhook::module_context_t* ctx = nullptr;
-    if (auto it = plugin->proc_ntdll.find(proc_data.pid); it != plugin->proc_ntdll.end())
+    auto it = plugin->proc_ntdll.find(proc_data.pid);
+    bool need_lookup = (it == plugin->proc_ntdll.end());
+    if (!need_lookup && !it->second.mmvad && it->second.ntdll_lookup_retries < max_ntdll_lookup_retries)
+        need_lookup = true;
+
+    if (!need_lookup)
     {
         ctx = &it->second;
     }
     else if (!plugin->is_stopping())
     {
-        struct visitor_context_t
+        ntdll_mmvad_visitor_ctx_t vctx{ "ntdll.dll", {} };
+        auto& entry = plugin->proc_ntdll[proc_data.pid];
+        if (drakvuf_traverse_mmvad(drakvuf, proc_data.base_addr, find_ntdll_mmvad_visitor, &vctx))
         {
-            std::string name;
-            mmvad_info_t mmvad;
-        };
-
-        auto visitor = [](drakvuf_t drakvuf, mmvad_info_t* mmvad, void* callback_data)
-        {
-            auto* vctx = reinterpret_cast<visitor_context_t*>(callback_data);
-
-            if (!mmvad->file_name_ptr)
-                return false;
-
-            if (drakvuf_mmvad_type(drakvuf, mmvad) != VAD_TYPE_DLL)
-                return false;
-
-            if (auto name = drakvuf_read_unicode(drakvuf, mmvad->file_name_ptr); !name.empty())
-            {
-                if (is_dll_name_matched(name, vctx->name))
-                {
-                    vctx->mmvad = *mmvad;
-                    return true;
-                }
-            }
-
-            return false;
-        };
-
-        visitor_context_t vctx{ "ntdll.dll", {} };
-        if (drakvuf_traverse_mmvad(drakvuf, proc_data.base_addr, visitor, &vctx))
-        {
-            ctx = &(plugin->proc_ntdll[proc_data.pid] = {vctx.mmvad, false});
+            entry.mmvad = vctx.mmvad;
         }
         else
         {
-            // add in map without mmvad to just skip the process later
-            ctx = &(plugin->proc_ntdll[proc_data.pid] = {std::nullopt, false});
+            // Not found yet: bump the retry count in place (do not reset an
+            // existing entry, or it would retry forever instead of a bounded
+            // number of times) and try again on a later call, up to the limit.
+            entry.ntdll_lookup_retries++;
         }
+        ctx = &entry;
     }
 
     if (ctx && !ctx->is_hooked && ctx->mmvad)
@@ -530,8 +868,114 @@ static void try_hook_ntdll(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhoo
 
         if (auto dll_meta = create_dll_meta(drakvuf, info, plugin, mmvad); dll_meta)
         {
-            perform_hooking(drakvuf, info, plugin, dll_meta);
+            if (!join_shared_image(drakvuf, plugin, dll_meta, proc_data.pid))
+                perform_hooking(drakvuf, info, plugin, dll_meta);
             ctx->is_hooked = dll_meta->v.is_hooked;
+        }
+    }
+}
+
+static bool find_main_image_mmvad_visitor(drakvuf_t drakvuf, mmvad_info_t* mmvad, void* callback_data)
+{
+    auto* vctx = reinterpret_cast<ntdll_mmvad_visitor_ctx_t*>(callback_data);
+
+    if (!mmvad->file_name_ptr || drakvuf_mmvad_type(drakvuf, mmvad) != VAD_TYPE_DLL)
+        return false;
+
+    // The VAD names the file from its volume's root (\Users\u\s.exe), the
+    // process with the device before that
+    auto name = drakvuf_read_unicode(drakvuf, mmvad->file_name_ptr);
+    if (name.empty() || name.size() > vctx->name.size())
+        return false;
+    auto same = [](char x, char y)
+    {
+        return std::toupper(x) == std::toupper(y);
+    };
+    if (!std::equal(name.rbegin(), name.rend(), vctx->name.rbegin(), same))
+        return false;
+
+    vctx->mmvad = *mmvad;
+    return true;
+}
+
+/*
+ * The process's own image. Nothing maps it with a system call this plugin
+ * sees -- the kernel does when it creates the process -- so it is looked for,
+ * once per process, after ntdll: one image is hooked at a time. Hook-list
+ * entries can only name a function of an EXE by offset, which is what a list
+ * written for one sample does (the functions located in it before the run).
+ */
+static void try_hook_main_image(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhook* plugin)
+{
+    constexpr unsigned int max_lookups = 20;
+
+    auto proc_data = get_proc_data(drakvuf, info);
+    if (!proc_data.name || plugin->is_stopping())
+        return;
+
+    auto ntdll = plugin->proc_ntdll.find(proc_data.pid);
+    if (ntdll == plugin->proc_ntdll.end() || (ntdll->second.mmvad && !ntdll->second.is_hooked))
+        return;
+
+    auto& state = plugin->proc_main_image[proc_data.pid];
+    if (state.eprocess != proc_data.base_addr || state.lists != plugin->lists_generation)
+        state = { proc_data.base_addr, 0, plugin->lists_generation };
+    if (state.lookups >= max_lookups)
+        return;
+
+    ntdll_mmvad_visitor_ctx_t vctx{ proc_data.name, {} };
+    if (!drakvuf_traverse_mmvad(drakvuf, proc_data.base_addr, find_main_image_mmvad_visitor, &vctx))
+    {
+        state.lookups++;
+        return;
+    }
+    state.lookups = max_lookups;
+
+    if (is_already_hooked(drakvuf, info, plugin, &vctx.mmvad))
+        return;
+
+    if (auto dll_meta = create_dll_meta(drakvuf, info, plugin, &vctx.mmvad); dll_meta)
+        if (!join_shared_image(drakvuf, plugin, dll_meta, proc_data.pid))
+            perform_hooking(drakvuf, info, plugin, dll_meta);
+}
+
+/*
+ * The "when:" targets of the calling process whose code has arrived since
+ * they were last looked at. Called where the process is seen changing its
+ * memory -- a view mapped, a protection changed, both of which a packer's
+ * stub does between unpacking and running what it unpacked -- and costs one
+ * lookup in a set for a process with nothing waiting. A target whose code
+ * never comes, or comes on a page that is not executable yet, waits on.
+ */
+static void place_waiting_targets(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhook* plugin)
+{
+    auto proc_data = get_proc_data(drakvuf, info);
+    auto dlls = plugin->loaded_dlls.find(proc_data.pid);
+    if (dlls == plugin->loaded_dlls.end() || plugin->is_stopping())
+        return;
+
+    for (auto& dll : dlls->second)
+    {
+        if (!dll.v.is_hooked || !dll.has_waiting)
+            continue;
+
+        auto vmi = vmi_lock_guard(drakvuf);
+        dll.has_waiting = false;
+        for (auto& target : dll.targets)
+        {
+            if (target.state != HOOK_WAITING)
+                continue;
+
+            target.pid = proc_data.pid;
+            if (code_is_there(vmi, info->regs->cr3, target)
+                && make_trap(vmi, drakvuf, info->regs->cr3, &target, target.target_addr))
+            {
+                target.state = HOOK_OK;
+                PRINT_DEBUG("[USERHOOK] Hook %s at 0x%llx: its code is there now\n",
+                    target.target_name.c_str(), (unsigned long long)target.target_addr);
+            }
+            else
+                dll.has_waiting = true;
         }
     }
 }
@@ -543,6 +987,7 @@ static void try_hook_ntdll(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhoo
 static event_response_t protect_virtual_memory_hook_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto plugin = get_trap_plugin<userhook>(info);
+    std::unique_lock<std::shared_mutex> lock(plugin->dlls_mtx);
     auto params = get_trap_params<protect_virtual_memory_result_t>(info);
 
     if (!params->verify_result_call_params(drakvuf, info))
@@ -551,7 +996,11 @@ static event_response_t protect_virtual_memory_hook_ret_cb(drakvuf_t drakvuf, dr
     auto ret = hook_dll(drakvuf, info, params->base_address, plugin);
 
     if (!plugin->is_injection_in_progress(drakvuf, info))
+    {
+        // The protection is changed: what was unpacked may be executable now
+        place_waiting_targets(drakvuf, info, plugin);
         plugin->destroy_trap(info->trap);
+    }
 
     return ret;
 }
@@ -559,6 +1008,7 @@ static event_response_t protect_virtual_memory_hook_ret_cb(drakvuf_t drakvuf, dr
 static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto plugin = get_trap_plugin<userhook>(info);
+    std::unique_lock<std::shared_mutex> lock(plugin->dlls_mtx);
     auto dll_meta = get_pending_dll(drakvuf, info, plugin);
     if (dll_meta)
         return perform_hooking(drakvuf, info, plugin, dll_meta);
@@ -567,6 +1017,13 @@ static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvu
 
     if (plugin->is_injection_in_progress(drakvuf, info))
         return VMI_EVENT_RESPONSE_NONE;
+
+    try_hook_main_image(drakvuf, info, plugin);
+
+    if (plugin->is_injection_in_progress(drakvuf, info))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    place_waiting_targets(drakvuf, info, plugin);
 
     // IN HANDLE ProcessHandle
     uint64_t process_handle = drakvuf_get_function_argument(drakvuf, info, 1);
@@ -616,6 +1073,7 @@ static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvu
 static event_response_t map_view_of_section_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto plugin = get_trap_plugin<userhook>(info);
+    std::unique_lock<std::shared_mutex> lock(plugin->dlls_mtx);
     auto params = get_trap_params<map_view_of_section_result_t>(info);
 
     if (!params->verify_result_call_params(drakvuf, info))
@@ -639,6 +1097,7 @@ static event_response_t map_view_of_section_ret_cb(drakvuf_t drakvuf, drakvuf_tr
 static event_response_t map_view_of_section_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto plugin = get_trap_plugin<userhook>(info);
+    std::unique_lock<std::shared_mutex> lock(plugin->dlls_mtx);
     auto dll_meta = get_pending_dll(drakvuf, info, plugin);
     if (dll_meta)
         return perform_hooking(drakvuf, info, plugin, dll_meta);
@@ -647,6 +1106,13 @@ static event_response_t map_view_of_section_hook_cb(drakvuf_t drakvuf, drakvuf_t
 
     if (plugin->is_injection_in_progress(drakvuf, info))
         return VMI_EVENT_RESPONSE_NONE;
+
+    try_hook_main_image(drakvuf, info, plugin);
+
+    if (plugin->is_injection_in_progress(drakvuf, info))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    place_waiting_targets(drakvuf, info, plugin);
 
     if (plugin->is_stopping())
         return VMI_EVENT_RESPONSE_NONE;
@@ -685,6 +1151,7 @@ static event_response_t map_view_of_section_hook_cb(drakvuf_t drakvuf, drakvuf_t
 static event_response_t clean_process_address_space_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto plugin = get_trap_plugin<userhook>(info);
+    std::unique_lock<std::shared_mutex> lock(plugin->dlls_mtx);
 
     addr_t cleaned_process_base = drakvuf_get_function_argument(drakvuf, info, 1);
 
@@ -701,13 +1168,15 @@ static event_response_t clean_process_address_space_hook_cb(drakvuf_t drakvuf, d
     {
         for (auto& target : it.targets)
         {
-            if (target.state == HOOK_OK)
+            if (target.state == HOOK_OK && !target.shared)
             {
                 PRINT_DEBUG("[USERHOOK] Erased trap for pid %d %s\n", exit_pid,
                     target.target_name.c_str());
                 drakvuf_remove_trap(drakvuf, target.trap, wrap_delete);
             }
         }
+        if (it.shares_image)
+            release_shared_image(drakvuf, plugin, image_key(it));
     }
 
     plugin->loaded_dlls.erase(vec_it);
@@ -717,6 +1186,7 @@ static event_response_t clean_process_address_space_hook_cb(drakvuf_t drakvuf, d
 static event_response_t copy_on_write_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto plugin = get_trap_plugin<userhook>(info);
+    std::unique_lock<std::shared_mutex> lock(plugin->dlls_mtx);
     auto params = get_trap_params<copy_on_write_result_t>(info);
 
     if (!params->verify_result_call_params(drakvuf, info))
@@ -753,9 +1223,12 @@ static event_response_t copy_on_write_ret_cb(drakvuf_t drakvuf, drakvuf_trap_inf
             addr_t hook_va = ((params->vaddr >> 12) << 12) + (hook->trap->breakpoint.addr & 0xFFF);
             PRINT_DEBUG("adding hook at %lx\n", hook_va);
 
-            drakvuf_remove_trap(drakvuf, hook->trap, wrap_delete);
+            // The page is this process's own now, the shared breakpoint stays for the others
+            if (!hook->shared)
+                drakvuf_remove_trap(drakvuf, hook->trap, wrap_delete);
             hook->state = HOOK_FAILED;
             hook->trap = nullptr;
+            hook->shared = false;
             hook->pid = proc_data.pid;
 
             make_trap(vmi, drakvuf, info->regs->cr3, hook, hook_va);
@@ -768,6 +1241,7 @@ static event_response_t copy_on_write_ret_cb(drakvuf_t drakvuf, drakvuf_trap_inf
 static event_response_t copy_on_write_handler(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto plugin = get_trap_plugin<userhook>(info);
+    std::unique_lock<std::shared_mutex> lock(plugin->dlls_mtx);
 
     if (plugin->is_stopping())
         return VMI_EVENT_RESPONSE_NONE;
@@ -832,7 +1306,7 @@ static event_response_t copy_on_write_handler(drakvuf_t drakvuf, drakvuf_trap_in
 }
 
 
-void userhook::request_usermode_hook(drakvuf_t drakvuf, const dll_view_t* dll, const plugin_target_config_entry_t* target, callback_t callback, void* extra)
+void userhook::request_usermode_hook(drakvuf_t drakvuf, const dll_view_t* dll, const plugin_target_config_entry_t* target, callback_t callback, void* extra, bool mt_safe)
 {
     dll_t* p_dll = reinterpret_cast<dll_t*>(const_cast<dll_view_t*>(dll));
 
@@ -840,6 +1314,9 @@ void userhook::request_usermode_hook(drakvuf_t drakvuf, const dll_view_t* dll, c
         p_dll->targets.emplace_back(target->function_name, target->clsid, target->no_retval, callback, target->argument_printers, extra);
     else // HOOK_BY_OFFSET
         p_dll->targets.emplace_back(target->function_name, target->clsid, target->offset, target->no_retval, callback, target->argument_printers, extra);
+    p_dll->targets.back().mt_safe = mt_safe;
+    p_dll->targets.back().abi = target->abi;
+    p_dll->targets.back().expect = target->expect;
 }
 
 void userhook::register_plugin(drakvuf_t drakvuf, usermode_cb_registration reg)
@@ -874,6 +1351,9 @@ bool userhook::is_supported(drakvuf_t drakvuf)
 
 userhook::userhook(drakvuf_t drakvuf, bool injection_mode_enabled): pluginex(drakvuf, OUTPUT_DEFAULT), injection_mode(injection_mode_enabled)
 {
+    // Shared by the plugins hooking user mode, its traps and the ones its callbacks add count for libusermode
+    trap_owner_scope owner("libusermode");
+
     if (!is_supported(drakvuf))
         throw -1;
 
@@ -906,19 +1386,28 @@ userhook::userhook(drakvuf_t drakvuf, bool injection_mode_enabled): pluginex(dra
 
 userhook::~userhook()
 {
+    std::unique_lock<std::shared_mutex> lock(this->dlls_mtx);
     for (auto& it : this->loaded_dlls)
     {
         for (auto& loaded_dll : it.second)
         {
             for (auto& target : loaded_dll.targets)
             {
-                if (target.state == HOOK_OK)
+                if (target.state == HOOK_OK && !target.shared)
                 {
                     drakvuf_remove_trap(this->drakvuf, target.trap, wrap_delete);
                 }
             }
         }
     }
+
+    for (auto& [key, image] : this->shared_images)
+        for (auto& hook : image.hooks)
+        {
+            auto data = hook.release();
+            drakvuf_remove_trap(this->drakvuf, data->trap, free_shared_trap);
+        }
+    this->shared_images.clear();
 
     for (auto trap : running_traps)
         rh_data_t::free_trap(trap);
@@ -978,9 +1467,9 @@ void drakvuf_register_usermode_callback(drakvuf_t drakvuf, usermode_cb_registrat
     userhook::get_instance(drakvuf).register_plugin(drakvuf, *reg);
 }
 
-bool drakvuf_request_usermode_hook(drakvuf_t drakvuf, const dll_view_t* dll, const plugin_target_config_entry_t* target, callback_t callback, void* extra)
+bool drakvuf_request_usermode_hook(drakvuf_t drakvuf, const dll_view_t* dll, const plugin_target_config_entry_t* target, callback_t callback, void* extra, bool mt_safe)
 {
-    userhook::get_instance(drakvuf).request_usermode_hook(drakvuf, dll, target, callback, extra);
+    userhook::get_instance(drakvuf).request_usermode_hook(drakvuf, dll, target, callback, extra, mt_safe);
     return true;
 }
 

@@ -120,6 +120,8 @@ bool linux_get_process_tid(drakvuf_t drakvuf, addr_t process_base, uint32_t* tid
 
 bool linux_get_process_pgid(drakvuf_t drakvuf, addr_t process_base, uint32_t* pgid);
 
+bool linux_get_process_live_threads(drakvuf_t drakvuf, addr_t process_base, uint32_t* live);
+
 char* linux_get_current_process_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, bool fullpath);
 
 int64_t linux_get_process_userid(drakvuf_t drakvuf, addr_t process_base);
@@ -162,5 +164,9 @@ const kernel_version_t* linux_get_kernel_version_from_process(drakvuf_t drakvuf,
 const kernel_version_t* linux_get_kernel_version(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
 char* linux_get_filepath_from_dentry(drakvuf_t drakvuf, addr_t dentry_addr);
+
+char* linux_get_filepath_from_path(drakvuf_t drakvuf, addr_t path_addr);
+
+bool linux_prepend_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t root_dentry, addr_t root_mnt, GString* b);
 
 #endif

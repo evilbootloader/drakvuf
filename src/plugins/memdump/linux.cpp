@@ -106,6 +106,7 @@
 #include <assert.h>
 #include <libvmi/libvmi.h>
 #include <map>
+#include <mutex>
 #include <string>
 
 #include "plugins/plugins.h"
@@ -114,6 +115,7 @@
 #include "memdump.h"
 #include "linux.h"
 #include "private.h"
+#include "plugins/helpers/linux_compat_syscall.h"
 
 using namespace memdump_ns;
 
@@ -135,7 +137,7 @@ bool linux_memdump::get_pt_regs_and_nr(drakvuf_t drakvuf, drakvuf_trap_info_t* i
         }
 
         // Fallback: read orig_rax from pt_regs
-        auto vmi = vmi_lock_guard(drakvuf);
+        vmi_reader_guard vmi(drakvuf);
         return VMI_SUCCESS == vmi_read_addr_va(vmi, *pt_regs_addr + this->regs[PT_REGS_ORIG_RAX], 0, nr);
     }
 
@@ -156,7 +158,7 @@ bool linux_memdump::read_pt_regs_arg(drakvuf_t drakvuf, addr_t pt_regs_addr, int
     if (arg_index < 0 || arg_index >= 6)
         return false;
 
-    auto vmi = vmi_lock_guard(drakvuf);
+    vmi_reader_guard vmi(drakvuf);
     return VMI_SUCCESS == vmi_read_addr_va(vmi, pt_regs_addr + this->regs[arg_offsets[arg_index]], 0, value);
 }
 
@@ -192,6 +194,29 @@ bool linux_memdump::check_elf_header(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
 
     // ELF magic: 0x7F 'E' 'L' 'F'
     return magic == 0x464C457F;
+}
+
+// The length a sample passes to mprotect or munmap is its number, and the hook
+// fires before the kernel has judged it: a terabyte "region" would reach
+// dump_memory_region as a terabyte. So the dump is sized from the VMA that
+// holds addr, as the Windows path sizes from the VAD. On a kernel without the
+// VMA list (Linux 6.1 and later -- drakvuf_linux_find_vma says so by
+// returning false), or when addr is mapped nowhere, the length stands and
+// dump_memory_region's own ceiling is what bounds it.
+static size_t clamp_to_vma(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t addr, size_t length)
+{
+    addr_t vm_start = 0, vm_end = 0;
+    if (!drakvuf_linux_find_vma(drakvuf, info->proc_data.base_addr, addr, &vm_start, &vm_end))
+        return length;
+
+    size_t to_end = vm_end - addr;
+    if (length > to_end)
+    {
+        PRINT_DEBUG("[MEMDUMP] Clamping a 0x%zx byte request at 0x%" PRIx64 " to the 0x%zx left of its VMA\n",
+            length, addr, to_end);
+        return to_end;
+    }
+    return length;
 }
 
 static const char* get_memory_syscall_name(uint64_t nr)
@@ -232,19 +257,80 @@ event_response_t linux_memdump::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_
     if (!get_pt_regs_and_nr(drakvuf, info, &pt_regs_addr, &nr))
         return VMI_EVENT_RESPONSE_NONE;
 
-    // Filter for memory-related syscalls only
+    // Filter for memory-related syscalls only, the others return without the lock
     if (!is_memory_syscall(nr))
         return VMI_EVENT_RESPONSE_NONE;
 
-    const char* syscall_name = get_memory_syscall_name(nr);
-
     // Read syscall arguments from pt_regs
-    uint64_t arg0 = 0, arg1 = 0, arg2 = 0, arg3 = 0, arg4 = 0;
-    read_pt_regs_arg(drakvuf, pt_regs_addr, 0, &arg0);
-    read_pt_regs_arg(drakvuf, pt_regs_addr, 1, &arg1);
-    read_pt_regs_arg(drakvuf, pt_regs_addr, 2, &arg2);
-    read_pt_regs_arg(drakvuf, pt_regs_addr, 3, &arg3);
-    read_pt_regs_arg(drakvuf, pt_regs_addr, 4, &arg4);
+    uint64_t args[5] = {};
+    for (int i = 0; i < 5; i++)
+        read_pt_regs_arg(drakvuf, pt_regs_addr, i, &args[i]);
+
+    handle_syscall(drakvuf, info, nr, get_memory_syscall_name(nr), args);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+// i386's first mmap, which the syscalls plugin prints as `mmap` too: its one
+// argument points to the six. Static programs built against old C libraries
+// still call it.
+static constexpr uint64_t I386_NR_OLD_MMAP = 90;
+
+/*
+ * A 32-bit process's syscall, handled as the x86-64 syscall doing the same
+ * and printed under its own name: `mmap2` is handled as `mmap` is. Runs on
+ * several vCPU threads at once, as syscall_cb.
+ */
+event_response_t linux_memdump::compat_syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    addr_t pt_regs_addr = 0;
+    uint64_t nr = 0;
+
+    if (!linux_compat::get_pt_regs_and_nr(drakvuf, info, this->regs[PT_REGS_ORIG_RAX], &pt_regs_addr, &nr))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    const auto* translation = linux_compat::find(nr);
+    if (nr != I386_NR_OLD_MMAP && (!translation || !is_memory_syscall(translation->x64)))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    const size_t arg_regs[6] =
+    {
+        this->regs[PT_REGS_RBX], this->regs[PT_REGS_RCX], this->regs[PT_REGS_RDX],
+        this->regs[PT_REGS_RSI], this->regs[PT_REGS_RDI], this->regs[PT_REGS_RBP]
+    };
+    uint64_t args[6] = {};
+    if (!linux_compat::read_args(drakvuf, pt_regs_addr, arg_regs, args))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    if (nr == I386_NR_OLD_MMAP)
+    {
+        // struct mmap_arg_struct32 { addr, len, prot, flags, fd, offset }, 32 bits each
+        uint32_t mmap_args[6] = {};
+        {
+            vmi_reader_guard vmi(drakvuf);
+            ACCESS_CONTEXT(ctx,
+                .translate_mechanism = VMI_TM_PROCESS_DTB,
+                .dtb = info->regs->cr3,
+                .addr = args[0]
+            );
+            if (VMI_SUCCESS != vmi_read(vmi, &ctx, sizeof(mmap_args), mmap_args, nullptr))
+                return VMI_EVENT_RESPONSE_NONE;
+        }
+        for (int i = 0; i < 6; i++)
+            args[i] = mmap_args[i];
+        handle_syscall(drakvuf, info, __NR_mmap, "mmap", args);
+        return VMI_EVENT_RESPONSE_NONE;
+    }
+
+    linux_compat::to_x64_args(nr, args);
+    handle_syscall(drakvuf, info, translation->x64, translation->name, args);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+void linux_memdump::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[5])
+{
+    std::lock_guard<std::mutex> lock(this->syscall_mtx);
+
+    const uint64_t arg0 = args[0], arg1 = args[1], arg2 = args[2];
 
     switch (nr)
     {
@@ -294,6 +380,10 @@ event_response_t linux_memdump::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_
                 PRINT_DEBUG("[MEMDUMP] Detected mprotect changing to RWX at 0x%lx, size 0x%lx\n",
                     (unsigned long)addr, (unsigned long)length);
 
+                // Before the lock, as is_rwx_region and check_elf_header are
+                // called: the walk reads through the vCPU's own handle.
+                length = clamp_to_vma(drakvuf, info, addr, length);
+
                 // Try to dump the region
                 auto vmi = vmi_lock_guard(drakvuf);
                 ACCESS_CONTEXT(ctx,
@@ -326,6 +416,8 @@ event_response_t linux_memdump::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_
             {
                 PRINT_DEBUG("[MEMDUMP] Detected munmap of RWX region at 0x%lx\n", (unsigned long)addr);
 
+                length = clamp_to_vma(drakvuf, info, addr, length);
+
                 auto vmi = vmi_lock_guard(drakvuf);
                 ACCESS_CONTEXT(ctx,
                     .translate_mechanism = VMI_TM_PROCESS_DTB,
@@ -345,6 +437,8 @@ event_response_t linux_memdump::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_
                     break;
 
                 PRINT_DEBUG("[MEMDUMP] Detected munmap of ELF at 0x%lx\n", (unsigned long)addr);
+
+                length = clamp_to_vma(drakvuf, info, addr, length);
 
                 auto vmi = vmi_lock_guard(drakvuf);
                 ACCESS_CONTEXT(ctx,
@@ -427,8 +521,22 @@ event_response_t linux_memdump::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_
         default:
             break;
     }
+}
 
-    return VMI_EVENT_RESPONSE_NONE;
+// The syscalls of 32-bit processes, through the dispatcher the syscalls
+// plugin hooks for them
+void linux_memdump::hook_compat_syscalls()
+{
+    for (const char* dispatcher : linux_compat::dispatchers)
+    {
+        compat_syscall_hook = createSyscallHook(dispatcher, &linux_memdump::compat_syscall_cb, dispatcher, UNLIMITED_TTL, true);
+        if (compat_syscall_hook)
+        {
+            PRINT_DEBUG("[MEMDUMP] Hooked %s\n", dispatcher);
+            return;
+        }
+    }
+    fprintf(stderr, "[MEMDUMP] No 32-bit syscall dispatcher found, the memory syscalls of 32-bit processes are not seen\n");
 }
 
 linux_memdump::linux_memdump(drakvuf_t drakvuf, const memdump_config* c, output_format_t output, memdump* parent_)
@@ -467,19 +575,21 @@ linux_memdump::linux_memdump(drakvuf_t drakvuf, const memdump_config* c, output_
 
     // Try do_syscall_64 first - reliable on kernel 6.x+ with FRED where
     // x64_sys_call may be called via static_call (bypassing INT3 at entry)
-    syscall_hook = createSyscallHook("do_syscall_64", &linux_memdump::syscall_cb, "do_syscall_64");
+    syscall_hook = createSyscallHook("do_syscall_64", &linux_memdump::syscall_cb, "do_syscall_64", UNLIMITED_TTL, true);
     if (syscall_hook)
     {
         PRINT_DEBUG("[MEMDUMP] Hooked do_syscall_64\n");
+        hook_compat_syscalls();
         return;
     }
     PRINT_DEBUG("[MEMDUMP] do_syscall_64 hook failed, trying x64_sys_call\n");
 
     // Fallback to x64_sys_call
-    syscall_hook = createSyscallHook("x64_sys_call", &linux_memdump::syscall_cb, "x64_sys_call");
+    syscall_hook = createSyscallHook("x64_sys_call", &linux_memdump::syscall_cb, "x64_sys_call", UNLIMITED_TTL, true);
     if (syscall_hook)
     {
         PRINT_DEBUG("[MEMDUMP] Hooked x64_sys_call\n");
+        hook_compat_syscalls();
         return;
     }
 

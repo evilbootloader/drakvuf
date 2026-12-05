@@ -104,9 +104,13 @@
 
 #include "utils.hpp"
 #include "printers/printers.hpp"
+#include "plugins/helpers/vmi_lock_guard.h"
 
 #include <algorithm>
+#include <chrono>
+#include <fstream>
 #include <iterator>
+#include <sys/stat.h>
 #include <optional>
 #include <cctype>
 
@@ -173,9 +177,25 @@ std::unique_ptr<ArgumentPrinter> make_arg_printer(
     {
         return std::make_unique<WideStringPrinter>(name, config);
     }
+    else if (type == "clrstring")
+    {
+        return std::make_unique<ClrStringPrinter>(name, config);
+    }
+    else if (type == "pcorinfo_method_info")
+    {
+        return std::make_unique<CorinfoMethodInfoPrinter>(name, config);
+    }
+    else if (type == "clrbytes")
+    {
+        return std::make_unique<ClrBytesPrinter>(name, config);
+    }
     else if (type == "punicode_string")
     {
         return std::make_unique<UnicodePrinter>(name, config);
+    }
+    else if (type == "pansi_string")
+    {
+        return std::make_unique<AnsiStringPrinter>(name, config);
     }
     else if (type == "pulong")
     {
@@ -196,6 +216,67 @@ std::unique_ptr<ArgumentPrinter> make_arg_printer(
     else if (type == "binary16")
     {
         return std::make_unique<Binary16StringPrinter>(name, config);
+    }
+    else if (type == "lpsockaddr" || type == "psockaddr" || type == "sockaddr*")
+    {
+        return std::make_unique<SockaddrPrinter>(name, config);
+    }
+    else if (type == "ppsockaddr" || type == "sockaddr**")
+    {
+        return std::make_unique<PointerToSockaddrPrinter>(name, config);
+    }
+    else if (type == "lpwsabuf" || type == "pdata_blob")
+    {
+        // A DATA_BLOB (CryptProtectData's) is a WSABUF: a 32-bit length,
+        // then the pointer
+        return std::make_unique<WsaBufPrinter>(name, config);
+    }
+    else if (type == "psecbufferdesc" || type == "opsecbufferdesc")
+    {
+        return std::make_unique<SecBufferDescPrinter>(name, type == "opsecbufferdesc", config);
+    }
+    else if (type == "pclient_id")
+    {
+        return std::make_unique<ClientIdPrinter>(name, config);
+    }
+    else if (type == "plarge_integer")
+    {
+        return std::make_unique<LargeIntegerPrinter>(name, config);
+    }
+    else if (type == "ppaddrinfo" || type == "ppaddrinfoex")
+    {
+        return std::make_unique<AddrinfoPrinter>(name, type == "ppaddrinfoex", config);
+    }
+    else if (type == "ppdns_record")
+    {
+        return std::make_unique<DnsRecordPrinter>(name, config);
+    }
+    else if (type == "argv")
+    {
+        return std::make_unique<ArgvPrinter>(name, config);
+    }
+    else if (type == "pcontext")
+    {
+        return std::make_unique<ContextPrinter>(name, config);
+    }
+    // buffer[Len] / obuffer[Len]: Len is resolved to an index by parse_arguments
+    else if ((type.rfind("buffer[", 0) == 0 || type.rfind("obuffer[", 0) == 0) && type.back() == ']')
+    {
+        const bool output = type[0] == 'o';
+        const size_t open = type.find('[');
+        return std::make_unique<BufferPrinter>(name, type.substr(open + 1, type.size() - open - 2), output, config);
+    }
+    // Integers narrower than a register. Not `long`/`ulong`: 32 bits on
+    // Windows, 64 on Linux, and a hook list does not say which it is for.
+    // Not `byte` either: hooks.txt gives that type to buffer pointers.
+    else if (type == "dword" || type == "int" || type == "uint" || type == "bool"
+        || type == "regsam" || type == "access_mask" || type == "alg_id" || type == "lcid")
+    {
+        return std::make_unique<NarrowIntegerPrinter>(name, 32, config);
+    }
+    else if (type == "word" || type == "short" || type == "ushort" || type == "langid")
+    {
+        return std::make_unique<NarrowIntegerPrinter>(name, 16, config);
     }
 
     return std::make_unique<ArgumentPrinter>(name, config);
@@ -228,12 +309,188 @@ std::vector<std::unique_ptr<ArgumentPrinter>> parse_arguments(
             arg_type = arg.substr(pos + 1);
         }
 
-        argument_printers.emplace_back(make_arg_printer(config, arg_type, arg_name));
+        auto printer = make_arg_printer(config, arg_type, arg_name);
+        printer->set_type(arg_type);
+        argument_printers.emplace_back(std::move(printer));
+    }
+
+    // A buffer's length argument, by name: before or after it in the line.
+    // An unknown name leaves the buffer a plain pointer.
+    for (auto& printer : argument_printers)
+    {
+        auto* buffer = dynamic_cast<BufferPrinter*>(printer.get());
+        if (!buffer || buffer->length_from_return())
+            continue;
+        for (size_t i = 0; i < argument_printers.size(); ++i)
+            if (argument_printers[i]->get_name() == buffer->get_length_name())
+                buffer->set_length_index(i);
     }
     return argument_printers;
 }
 
 } // namespace
+
+void hook_list_tail::start(const char* list_path)
+{
+    if (!list_path)
+        return;
+    this->path = list_path;
+
+    struct stat st;
+    if (stat(list_path, &st) == 0)
+        this->consumed = st.st_size;
+}
+
+std::vector<std::string> hook_list_tail::new_lines()
+{
+    static constexpr int64_t LOOK_EVERY_MS = 250;
+    // Bounds one read: a list is a few hundred lines a stage
+    static constexpr uint64_t MAX_READ = 4 << 20;
+
+    std::vector<std::string> lines;
+    if (this->path.empty())
+        return lines;
+
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now - this->last_look_ms < LOOK_EVERY_MS)
+        return lines;
+    this->last_look_ms = now;
+
+    struct stat st;
+    if (stat(this->path.c_str(), &st) != 0 || static_cast<uint64_t>(st.st_size) <= this->consumed)
+        return lines;
+
+    std::ifstream file(this->path, std::ios::binary);
+    if (!file || !file.seekg(static_cast<std::streamoff>(this->consumed)))
+        return lines;
+
+    std::string added(std::min<uint64_t>(st.st_size - this->consumed, MAX_READ), '\0');
+    file.read(added.data(), added.size());
+    added.resize(file.gcount());
+
+    // Up to the last line end: a line still being written is read next time
+    const size_t end = added.rfind('\n');
+    if (end == std::string::npos)
+        return lines;
+    this->consumed += end + 1;
+
+    std::stringstream stream(added.substr(0, end));
+    for (std::string line; std::getline(stream, line); )
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (!line.empty() && line[0] != '#')
+            lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
+uint64_t read_hook_argument(drakvuf_t drakvuf, drakvuf_trap_info_t* info, argument_abi abi, int number,
+    int total)
+{
+    if (abi == argument_abi::PLATFORM)
+        return drakvuf_get_function_argument(drakvuf, info, number);
+
+    const bool is32 = drakvuf_process_is32bit(drakvuf, info);
+    const auto* regs = info->regs;
+    int slot = number;      // on the stack, from 1: [sp] is the return address
+
+    if (abi == argument_abi::CLR)
+    {
+        if (!is32)
+            return drakvuf_get_function_argument(drakvuf, info, number);
+        if (number == 1)
+            return regs->rcx & 0xffffffff;
+        if (number == 2)
+            return regs->rdx & 0xffffffff;
+        // Pushed left to right: the last one is at [esp+4]
+        slot = total - number + 1;
+    }
+
+    if (abi == argument_abi::GO_REGISTERS && !is32)
+    {
+        const uint64_t in_registers[] =
+        {
+            regs->rax, regs->rbx, regs->rcx, regs->rdi, regs->rsi,
+            regs->r8, regs->r9, regs->r10, regs->r11
+        };
+        const int count = sizeof(in_registers) / sizeof(in_registers[0]);
+        if (number >= 1 && number <= count)
+            return in_registers[number - 1];
+        // What no register was left for. Exact when every argument is one
+        // word or was split over the registers whole, which a list's author
+        // has to check for a function this long.
+        slot = number - count;
+    }
+
+    if (slot < 1)
+        return 0;
+
+    const uint64_t word = is32 ? 4 : 8;
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = regs->cr3,
+        .addr = regs->rsp + word * slot
+    );
+    uint64_t value = 0;
+    vmi_reader_guard vmi(drakvuf);
+    if (VMI_SUCCESS != vmi_read(vmi, &ctx, word, &value, nullptr))
+        return 0;
+    return value;
+}
+
+bool hook_code_matches(const std::vector<int16_t>& expect, const uint8_t* bytes, size_t size)
+{
+    if (expect.empty() || !size)
+        return false;
+    for (size_t i = 0; i < std::min(expect.size(), size); ++i)
+        if (expect[i] >= 0 && expect[i] != bytes[i])
+            return false;
+    return true;
+}
+
+bool hook_code_present(drakvuf_t drakvuf, const std::vector<int16_t>& expect, addr_t dtb, addr_t va)
+{
+    uint8_t bytes[HOOK_EXPECT_MAX];
+    if (expect.empty() || expect.size() > sizeof(bytes))
+        return false;
+
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = dtb,
+        .addr = va
+    );
+    vmi_lock_guard vmi(drakvuf);
+    return VMI_SUCCESS == vmi_read(vmi, &ctx, expect.size(), bytes, nullptr)
+        && hook_code_matches(expect, bytes, expect.size());
+}
+
+// "4883ec28??8b": two characters a byte, "??" for any
+static std::vector<int16_t> parse_expect(const std::string& hex)
+{
+    if (hex.empty() || hex.size() % 2 || hex.size() > 2 * HOOK_EXPECT_MAX)
+        throw std::runtime_error{"Invalid code pattern"};
+
+    std::vector<int16_t> expect;
+    bool any_byte = false;
+    for (size_t i = 0; i < hex.size(); i += 2)
+    {
+        if (hex[i] == '?' && hex[i + 1] == '?')
+        {
+            expect.push_back(-1);
+            continue;
+        }
+        if (!std::isxdigit(static_cast<unsigned char>(hex[i])) || !std::isxdigit(static_cast<unsigned char>(hex[i + 1])))
+            throw std::runtime_error{"Invalid code pattern"};
+        expect.push_back(static_cast<int16_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+        any_byte = true;
+    }
+    // All wildcards would be a hook placed on whatever is there
+    if (!any_byte)
+        throw std::runtime_error{"Invalid code pattern"};
+    return expect;
+}
 
 plugin_target_config_entry_t parse_entry(
     std::stringstream& ss,
@@ -255,6 +512,23 @@ plugin_target_config_entry_t parse_entry(
         }
         else if (token == "no-retval")
         {
+            entry.no_retval = true;
+        }
+        else if (token == "clrcall")
+        {
+            entry.abi = argument_abi::CLR;
+        }
+        else if (token.rfind("when:", 0) == 0)
+        {
+            entry.expect = parse_expect(token.substr(5));
+        }
+        else if (token == "goabi" || token == "goabi0")
+        {
+            entry.abi = token == "goabi" ? argument_abi::GO_REGISTERS : argument_abi::GO_STACK;
+            // A goroutine's stack is moved when it grows and the goroutine
+            // itself between threads, so a return is not found again by the
+            // thread and stack pointer of its call; and a result is not in
+            // RAX on the stack convention. Reported at entry.
             entry.no_retval = true;
         }
         else

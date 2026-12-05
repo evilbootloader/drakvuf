@@ -115,6 +115,10 @@
 
 #include "private.h"
 #include "linux-exports.h"
+
+/* Most dentry components a path walk follows before it gives up: far above
+ * any real path, far below a hang (linux_get_filepath_from_dentry). */
+#define DENTRY_WALK_MAX 256
 #include "linux.h"
 #include "linux-offsets.h"
 #include "linux-offsets-map.h"
@@ -144,7 +148,7 @@ addr_t linux_get_function_argument(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     );
 
     uint64_t ret;
-    if (VMI_FAILURE == vmi_read_64(drakvuf->vmi, &ctx, &ret))
+    if (VMI_FAILURE == vmi_read_64(drakvuf_vmi(drakvuf), &ctx, &ret))
         return 0;
     return ret;
 }
@@ -167,7 +171,7 @@ addr_t linux_get_function_return_address(drakvuf_t drakvuf, drakvuf_trap_info_t*
         .addr = info->regs->rsp
     );
 
-    if (VMI_FAILURE == vmi_read_addr(drakvuf->vmi, &ctx, &ret_addr))
+    if (VMI_FAILURE == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &ret_addr))
         return 0;
 
     return ret_addr;
@@ -189,15 +193,15 @@ bool linux_check_return_context(drakvuf_trap_info_t* info, vmi_pid_t pid, uint32
 
 bool linux_get_kernel_symbol_rva(drakvuf_t drakvuf, const char* function, addr_t* rva)
 {
-    json_object* kernel_json = vmi_get_kernel_json(drakvuf->vmi);
-    if (VMI_FAILURE == vmi_get_symbol_addr_from_json(drakvuf->vmi, kernel_json, function, rva))
+    json_object* kernel_json = vmi_get_kernel_json(drakvuf_vmi(drakvuf));
+    if (VMI_FAILURE == vmi_get_symbol_addr_from_json(drakvuf_vmi(drakvuf), kernel_json, function, rva))
     {
         bool find = false;
         for (uint8_t i = 0; i < 255; i++)
         {
             char tmp[64];
             snprintf(tmp, sizeof(tmp), "%s.isra.%d", function, i);
-            if (VMI_SUCCESS == vmi_get_symbol_addr_from_json(drakvuf->vmi, kernel_json, tmp, rva))
+            if (VMI_SUCCESS == vmi_get_symbol_addr_from_json(drakvuf_vmi(drakvuf), kernel_json, tmp, rva))
             {
                 find = true;
                 break;
@@ -227,16 +231,22 @@ char* linux_get_filepath_from_dentry(drakvuf_t drakvuf, addr_t dentry_addr)
     GString* b = g_string_new(NULL);
 
     ctx.addr = dentry_addr + drakvuf->offsets[DENTRY_D_PARENT];
-    // TODO Bound this loop
-    while (VMI_SUCCESS == vmi_read_addr(drakvuf->vmi, &ctx, &parent) && parent != dentry_addr)
+    /* Bounded (2026-11-03, review M-4): the chain is guest memory, and a
+     * struct file* a sample steered here used to walk a planted two-entry
+     * cycle for ever, growing the string each step, on that vCPU thread.
+     * No real path has anywhere near this many components; past the bound
+     * the partial path is returned, which records the walk rather than
+     * hanging it. */
+    unsigned depth = 0;
+    while (depth++ < DENTRY_WALK_MAX && VMI_SUCCESS == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &parent) && parent != dentry_addr)
     {
         gchar* name = NULL;
         addr_t qstr_str_addr;
         ctx.addr = dentry_addr + drakvuf->offsets[DENTRY_D_NAME] + drakvuf->offsets[QSTR_NAME];
-        if (VMI_SUCCESS == vmi_read_addr(drakvuf->vmi, &ctx, &qstr_str_addr))
+        if (VMI_SUCCESS == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &qstr_str_addr))
         {
             ctx.addr = qstr_str_addr;
-            name = vmi_read_str(drakvuf->vmi, &ctx);
+            name = vmi_read_str(drakvuf_vmi(drakvuf), &ctx);
         }
 
         if (name == NULL)
@@ -255,6 +265,134 @@ char* linux_get_filepath_from_dentry(drakvuf_t drakvuf, addr_t dentry_addr)
         ctx.addr = dentry_addr + drakvuf->offsets[DENTRY_D_PARENT];
     }
 
+    return g_string_free(b, 0);
+}
+
+/*
+ * struct mount is private to fs/, so a profile may lack it, and the offsets
+ * table does not say which members it found. Its first member is mnt_hash:
+ * none of the three is at 0.
+ */
+static bool linux_knows_mounts(drakvuf_t drakvuf)
+{
+    return drakvuf->offsets[MOUNT_MNT] && drakvuf->offsets[MOUNT_MNT_PARENT] && drakvuf->offsets[MOUNT_MNT_MOUNTPOINT];
+}
+
+/**
+ * @brief The kernel's prepend_path(): the names from `dentry` of mount
+ * `vfsmnt` up to a root, prepended to `b`. At a filesystem's root the walk
+ * goes on from where it is mounted (mount.mnt_mountpoint in mnt_parent),
+ * until the mount that is its own parent: /dev/null is "null" on devtmpfs,
+ * which is mounted on "dev" of the root filesystem.
+ * https://elixir.bootlin.com/linux/v5.15/source/fs/d_path.c#L94
+ *
+ * @param root_dentry, root_mnt where to stop before that: a task's
+ * fs->root, as d_path() does. 0 for the mount namespace's root.
+ * @return true at a root. False for a dentry in no tree (a pipe, a socket,
+ * an anon inode: the kernel names those with d_dname), at a failed read or
+ * past the bound; `b` holds what was walked. Without a vfsmount, or on a
+ * profile without struct mount, the filesystem's root is where it ends.
+ */
+bool linux_prepend_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t root_dentry, addr_t root_mnt, GString* b)
+{
+    vmi_instance_t vmi = drakvuf_vmi(drakvuf);
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = drakvuf->kpgd);
+
+    // Bounded as linux_get_filepath_from_dentry is: mounts count as components
+    for (unsigned depth = 0; depth < DENTRY_WALK_MAX; depth++)
+    {
+        if (root_dentry && dentry == root_dentry && vfsmnt == root_mnt)
+            return true;
+
+        addr_t mnt_root = 0;
+        ctx.addr = vfsmnt + drakvuf->offsets[VFSMOUNT_MNT_ROOT];
+        if (vfsmnt && VMI_FAILURE == vmi_read_addr(vmi, &ctx, &mnt_root))
+            return false;
+
+        if (vfsmnt && dentry == mnt_root)
+        {
+            if (!linux_knows_mounts(drakvuf))
+                return true;
+
+            // container_of(vfsmnt, struct mount, mnt)
+            addr_t mount = vfsmnt - drakvuf->offsets[MOUNT_MNT];
+            addr_t mnt_parent = 0;
+            addr_t mountpoint = 0;
+            ctx.addr = mount + drakvuf->offsets[MOUNT_MNT_PARENT];
+            if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &mnt_parent) || !mnt_parent)
+                return false;
+            if (mnt_parent == mount)
+                return true;
+
+            ctx.addr = mount + drakvuf->offsets[MOUNT_MNT_MOUNTPOINT];
+            if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &mountpoint) || !mountpoint)
+                return false;
+
+            dentry = mountpoint;
+            vfsmnt = mnt_parent + drakvuf->offsets[MOUNT_MNT];
+            continue;
+        }
+
+        addr_t parent = 0;
+        ctx.addr = dentry + drakvuf->offsets[DENTRY_D_PARENT];
+        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &parent) || parent == dentry)
+            return false;
+
+        addr_t qstr_str_addr = 0;
+        ctx.addr = dentry + drakvuf->offsets[DENTRY_D_NAME] + drakvuf->offsets[QSTR_NAME];
+        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &qstr_str_addr))
+            return false;
+
+        ctx.addr = qstr_str_addr;
+        gchar* name = vmi_read_str(vmi, &ctx);
+        if (!name)
+            return false;
+
+        // This strlen is bounded by `vmi_read_str` implementation
+        if (strlen(name) > 0)
+        {
+            g_string_prepend(b, name);
+            g_string_prepend(b, "/");
+        }
+        g_free(name);
+
+        dentry = parent;
+    }
+
+    return false;
+}
+
+/**
+ * @brief The absolute path of a "struct path" -- a file's f_path, a task's
+ * fs->pwd -- in its mount namespace, where linux_get_filepath_from_dentry
+ * gives the path within the filesystem: "/dev/null" for its "/null".
+ *
+ * @param path_addr address of "struct path"
+ * @return char* - absolute path, "/" for the root itself, "" for a file in
+ * no tree as linux_get_filepath_from_dentry returns
+ */
+char* linux_get_filepath_from_path(drakvuf_t drakvuf, addr_t path_addr)
+{
+    vmi_instance_t vmi = drakvuf_vmi(drakvuf);
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = drakvuf->kpgd,
+        .addr = path_addr + drakvuf->offsets[PATH_DENTRY]);
+
+    addr_t dentry = 0;
+    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &dentry) || !dentry)
+        return NULL;
+
+    addr_t vfsmnt = 0;
+    ctx.addr = path_addr + drakvuf->offsets[PATH_MNT];
+    if (!linux_knows_mounts(drakvuf) || VMI_FAILURE == vmi_read_addr(vmi, &ctx, &vfsmnt) || !vfsmnt)
+        return linux_get_filepath_from_dentry(drakvuf, dentry);
+
+    GString* b = g_string_new(NULL);
+    if (linux_prepend_path(drakvuf, dentry, vfsmnt, 0, 0, b) && !b->len)
+        g_string_assign(b, "/");
     return g_string_free(b, 0);
 }
 
@@ -290,7 +428,7 @@ static char* linux_get_banner(drakvuf_t drakvuf)
         .dtb = drakvuf->kpgd,
         .addr = linux_banner_addr);
 
-    return vmi_read_str(drakvuf->vmi, &ctx);
+    return vmi_read_str(drakvuf_vmi(drakvuf), &ctx);
 }
 #endif
 
@@ -302,16 +440,16 @@ static char* linux_read_kernel_version(drakvuf_t drakvuf, addr_t process_base)
 
     ctx.addr = process_base + drakvuf->offsets[TASK_STRUCT_NSPROXY];
     addr_t nsproxy_addr;
-    if (VMI_FAILURE == vmi_read_addr(drakvuf->vmi, &ctx, &nsproxy_addr))
+    if (VMI_FAILURE == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &nsproxy_addr))
         return NULL;
 
     ctx.addr = nsproxy_addr + drakvuf->offsets[NSPROXY_UTS_NS];
     addr_t uts_ns_addr;
-    if (VMI_FAILURE == vmi_read_addr(drakvuf->vmi, &ctx, &uts_ns_addr))
+    if (VMI_FAILURE == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &uts_ns_addr))
         return NULL;
 
     ctx.addr = uts_ns_addr + drakvuf->offsets[UTS_NAMESPACE_NAME] + drakvuf->offsets[NEW_UTSNAME_RELEASE];
-    return vmi_read_str(drakvuf->vmi, &ctx);
+    return vmi_read_str(drakvuf_vmi(drakvuf), &ctx);
 }
 
 static char* linux_read_kernel_version_from_current(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
@@ -367,7 +505,7 @@ const kernel_version_t* linux_get_kernel_version(drakvuf_t drakvuf, drakvuf_trap
 
 static bool find_kernbase(drakvuf_t drakvuf)
 {
-    if ( VMI_FAILURE == vmi_translate_ksym2v(drakvuf->vmi, "_text", &drakvuf->kernbase) )
+    if ( VMI_FAILURE == vmi_translate_ksym2v(drakvuf_vmi(drakvuf), "_text", &drakvuf->kernbase) )
         return 0;
 
     return !!drakvuf->kernbase;
@@ -378,7 +516,7 @@ bool set_os_linux(drakvuf_t drakvuf)
     if ( !find_kernbase(drakvuf) )
         return 0;
 
-    if ( !drakvuf->kpgd && VMI_FAILURE == vmi_get_offset(drakvuf->vmi, "kpgd", &drakvuf->kpgd) )
+    if ( !drakvuf->kpgd && VMI_FAILURE == vmi_get_offset(drakvuf_vmi(drakvuf), "kpgd", &drakvuf->kpgd) )
         return 0;
 
     // Get the offsets from the Rekall profile
@@ -395,13 +533,19 @@ bool set_os_linux(drakvuf_t drakvuf)
     drakvuf->osi.get_process_pid = linux_get_process_pid;
     drakvuf->osi.get_process_tid = linux_get_process_tid;
     drakvuf->osi.get_process_pgid = linux_get_process_pgid;
+    drakvuf->osi.get_process_live_threads = linux_get_process_live_threads;
     drakvuf->osi.get_process_ppid = linux_get_process_ppid;
     drakvuf->osi.get_process_data = linux_get_process_data;
     drakvuf->osi.get_process_dtb = linux_get_process_dtb;
     drakvuf->osi.exportsym_to_va = linux_eprocess_sym2va;
     drakvuf->osi.exportsym_to_va_at_base = linux_module_sym2va;
     drakvuf->osi.get_auxv_value = linux_get_auxv_value;
+    drakvuf->osi.find_vma = linux_find_vma;
+    drakvuf->osi.find_vma_file = linux_find_vma_file;
+    drakvuf->osi.file_page_frame = linux_file_page_frame;
     drakvuf->osi.module_span = linux_module_span;
+    drakvuf->osi.exportsyms_to_va_at_base = linux_module_syms2va;
+    drakvuf->osi.module_build_id = linux_module_build_id;
     drakvuf->osi.export_lib_address = get_lib_address;
     drakvuf->osi.get_function_argument = linux_get_function_argument;
     drakvuf->osi.get_function_return_address = linux_get_function_return_address;
@@ -414,6 +558,7 @@ bool set_os_linux(drakvuf_t drakvuf)
     drakvuf->osi.get_kernel_symbol_va = linux_get_kernel_symbol_va;
     drakvuf->osi.get_kernel_version = linux_get_kernel_version;
     drakvuf->osi.get_filepath_from_dentry = linux_get_filepath_from_dentry;
+    drakvuf->osi.get_filepath_from_path = linux_get_filepath_from_path;
 
 #ifdef DRAKVUF_DEBUG
     char* banner = linux_get_banner(drakvuf);

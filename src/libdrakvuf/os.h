@@ -163,6 +163,9 @@ typedef struct os_interface
     bool (*get_process_pgid)
     (drakvuf_t drakvuf, addr_t process_base, uint32_t* pgid);
 
+    bool (*get_process_live_threads)
+    (drakvuf_t drakvuf, addr_t process_base, uint32_t* live);
+
     int64_t (*get_current_process_userid)
     (drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
@@ -218,6 +221,26 @@ typedef struct os_interface
     addr_t (*module_span)
     (drakvuf_t drakvuf, addr_t process_addr, addr_t module_base);
 
+    /* Linux only: the VMA holding an address, from mm_struct.mmap. Left NULL
+     * on Windows, where drakvuf_find_mmvad answers the same question. */
+    bool (*find_vma)
+    (drakvuf_t drakvuf, addr_t process_addr, addr_t vaddr, addr_t* vm_start, addr_t* vm_end);
+
+    /* Linux only: the kernel file object behind the VMA holding an address, 0 if anonymous */
+    bool (*find_vma_file)
+    (drakvuf_t drakvuf, addr_t process_addr, addr_t vaddr, addr_t* vm_file);
+
+    /* Linux only: the frame the page cache holds for a file-backed address the process has not faulted in */
+    bool (*file_page_frame)
+    (drakvuf_t drakvuf, addr_t process_addr, addr_t vaddr, addr_t* pa);
+
+    /* Linux only: several symbols in one pass, and the module's GNU build ID */
+    bool (*exportsyms_to_va_at_base)
+    (drakvuf_t drakvuf, addr_t process_addr, addr_t module_base, const char* const* syms, size_t count, addr_t* vas);
+
+    size_t (*module_build_id)
+    (drakvuf_t drakvuf, addr_t process_addr, addr_t module_base, uint8_t* id, size_t size);
+
     bool (*get_process_ppid)
     (drakvuf_t drakvuf, addr_t process_base, vmi_pid_t* ppid);
 
@@ -235,6 +258,9 @@ typedef struct os_interface
 
     char* (*get_filepath_from_dentry)
     (drakvuf_t drakvuf, addr_t dentry_addr);
+
+    char* (*get_filepath_from_path)
+    (drakvuf_t drakvuf, addr_t path_addr);
 
     bool (*is_wow64)
     (drakvuf_t drakvuf, drakvuf_trap_info_t* info);

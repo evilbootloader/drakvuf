@@ -113,6 +113,7 @@ sources += syscalls/linux.cpp
 sources += syscalls/linux.h
 sources += syscalls/win.cpp
 sources += syscalls/win.h
+sources += syscalls/origin.h
 sources += syscalls/private.h
 sources += syscalls/private_2.h
 endif
@@ -274,6 +275,7 @@ endif
 if PLUGIN_APIMON
 sources += apimon/apimon.cpp
 sources += apimon/apimon.h
+sources += apimon/unwind.h
 sources += apimon/crypto.cpp
 sources += apimon/crypto.h
 endif
@@ -365,6 +367,8 @@ sources += hidsim/gui/vmi_win_gui_atoms.h
 sources += hidsim/gui/vmi_win_gui_filter_definitions.h
 sources += hidsim/gui_monitor.cpp
 sources += hidsim/gui_monitor.h
+sources += hidsim/gui/screen_buttons.cpp
+sources += hidsim/gui/screen_buttons.h
 endif
 
 if PLUGIN_ROOTKITMON
@@ -438,7 +442,7 @@ endif
 sources += plugins.cpp plugins.h plugins_ex.cpp plugins_ex.h plugin_utils.cpp plugin_utils.h
 sources += output_format.h output_format/common.h output_format/csvfmt.h output_format/deffmt.h output_format/jsonfmt.h output_format/kvfmt.h
 sources += output_format/xfmt.h output_format/ostream.h output_format/ostream.cpp
-sources += helpers/type_traits.h helpers/hooks.h helpers/unicode_string.h helpers/vmi_lock_guard.h helpers/profile_guard.h helpers/exclude_matcher.h helpers/exclude_matcher.cpp
+sources += helpers/type_traits.h helpers/hooks.h helpers/unicode_string.h helpers/vmi_lock_guard.h helpers/trap_owner_scope.h helpers/return_tracker.h helpers/profile_guard.h helpers/exclude_matcher.h helpers/exclude_matcher.cpp helpers/object_attributes.h helpers/linux_compat_syscall.h
 
 AM_CPPFLAGS = $(CPPFLAGS) -I$(top_srcdir) -I$(top_srcdir)/src -I$(srcdir) -I$(srcdir)/helpers
 AM_CPPFLAGS += $(VMI_CFLAGS)

@@ -111,6 +111,8 @@
 
 #include <array>
 #include <memory>
+#include <string>
+#include <vector>
 #include <unordered_map>
 #include <stdlib.h>
 #include <inttypes.h>
@@ -156,6 +158,7 @@ struct plugins_options
     const char* mpr_profile;            // PLUGIN_ENVMON
     const char* syscalls_filter_file;   // PLUGIN_SYSCALLS
     bool disable_sysret;                // PLUGIN_SYSCALLS
+    const char* sysret_mode;            // PLUGIN_SYSCALLS
     bool abort_on_bsod;                 // PLUGIN_BSODMON
     const char* crashdump_dir;          // PLUGIN_BSODMON
     const char* ntdll_profile;          // PLUGIN_LIBRARYMON
@@ -175,6 +178,7 @@ struct plugins_options
     const char* dll_hooks_list;         // PLUGIN_MEMDUMP, PLUGIN_APIMON
     bool userhook_no_addr;              // PLUGIN_MEMDUMP, PLUGIN_APIMON
     bool userhook_injection_mode;       // PLUGIN_MEMDUMP, PLUGIN_APIMON, PLUGIN_RPCMON
+    std::vector<std::string> userhook_target_processes; // PLUGIN_MEMDUMP, PLUGIN_APIMON, PLUGIN_RPCMON
     const char* clr_profile;            // PLUGIN_MEMDUMP
     const char* clr_profile_64;         // PLUGIN_MEMDUMP
     const char* mscorwks_profile;       // PLUGIN_MEMDUMP

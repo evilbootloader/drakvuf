@@ -102,10 +102,21 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <optional>
+#include <sstream>
+#include <string>
+
 #include <check.h>
+
+#include <algorithm>
+#include <map>
+#include <vector>
 
 #include "../../libdrakvuf/libdrakvuf.h"
 #include "private.h"
+#include "origin.h"
+#include "linux.h"
+#include "plugins/helpers/linux_compat_syscall.h"
 
 START_TEST(test_syscall_arg_type_parameters)
 {
@@ -130,6 +141,338 @@ Suite* syscall_parameters_suite(void)
     return s;
 }
 
+/* --- syscalls_origin: made-up code --------------------------------------------------------- */
+
+using syscalls_origin::address;
+using bytes = std::vector<uint8_t>;
+
+// Regions of bytes; a read stops where its region ends, as vmi_read stops at a page not present
+struct memory
+{
+    std::map<address, bytes> regions;
+
+    void put(address at, bytes code)
+    {
+        regions[at] = std::move(code);
+    }
+
+    syscalls_origin::reader reader() const
+    {
+        return [this](address at, void* buffer, size_t size) -> size_t
+        {
+            auto it = regions.upper_bound(at);
+            if (it == regions.begin())
+                return 0;
+            --it;
+            if (at >= it->first + it->second.size())
+                return 0;
+            const size_t n = std::min<size_t>(size, it->first + it->second.size() - at);
+            memcpy(buffer, it->second.data() + (at - it->first), n);
+            return n;
+        };
+    }
+};
+
+static bytes le(uint64_t value, size_t width)
+{
+    bytes out;
+    for (size_t i = 0; i < width; i++)
+        out.push_back(static_cast<uint8_t>(value >> (8 * i)));
+    return out;
+}
+
+static bytes cat(std::initializer_list<bytes> parts)
+{
+    bytes out;
+    for (const auto& part : parts)
+        out.insert(out.end(), part.begin(), part.end());
+    return out;
+}
+
+// A rel32 or disp32 from the end of the instruction at `end` to `to`
+static bytes rel(address end, address to)
+{
+    return le(static_cast<uint32_t>(static_cast<int32_t>(to - end)), 4);
+}
+
+static constexpr address STUB = 0x7ff812341000;          // ntdll!NtAllocateVirtualMemory
+static constexpr address FRAME0 = STUB + syscalls_origin::STUB64_CALLER;
+static constexpr address APP = 0x7ff812000000;           // the sample's image
+
+static const bytes NTDLL_STUB =
+{
+    0x4c, 0x8b, 0xd1, 0xb8, 0x18, 0x00, 0x00, 0x00, 0xf6, 0x04, 0x25, 0x08, 0x03, 0xfe, 0x7f, 0x01,
+    0x75, 0x03, 0x0f, 0x05, 0xc3, 0xcd, 0x2e, 0xc3, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+// The sample's code calling `to` at `at` with e8 rel32; the return address
+static address call_rel32(memory& m, address at, address to)
+{
+    m.put(at, cat({ { 0x90 }, { 0xe8 }, rel(at + 6, to) }));
+    return at + 6;
+}
+
+START_TEST(test_origin_stub64)
+{
+    memory m;
+    m.put(STUB, NTDLL_STUB);
+    ck_assert(syscalls_origin::stub64_service(m.reader(), FRAME0) == 0x18u);
+    // Not the instruction after `syscall`
+    ck_assert(!syscalls_origin::stub64_service(m.reader(), STUB + 0x10));
+    // A stub a hook was put in
+    bytes hooked = NTDLL_STUB;
+    hooked[0] = 0xe9;
+    m.put(STUB, hooked);
+    ck_assert(!syscalls_origin::stub64_service(m.reader(), FRAME0));
+    // Code that is not there
+    ck_assert(!syscalls_origin::stub64_service(m.reader(), 0x10));
+}
+END_TEST
+
+START_TEST(test_origin_calls_that_reach_the_stub)
+{
+    memory m;
+    m.put(STUB, NTDLL_STUB);
+    const auto read = m.reader();
+
+    // call rel32 straight to the stub, as ntdll's own code calls it
+    address ret = call_rel32(m, APP, STUB);
+    ck_assert_uint_eq(syscalls_origin::call_target(read, ret, false, STUB), STUB);
+    ck_assert_uint_eq(syscalls_origin::indirect_call(read, ret, STUB, syscalls_origin::STUB64_SIZE, false), 0);
+
+    // call [rip+disp32] through the import address table, as kernelbase calls it
+    const address iat = APP + 0x3000;
+    m.put(iat, le(STUB, 8));
+    m.put(APP + 0x100, cat({ { 0xff, 0x15 }, rel(APP + 0x106, iat) }));
+    ret = APP + 0x106;
+    ck_assert_uint_eq(syscalls_origin::call_target(read, ret, false, STUB), STUB);
+    ck_assert_uint_eq(syscalls_origin::indirect_call(read, ret, STUB, syscalls_origin::STUB64_SIZE, false), 0);
+
+    // call rel32 to an import thunk, jmp [rip+disp32]: code built without dllimport
+    const address thunk = APP + 0x200;
+    m.put(thunk, cat({ { 0xff, 0x25 }, rel(thunk + 6, iat) }));
+    ret = call_rel32(m, APP + 0x300, thunk);
+    ck_assert_uint_eq(syscalls_origin::indirect_call(read, ret, STUB, syscalls_origin::STUB64_SIZE, false), 0);
+
+    // The same thunk with a REX prefix, behind an incremental link's jmp rel32
+    const address rex_thunk = APP + 0x400;
+    m.put(rex_thunk, cat({ { 0x48, 0xff, 0x25 }, rel(rex_thunk + 7, iat) }));
+    const address ilt = APP + 0x500;
+    m.put(ilt, cat({ { 0xe9 }, rel(ilt + 5, rex_thunk) }));
+    ret = call_rel32(m, APP + 0x600, ilt);
+    ck_assert_uint_eq(syscalls_origin::call_target(read, ret, false, STUB), STUB);
+
+    // call rax: nothing decodes
+    m.put(APP + 0x700, { 0x90, 0x90, 0x90, 0x90, 0xff, 0xd0 });
+    ck_assert_uint_eq(syscalls_origin::call_target(read, APP + 0x706, false, STUB), 0);
+}
+END_TEST
+
+START_TEST(test_origin_indirect_syscalls)
+{
+    memory m;
+    m.put(STUB, NTDLL_STUB);
+    const auto read = m.reader();
+
+    // A call straight to ntdll's `syscall`, past the stub's start
+    address ret = call_rel32(m, APP, STUB + 0x12);
+    ck_assert_uint_eq(syscalls_origin::indirect_call(read, ret, STUB, syscalls_origin::STUB64_SIZE, false), STUB + 0x12);
+
+    // HellsHall: mov r10, rcx; mov eax, [rip+x]; jmp [rip+y] to ntdll's `syscall`
+    const address hellshall = APP + 0x1000;
+    m.put(hellshall, { 0x4c, 0x8b, 0xd1, 0x8b, 0x05, 0x10, 0x20, 0x00, 0x00, 0xff, 0x25, 0x0a, 0x20, 0x00, 0x00, 0xc3 });
+    ret = call_rel32(m, APP + 0x100, hellshall);
+    ck_assert_uint_eq(syscalls_origin::indirect_call(read, ret, STUB, syscalls_origin::STUB64_SIZE, false), hellshall);
+
+    // SysWhispers3's jumper: registers saved, two calls, then mov r10, rcx; jmp r11 at 0x47
+    const address jumper = APP + 0x2000;
+    m.put(jumper,
+    {
+        0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x4c, 0x89, 0x44, 0x24, 0x18,
+        0x4c, 0x89, 0x4c, 0x24, 0x20, 0x48, 0x83, 0xec, 0x28, 0xb9, 0x1e, 0x0d, 0x0f, 0xc0, 0xe8,
+        0x00, 0x01, 0x00, 0x00, 0x49, 0x89, 0xc3, 0xb9, 0x1e, 0x0d, 0x0f, 0xc0, 0xe8, 0x00, 0x02,
+        0x00, 0x00, 0x48, 0x83, 0xc4, 0x28, 0x48, 0x8b, 0x4c, 0x24, 0x08, 0x48, 0x8b, 0x54, 0x24,
+        0x10, 0x4c, 0x8b, 0x44, 0x24, 0x18, 0x4c, 0x8b, 0x4c, 0x24, 0x20, 0x4c, 0x8b, 0xd1, 0x41,
+        0xff, 0xe3,
+    });
+    ck_assert(syscalls_origin::looks_like_syscall_stub(read, jumper));
+    ret = call_rel32(m, APP + 0x200, jumper);
+    ck_assert_uint_eq(syscalls_origin::indirect_call(read, ret, STUB, syscalls_origin::STUB64_SIZE, false), jumper);
+
+    // A wrapper that tail-calls the export: sub rsp; call log; add rsp; jmp NtAllocateVirtualMemory
+    const address wrapper = APP + 0x3000;
+    m.put(wrapper, cat({ { 0x48, 0x83, 0xec, 0x28, 0xe8 }, le(0x100, 4), { 0x48, 0x83, 0xc4, 0x28, 0xe9 }, le(0x200, 4) }));
+    ck_assert(!syscalls_origin::looks_like_syscall_stub(read, wrapper));
+    ret = call_rel32(m, APP + 0x300, wrapper);
+    ck_assert_uint_eq(syscalls_origin::indirect_call(read, ret, STUB, syscalls_origin::STUB64_SIZE, false), 0);
+
+    // ntdll's stub is no stub of the sample's
+    ck_assert(!syscalls_origin::looks_like_syscall_stub(read, STUB));
+}
+END_TEST
+
+START_TEST(test_origin_wow64)
+{
+    memory m;
+    const auto read = m.reader();
+    // 32-bit ntdll!NtClose: mov eax, 3000Fh; mov edx, Wow64SystemServiceCall; call edx; ret 4
+    const address stub = 0x77d42b30;
+    m.put(stub, { 0xb8, 0x0f, 0x00, 0x03, 0x00, 0xba, 0xb0, 0xa8, 0xd5, 0x77, 0xff, 0xd2, 0xc2, 0x04, 0x00 });
+    ck_assert(syscalls_origin::is_stub32(read, stub + syscalls_origin::STUB32_CALLER));
+    ck_assert(!syscalls_origin::is_stub32(read, stub + 5));
+
+    // call [__imp__NtClose@4], an absolute address in 32-bit code
+    m.put(0x00402000, le(stub, 4));
+    m.put(0x00401000, { 0xff, 0x15, 0x00, 0x20, 0x40, 0x00 });
+    ck_assert_uint_eq(syscalls_origin::call_target(read, 0x00401006, true, stub), stub);
+    ck_assert_uint_eq(syscalls_origin::indirect_call(read, 0x00401006, stub, syscalls_origin::STUB32_CALLER, true), 0);
+
+    // A call to the stub's mov edx, past its start
+    const address ret = call_rel32(m, 0x00401100, stub + 5);
+    ck_assert_uint_eq(syscalls_origin::indirect_call(read, ret, stub, syscalls_origin::STUB32_CALLER, true), stub + 5);
+}
+END_TEST
+
+START_TEST(test_origin_other_service)
+{
+    using syscalls_origin::other_service;
+    using syscalls_origin::service_of;
+
+    ck_assert_uint_eq(service_of(0x18, true), 0x18);
+    ck_assert_uint_eq(service_of(738, false), 0x12e2);
+
+    // win32u!NtGdiInit's stub and the win32k service dispatched: the table's bit counts
+    ck_assert(!other_service(0x12e2, { service_of(738, false) }));
+    ck_assert(other_service(0x12e2, { service_of(738, true) }));
+    // Another service's stub ran the syscall
+    ck_assert(other_service(0x18, { service_of(0x19, true) }));
+    // A routine the linker folded: any of its entries is the stub's
+    ck_assert(!other_service(0x19, { service_of(0x18, true), service_of(0x19, true) }));
+    ck_assert(other_service(0x1a, { service_of(0x18, true), service_of(0x19, true) }));
+    // The bits of eax above the table's are not the service
+    ck_assert(!other_service(0x30018, { service_of(0x18, true) }));
+    // Nothing known of what is dispatched
+    ck_assert(!other_service(0x18, {}));
+}
+END_TEST
+
+// A frame's module in a JSON record: "" for memory no file backs, null when not looked up
+START_TEST(test_origin_module_printed)
+{
+    auto printed = [](const std::optional<fmt::Estr<std::string>>& module)
+    {
+        std::stringstream ss;
+        ck_assert(jsonfmt::print_data(ss, module, ','));
+        return ss.str();
+    };
+    ck_assert(printed(syscalls_ns::exact_str("")) == "\"\"");
+    ck_assert(printed(syscalls_ns::exact_str("\\Windows\\System32\\ntdll.dll")) == "\"\\\\Windows\\\\System32\\\\ntdll.dll\"");
+    ck_assert(printed({}) == "null");
+    // What fmt::Estr prints by itself, and other plugins keep
+    ck_assert(printed(fmt::Estr(std::string())) == "\"(null)\"");
+}
+END_TEST
+
+// The i386 syscalls filetracer, fileextractor and memdump handle as x86-64
+// ones: the numbers and names are this plugin's tables', so a record of
+// theirs joins the syscall's by its name.
+START_TEST(test_linux_compat_translations)
+{
+    using namespace syscalls_ns;
+
+    // i386 syscalls with another name than the x86-64 one doing the same
+    const std::map<std::string, std::string> renamed =
+    {
+        { "oldstat", "stat" }, { "oldlstat", "lstat" }, { "oldfstat", "fstat" },
+        { "stat64", "stat" }, { "lstat64", "lstat" }, { "fstat64", "fstat" },
+        { "_llseek", "lseek" }, { "mmap2", "mmap" }, { "sendfile", "sendfile64" },
+        { "truncate64", "truncate" }, { "ftruncate64", "ftruncate" },
+        { "chown32", "chown" }, { "fchown32", "fchown" }, { "lchown32", "lchown" },
+    };
+
+    ck_assert(NUM_SYSCALLS_LINUX_X32 > 0);
+    for (const auto& t : linux_compat::translations)
+    {
+        ck_assert_msg(t.i386 < NUM_SYSCALLS_LINUX_IA32 && linuxsc::linux_syscalls_table_ia32[t.i386],
+            "i386 syscall %u is not in the table", t.i386);
+        const char* ia32_name = linuxsc::linux_syscalls_table_ia32[t.i386]->display_name;
+        ck_assert_msg(!strcmp(ia32_name, t.name), "i386 syscall %u is %s, not %s", t.i386, ia32_name, t.name);
+
+        // openat2: the x86-64 table ends before it
+        if (t.x64 >= NUM_SYSCALLS_LINUX_X64)
+            continue;
+        auto it = renamed.find(t.name);
+        const std::string expected = it == renamed.end() ? t.name : it->second;
+        const char* x64_name = linuxsc::linux_syscalls_table_x64[t.x64]->display_name;
+        ck_assert_msg(expected == x64_name, "x86-64 syscall %u is %s, not %s", t.x64, x64_name, expected.c_str());
+    }
+
+    ck_assert(linux_compat::find(5)->x64 == 2);     // open
+    ck_assert(!linux_compat::find(90));             // mmap: one pointer to its arguments
+    ck_assert(!linux_compat::find(102));            // socketcall
+    ck_assert(!linux_compat::find(0x1000));
+}
+END_TEST
+
+START_TEST(test_linux_compat_arguments)
+{
+    // lseek(fd, -1, SEEK_END): a 32-bit off_t
+    uint64_t lseek[6] = { 3, 0xffffffff, 2 };
+    linux_compat::to_x64_args(linux_compat::NR_lseek, lseek);
+    ck_assert(static_cast<int64_t>(lseek[1]) == -1 && lseek[2] == 2);
+
+    // _llseek(fd, high, low, result, whence)
+    uint64_t llseek[6] = { 3, 0x1, 0x80000000, 0xff9e4000, 1 };
+    linux_compat::to_x64_args(linux_compat::NR_llseek, llseek);
+    ck_assert(llseek[1] == 0x180000000 && llseek[2] == 1);
+
+    // pwrite64(fd, buf, count, pos_low, pos_high)
+    uint64_t pwrite[6] = { 3, 0x8048000, 0x10, 0xfffff000, 0x2 };
+    linux_compat::to_x64_args(linux_compat::NR_pwrite64, pwrite);
+    ck_assert(pwrite[3] == 0x2fffff000 && pwrite[2] == 0x10);
+
+    // mmap2's offset is in pages; ftruncate64's length in two halves
+    uint64_t mmap2[6] = { 0, 0x2000, 7, 0x22, 0xffffffff, 0x100000 };
+    linux_compat::to_x64_args(linux_compat::NR_mmap2, mmap2);
+    ck_assert(mmap2[5] == 0x100000000 && mmap2[2] == 7 && static_cast<int>(mmap2[4]) == -1);
+    uint64_t ftruncate[6] = { 3, 0x0, 0x1 };
+    linux_compat::to_x64_args(linux_compat::NR_ftruncate64, ftruncate);
+    ck_assert(ftruncate[1] == 0x100000000);
+
+    // clone's tls and child_tid change places; open is as it is
+    uint64_t clone[6] = { 0x100, 0, 0x11, 0x22, 0x33 };
+    linux_compat::to_x64_args(linux_compat::NR_clone, clone);
+    ck_assert(clone[0] == 0x100 && clone[3] == 0x33 && clone[4] == 0x22);
+    uint64_t open[6] = { 0x8048000, 0x10800, 0 };
+    linux_compat::to_x64_args(5, open);
+    ck_assert(open[0] == 0x8048000 && open[1] == 0x10800);
+}
+END_TEST
+
+Suite* linux_compat_suite(void)
+{
+    Suite* s = suite_create("32-bit Linux syscalls as x86-64 ones");
+    TCase* tc = tcase_create("Core");
+    tcase_add_test(tc, test_linux_compat_translations);
+    tcase_add_test(tc, test_linux_compat_arguments);
+    suite_add_tcase(s, tc);
+    return s;
+}
+
+Suite* syscall_origin_suite(void)
+{
+    Suite* s = suite_create("Where a Windows syscall was made from");
+    TCase* tc = tcase_create("Core");
+    tcase_add_test(tc, test_origin_stub64);
+    tcase_add_test(tc, test_origin_calls_that_reach_the_stub);
+    tcase_add_test(tc, test_origin_indirect_syscalls);
+    tcase_add_test(tc, test_origin_wow64);
+    tcase_add_test(tc, test_origin_other_service);
+    tcase_add_test(tc, test_origin_module_printed);
+    suite_add_tcase(s, tc);
+    return s;
+}
+
 int main(void)
 {
     int number_failed;
@@ -139,6 +482,8 @@ int main(void)
     s = syscall_parameters_suite();
     sr = srunner_create(s);
     srunner_add_suite(sr, syscall_parameters_suite());
+    srunner_add_suite(sr, syscall_origin_suite());
+    srunner_add_suite(sr, linux_compat_suite());
 
     srunner_run_all(sr, CK_NORMAL);
     number_failed = srunner_ntests_failed(sr);

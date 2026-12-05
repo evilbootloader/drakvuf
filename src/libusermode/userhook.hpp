@@ -123,7 +123,10 @@ enum target_hook_state
     HOOK_FIRST_TRY,
     HOOK_PAGEFAULT_RETRY,
     HOOK_FAILED,
-    HOOK_OK
+    HOOK_OK,
+    // A "when:" target whose code is not at its address yet. Not placed and
+    // not failed: looked at again when its process changes its memory.
+    HOOK_WAITING
 };
 
 struct hook_target_entry_t
@@ -139,6 +142,10 @@ struct hook_target_entry_t
     const std::vector < std::unique_ptr < ArgumentPrinter > >& argument_printers;
     target_hook_state state;
     drakvuf_trap_t* trap = nullptr;
+    bool shared{false};     // trap is a breakpoint of userhook::shared_images, not this process's
+    bool mt_safe{false};    // callback may run on several vCPU threads at once, on a shared breakpoint
+    argument_abi abi{argument_abi::PLATFORM};   // where its arguments are (read_hook_argument)
+    std::vector<int16_t> expect;                // the entry's "when:" pattern, empty for none
     void* plugin;
 
     hook_target_entry_t(std::string target_name,
@@ -240,7 +247,10 @@ using hook_filter_t = std::function<bool(const plugin_target_config_entry_t&)>;
  */
 bool drakvuf_are_userhooks_supported(drakvuf_t drakvuf);
 void drakvuf_register_usermode_callback(drakvuf_t drakvuf, usermode_cb_registration* reg);
-bool drakvuf_request_usermode_hook(drakvuf_t drakvuf, const dll_view_t* dll, const plugin_target_config_entry_t* target, callback_t callback, void* extra);
+// mt_safe: the callback may run on several vCPU threads at once. It then runs so
+// on breakpoints shared by the processes mapping the DLL image, and serialized on
+// the breakpoints of one process, whose target the process's exit frees.
+bool drakvuf_request_usermode_hook(drakvuf_t drakvuf, const dll_view_t* dll, const plugin_target_config_entry_t* target, callback_t callback, void* extra, bool mt_safe = false);
 void drakvuf_load_dll_hook_config(drakvuf_t drakvuf, const char* dll_hooks_list_path, const bool print_no_addr, const hook_filter_t& hook_filter, wanted_hooks_t& wanted_hooks);
 
 
@@ -261,6 +271,21 @@ void* drakvuf_get_extra_from_running_trap(const drakvuf_trap_t* trap);
 void drakvuf_remove_running_trap(drakvuf_t drakvuf, drakvuf_trap_t* trap);
 
 void userhooks_set_injection_mode(bool enable);
+
+/**
+ * A plugin's hook list has gained entries while running. An image that is
+ * mapped already and had nothing to hook is not looked at again by itself;
+ * this has every process's own image (its EXE) offered to the registered
+ * callbacks once more, at the process's next mapping or protection call.
+ */
+void drakvuf_userhook_lists_changed(drakvuf_t drakvuf);
+
+/**
+ * Restrict userhooks to the process(es) with one of the given image names and
+ * to their descendants. An empty list disables the restriction.
+ */
+void userhooks_set_target_processes(const std::vector<std::string>& names);
+
 
 /**
  * Requests to stop the userhooks subsystem.
