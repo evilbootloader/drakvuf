@@ -209,8 +209,29 @@ public:
     bool trap_syscall_table_entries(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t cr3, bool ntos, addr_t base, std::array<addr_t, 2> _sst, json_object* json);
     char* win_extract_string(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::arg_t& arg, addr_t val) override;
     void print_kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_syscall& call) override;
+    /*
+     * The name a service gives an object is read at its entry from the caller's memory: not there to
+     * be read while the caller has not touched its page, and still changed by another thread before
+     * the kernel takes it. So a call that names a mutant or an event is followed to its return, also
+     * without sysret, and printed once more if the object it got has another name.
+     */
+    struct named_call : public call_result_t
+    {
+        uint16_t num = 0;
+        const char* module = nullptr;
+        const syscalls_ns::syscall_t* sc = nullptr;
+        std::vector<uint64_t> args;
+        syscall_origin origin;
+        std::string read;       // the name at the entry, empty if it could not be read
+    };
+    addr_t object_body = 0;     // _OBJECT_HEADER.Body
+    void follow_named_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint16_t num, const char* module, const syscalls_ns::syscall_t* sc,
+        const std::vector<uint64_t>& args, const syscall_origin& origin);
+    std::string object_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle_va);
 
-    void print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int nr, const char* module, const syscalls_ns::syscall_t* sc, std::vector<uint64_t> args, const syscall_origin& origin);
+    // object_name: printed as the name of the object in place of the one in the caller's memory
+    void print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int nr, const char* module, const syscalls_ns::syscall_t* sc, std::vector<uint64_t> args, const syscall_origin& origin,
+        const std::string& object_name = {});
 
     win_syscalls(drakvuf_t drakvuf, const syscalls_config* config, output_format_t output);
     ~win_syscalls();

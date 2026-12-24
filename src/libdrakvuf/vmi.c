@@ -218,6 +218,30 @@ static inline void serial_callback_exit(drakvuf_t drakvuf)
     }
 }
 
+/*
+ * A page of DRAKVUF's own in the guest's physical memory. The domain's limit goes up by this one
+ * page, with the guest paused: were it lifted, or raised ahead of need, a driver in the guest
+ * could take the difference, up to all of the host's free memory.
+ */
+static bool add_guest_page(drakvuf_t drakvuf, xen_pfn_t* gfn)
+{
+    const uint64_t page_kb = VMI_PS_4KB >> 10;
+    const uint64_t limit = drakvuf->init_memsize + drakvuf->added_pages * page_kb;
+
+    if (!xen_pause(drakvuf->xen, drakvuf->domID))
+        return false;
+
+    bool added = xen_set_maxmemkb(drakvuf->xen, drakvuf->domID, limit + page_kb) &&
+        xen_populate_physmap(drakvuf->xen, drakvuf->domID, gfn);
+    if (added)
+        drakvuf->added_pages++;
+    else
+        xen_set_maxmemkb(drakvuf->xen, drakvuf->domID, limit);
+
+    xen_resume(drakvuf->xen, drakvuf->domID);
+    return added;
+}
+
 /* With parallel events a removed trap stays listed until all vCPU threads are idle */
 static inline bool trap_is_removed(drakvuf_trap_t* trap)
 {
@@ -842,7 +866,10 @@ static event_response_t run_trap_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info
 
     gint64 start = trap_stats_now();
     g_mutex_lock(&drakvuf->serial_cb_lock);
-    event_response_t rsp = call_trap_cb(drakvuf, info, trap_stats_now() - start);
+    // A callback this one waited for may have removed the trap, and freed what its data points to
+    event_response_t rsp = VMI_EVENT_RESPONSE_NONE;
+    if ( !trap_is_removed(info->trap) )
+        rsp = call_trap_cb(drakvuf, info, trap_stats_now() - start);
     g_mutex_unlock(&drakvuf->serial_cb_lock);
     return rsp;
 }
@@ -865,7 +892,8 @@ static void run_trap_ah_cb(drakvuf_t drakvuf, drakvuf_trap_t* trap)
     }
 
     g_mutex_lock(&drakvuf->serial_cb_lock);
-    call_trap_ah_cb(drakvuf, trap);
+    if ( !trap_is_removed(trap) )
+        call_trap_ah_cb(drakvuf, trap);
     g_mutex_unlock(&drakvuf->serial_cb_lock);
 }
 
@@ -1735,7 +1763,7 @@ static bool arm_trap_pa(drakvuf_t drakvuf,
         remapped_gfn->o = current_gfn;
         remapped_gfn->r = ++(drakvuf->max_gpfn);
 
-        int rc = xen_populate_physmap(drakvuf->xen, drakvuf->domID, &remapped_gfn->r);
+        int rc = add_guest_page(drakvuf, &remapped_gfn->r);
         PRINT_DEBUG("Physmap populated? %i\n", rc);
         if (!rc)
         {
@@ -2518,15 +2546,9 @@ bool init_vmi(drakvuf_t drakvuf, bool fast_singlestep)
         }
     }
 
-    /* domain->max_pages is mostly just an annoyance that we can safely ignore */
-    rc = xen_set_maxmemkb(drakvuf->xen, drakvuf->domID, ~0);
-    PRINT_DEBUG("Max mem set? %i\n", rc);
-    if (!rc)
-        return 0;
-
     drakvuf->sink_page_gfn = ++(drakvuf->max_gpfn);
 
-    rc = xen_populate_physmap(drakvuf->xen, drakvuf->domID, &drakvuf->sink_page_gfn);
+    rc = add_guest_page(drakvuf, &drakvuf->sink_page_gfn);
     PRINT_DEBUG("Physmap populated? %i\n", rc);
     if (!rc)
         return 0;

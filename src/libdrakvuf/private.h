@@ -225,7 +225,8 @@ struct drakvuf
 
     page_mode_t pm;
     unsigned int vcpus;
-    uint64_t init_memsize;
+    uint64_t init_memsize;  // the domain's memory limit in KiB before DRAKVUF
+    uint64_t added_pages;   // by add_guest_page, on top of that limit
     xen_pfn_t max_gpfn;
     addr_t kernbase;
     addr_t kpgd;

@@ -142,6 +142,7 @@ public:
 
     // Shared state
     int dumps_count;
+    uint64_t dumped_bytes;      // in memdump_dir
     const char* memdump_dir;
 
     // Windows-specific (kept for backward compatibility with stack_util.cpp)

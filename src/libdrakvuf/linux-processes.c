@@ -285,7 +285,7 @@ static bool get_fs_root_rcu(drakvuf_t drakvuf, addr_t process_base, addr_t* root
         .addr = process_base + drakvuf->offsets[TASK_STRUCT_FS]);
 
     addr_t fs_struct;
-    if (VMI_FAILURE == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &fs_struct))
+    if (VMI_FAILURE == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &fs_struct) || !fs_struct)
         return false;
 
     *root = fs_struct + drakvuf->offsets[FS_STRUCT_ROOT];
@@ -341,6 +341,31 @@ static bool linux_get_process_flags(drakvuf_t drakvuf, addr_t process_base, uint
 }
 
 // solution: https://stackoverflow.com/questions/18658295/full-process-name-from-task-struct
+static char* linux_get_exe_path(drakvuf_t drakvuf, addr_t process_base)
+{
+    addr_t mm_struct;
+    if (!get_mm_struct(drakvuf, process_base, &mm_struct) || !mm_struct)
+    {
+        PRINT_DEBUG("Can't get mm_struct from task_struct\n");
+        return NULL;
+    }
+
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = drakvuf->kpgd,
+        .addr = mm_struct + drakvuf->offsets[MM_STRUCT_EXE_FILE]);
+
+    addr_t exe_file;
+    if (VMI_FAILURE == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &exe_file) || !exe_file)
+    {
+        PRINT_DEBUG("Can't get exe_file from mm_struct\n");
+        return NULL;
+    }
+
+    addr_t f_path = exe_file + drakvuf->offsets[FILE_F_PATH];
+    return d_path(drakvuf, process_base, f_path);
+}
+
 static char* linux_get_full_process_name(drakvuf_t drakvuf, addr_t process_base)
 {
     uint64_t flags;
@@ -353,10 +378,16 @@ static char* linux_get_full_process_name(drakvuf_t drakvuf, addr_t process_base)
     if (is_kernel_thread)
         return linux_get_short_process_name(drakvuf, process_base);
 
-    // The terminating process has no name due to the fact that its structures have already been cleared in memory
+    char* path = linux_get_exe_path(drakvuf, process_base);
+    if (path && *path)
+        return path;
+
+    // A process gives up what its name is read from in the course of do_exit, its memory first: it
+    // has its name up to there (procdump2 dumps it then), and only its PID afterwards
     bool is_exiting = (flags & PF_EXITING);
     if (is_exiting)
     {
+        g_free(path);
         vmi_pid_t pid;
         if (linux_get_process_pid(drakvuf, process_base, &pid))
         {
@@ -371,27 +402,7 @@ static char* linux_get_full_process_name(drakvuf_t drakvuf, addr_t process_base)
             return NULL;
     }
 
-    addr_t mm_struct;
-    if (!get_mm_struct(drakvuf, process_base, &mm_struct))
-    {
-        PRINT_DEBUG("Can't get mm_struct from task_struct\n");
-        return NULL;
-    }
-
-    ACCESS_CONTEXT(ctx,
-        .translate_mechanism = VMI_TM_PROCESS_DTB,
-        .dtb = drakvuf->kpgd,
-        .addr = mm_struct + drakvuf->offsets[MM_STRUCT_EXE_FILE]);
-
-    addr_t exe_file;
-    if (VMI_FAILURE == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &exe_file))
-    {
-        PRINT_DEBUG("Can't get exe_file from mm_struct\n");
-        return NULL;
-    }
-
-    addr_t f_path = exe_file + drakvuf->offsets[FILE_F_PATH];
-    return d_path(drakvuf, process_base, f_path);
+    return path;
 }
 
 char* linux_get_process_name(drakvuf_t drakvuf, addr_t process_base, bool fullpath)

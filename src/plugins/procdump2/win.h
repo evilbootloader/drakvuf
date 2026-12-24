@@ -279,8 +279,8 @@ private:
     void lookup_process(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     void deref_process(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     void resume(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
-    void suspend(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>, procdump2_ns::return_ctx&);
-    void delay_execution(drakvuf_trap_info_t*, procdump2_ns::return_ctx&, uint16_t msec = 100);
+    bool suspend(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>, procdump2_ns::return_ctx&);
+    bool delay_execution(drakvuf_trap_info_t*, procdump2_ns::return_ctx&, uint16_t msec = 100);
 
     /* Routines */
     void check_stack_marker(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>, procdump2_ns::return_ctx&);
@@ -303,6 +303,7 @@ private:
     void restore(drakvuf_trap_info_t*, procdump2_ns::return_ctx&);
     void restore_worker(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     void store_worker(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
+    void requeue_task(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>, bool give_up);
     void save_file_metadata(std::shared_ptr<procdump2_ns::win_procdump2_ctx>, proc_data_t*);
     bool start_copy_memory(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     void start_dump_process(vmi_pid_t);

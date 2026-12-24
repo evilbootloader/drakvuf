@@ -134,8 +134,10 @@ public:
         int bitness = 0;
     };
     // The files mapped in an address space, by process and mm_struct: an exec replaces the
-    // mm_struct, not the pid. Never pruned: what is cached is only where syscalls were made
-    // from, a few files a process.
+    // mm_struct, not the pid. Ordinary programs make syscalls from a few files each, but one can
+    // map a file again and again and make a syscall from every mapping: started over when full.
+    static constexpr size_t MAX_MAPPINGS_BYTES = 16ULL << 20;
+    static constexpr size_t MAX_MAPPINGS_PER_MM = 4096;
     struct mapping
     {
         addr_t start;
@@ -144,6 +146,7 @@ public:
     };
     std::mutex mappings_mtx;
     std::map<std::pair<vmi_pid_t, addr_t>, std::vector<mapping>> mappings;
+    size_t mappings_bytes = 0;
     addr_t task_mm = 0;             // task_struct.mm
     addr_t mm_vdso = 0;             // mm_struct.context.vdso
     addr_t mm_vdso_image = 0;       // mm_struct.context.vdso_image

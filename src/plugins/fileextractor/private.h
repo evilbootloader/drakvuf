@@ -347,6 +347,7 @@ public:
     static constexpr uint64_t DEFERRED_MAX_BYTES = 64ULL << 20;
     uint64_t deferred_bytes{0};
     bool deferred_dropped{false};
+    bool incomplete{false};     // a write is missing from the copy, for good
     bool close_deferred{false};
 
     // The event being dispatched is the return of the task's injected call: only then

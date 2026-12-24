@@ -194,6 +194,7 @@ public:
     // unwound through the module
     std::mutex unwind_mtx;
     std::map<std::pair<vmi_pid_t, addr_t>, apimon_unwind_table> unwind_tables;
+    size_t unwind_bytes = 0;
 
     std::optional<apimon_module> find_module(drakvuf_t drakvuf, addr_t process, addr_t addr, vmi_pid_t pid);
     std::optional<std::string> resolve_module(drakvuf_t drakvuf, addr_t process, addr_t addr, vmi_pid_t pid);

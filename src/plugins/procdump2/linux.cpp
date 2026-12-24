@@ -156,6 +156,8 @@ void linux_procdump::save_file_metadata(std::shared_ptr<linux_procdump_task_t> t
     json_object_object_add(jobj, "Status", json_object_new_string("Success"));
     json_object_object_add(jobj, "DataFileName", json_object_new_string(task->data_file_name.data()));
     json_object_object_add(jobj, "SequenceNumber", json_object_new_int(task->idx));
+    if (task->truncated)
+        json_object_object_add(jobj, "Truncated", json_object_new_boolean(true));
 
     fprintf(fp, "%s\n", json_object_get_string(jobj));
     fclose(fp);
@@ -172,8 +174,8 @@ void linux_procdump::dump_zero_page(std::shared_ptr<linux_procdump_task_t> task)
 void linux_procdump::read_vm(drakvuf_t drakvuf, vmi_instance_t vmi, vm_area_info vm_area, std::shared_ptr<linux_procdump_task_t> task)
 {
     ACCESS_CONTEXT(ctx,
-        .translate_mechanism = VMI_TM_PROCESS_PID,
-        .pid = task->process_data.pid,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = task->dtb,
         .addr = vm_area.vm_start);
 
     addr_t aligned_size = (vm_area.size) & ~(VMI_PS_4KB - 1);
@@ -352,7 +354,7 @@ void linux_procdump::print_dump_failure(addr_t process_base, const std::string& 
         return;
     }
 
-    addr_t cr3;
+    addr_t cr3 = 0;
     drakvuf_get_process_dtb(drakvuf, process_base, &cr3);
     x86_registers_t regs
     {
@@ -380,11 +382,9 @@ void linux_procdump::print_dump_info(std::shared_ptr<linux_procdump_task_t> task
     drakvuf_trap_info_t info = {};
     drakvuf_trap_t trap = {};
 
-    addr_t cr3;
-    drakvuf_get_process_dtb(drakvuf, task->process_base, &cr3);
     x86_registers_t regs
     {
-        .cr3 = cr3
+        .cr3 = task->dtb
     };
 
     info.regs = &regs;
@@ -434,7 +434,7 @@ void linux_procdump::read_vma_info(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,
-        .pid = process_data.pid,
+        .pid = 0,
         .addr = vm_area + this->offsets[VM_AREA_STRUCT_VM_START]);
 
     vm_area_info info = {};
@@ -499,7 +499,7 @@ void linux_procdump::read_range_leafes(drakvuf_t drakvuf, vmi_instance_t vmi, ad
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,
-        .pid = process_data.pid,
+        .pid = 0,
         .addr = (node_addr & ~MAPLE_NODE_MASK) + this->tree_offsets[MAPLE_RANGE_SLOT]);
 
     addr_t slot = 0;
@@ -525,7 +525,7 @@ void linux_procdump::read_range_node_impl(drakvuf_t drakvuf, vmi_instance_t vmi,
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,
-        .pid = process_data.pid,
+        .pid = 0,
         .addr = (node_addr & ~MAPLE_NODE_MASK) + offset);
 
     addr_t slot = 0;
@@ -580,31 +580,23 @@ void linux_procdump::read_arange_node(drakvuf_t drakvuf, vmi_instance_t vmi, add
     otherwise they will point to incorrect data.
 */
 
-std::vector<vm_area_info> linux_procdump::get_vmas_from_maple_tree(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data)
+std::vector<vm_area_info> linux_procdump::get_vmas_from_maple_tree(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm)
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,
-        .pid = process_data.pid,
-        .addr = process_data.base_addr + this->offsets[TASK_STRUCT_ACTIVE_MM]);
+        .pid = 0,
+        .addr = mm + this->offsets[MM_STRUCT_MAP_COUNT]);
 
     uint32_t map_count = 0;
-    addr_t active_mm = 0;
     addr_t ma_root = 0;
 
-    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &active_mm))
-    {
-        PRINT_DEBUG("[PROCDUMP] Failed to read active_mm\n");
-        return {};
-    }
-
-    ctx.addr = active_mm + this->offsets[MM_STRUCT_MAP_COUNT];
     if (VMI_FAILURE == vmi_read_32(vmi, &ctx, &map_count))
     {
         PRINT_DEBUG("[PROCDUMP] Failed to read map_count\n");
         return {};
     }
 
-    ctx.addr = active_mm + this->tree_offsets[MM_STRUCT_MM_MT] + this->tree_offsets[MAPLE_TREE_MA_ROOT];
+    ctx.addr = mm + this->tree_offsets[MM_STRUCT_MM_MT] + this->tree_offsets[MAPLE_TREE_MA_ROOT];
     if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &ma_root))
     {
         PRINT_DEBUG("[PROCDUMP] Failed to read ma_root\n");
@@ -635,31 +627,23 @@ std::vector<vm_area_info> linux_procdump::get_vmas_from_maple_tree(drakvuf_t dra
 }
 
 //get important information for every memory region from task_struct
-std::vector<vm_area_info> linux_procdump::get_vmas_from_list(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data)
+std::vector<vm_area_info> linux_procdump::get_vmas_from_list(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm)
 {
     uint32_t map_count = 0;
-    addr_t active_mm = 0;
     addr_t vm_area = 0;
 
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,
-        .pid = process_data.pid,
-        .addr = process_data.base_addr + this->offsets[TASK_STRUCT_ACTIVE_MM]);
+        .pid = 0,
+        .addr = mm + this->offsets[MM_STRUCT_MAP_COUNT]);
 
-    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &active_mm))
-    {
-        PRINT_DEBUG("[PROCDUMP] Failed to read active_mm\n");
-        return {};
-    }
-
-    ctx.addr = active_mm + this->offsets[MM_STRUCT_MAP_COUNT];
     if (VMI_FAILURE == vmi_read_32(vmi, &ctx, &map_count))
     {
         PRINT_DEBUG("[PROCDUMP] Failed to read map_count\n");
         return {};
     }
 
-    ctx.addr = active_mm + this->list_offsets[MM_STRUCT_MMAP];
+    ctx.addr = mm + this->list_offsets[MM_STRUCT_MMAP];
     if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &vm_area))
     {
         PRINT_DEBUG("[PROCDUMP] Failed to read mmap\n");
@@ -684,6 +668,59 @@ std::vector<vm_area_info> linux_procdump::get_vmas_from_list(drakvuf_t drakvuf, 
     return vma_list;
 }
 
+/*
+ * Whether the program has put anything there, in memory or swapped out. Go and Java programs reserve
+ * hundreds of megabytes they never touch, and leaving those out is no gap. Where a table is missing
+ * all it would cover is skipped, so a terabyte takes a few thousand lookups. Yes when it takes more.
+ */
+static bool is_used(vmi_instance_t vmi, addr_t dtb, addr_t from, addr_t to)
+{
+    for (unsigned lookups = 0; from < to; lookups++)
+    {
+        page_info_t page = {};
+        if (lookups >= 65536 || VMI_SUCCESS == vmi_pagetable_lookup_extended(vmi, dtb, from, &page))
+            return true;
+
+        const auto& entries = page.x86_ia32e;
+        const addr_t covered = !entries.pml4e_value ? 512ULL << 30 : !entries.pdpte_value ? 1ULL << 30 :
+            !entries.pgd_value ? 2ULL << 20 : !entries.pte_value ? VMI_PS_4KB : 0;
+        if (!covered)
+            return true;    // not present, and not empty: swapped out
+        from = (from | (covered - 1)) + 1;
+    }
+    return false;
+}
+
+/*
+ * A mapping costs a program nothing until it is used, and this one 8 bytes of memory and a page of
+ * zeros on disk per page: a terabyte mapped in the guest was 2 GiB and a terabyte here. So a
+ * mapping is dumped up to a size, and all of them up to another -- code and mapped files first,
+ * or a sample would keep its own out of the dump with empty mappings at lower addresses.
+ * True if something is left out that the program has used.
+ */
+static bool limit_size(vmi_instance_t vmi, addr_t dtb, std::vector<vm_area_info>& vma_list)
+{
+    constexpr uint64_t MAX_MAPPING_BYTES = 256ULL << 20;
+    constexpr uint64_t MAX_DUMP_BYTES = 2ULL << 30;
+
+    uint64_t left = MAX_DUMP_BYTES;
+    bool cut = false;
+    for (const bool code_or_file : { true, false })
+    {
+        for (auto& vma : vma_list)
+        {
+            if (code_or_file != ((vma.segment_flags & PF_X) || !vma.filename.empty()))
+                continue;
+            const uint64_t size = std::min({ vma.size, MAX_MAPPING_BYTES, left });
+            cut = cut || (size < vma.size && is_used(vmi, dtb, vma.vm_start + size, vma.vm_end));
+            vma.size = size;
+            left -= size;
+        }
+    }
+    vma_list.erase(std::remove_if(vma_list.begin(), vma_list.end(), [](const auto& vma) { return !vma.size; }), vma_list.end());
+    return cut;
+}
+
 static void calculate_offset(std::vector<vm_area_info>& vma_list, uint64_t* file_offset)
 {
     uint64_t headers_size = sizeof(struct elf64_header) + sizeof(struct elf64_program_header) * (vma_list.size() + 1);
@@ -703,15 +740,21 @@ void linux_procdump::dump_process(drakvuf_t drakvuf, std::shared_ptr<linux_procd
         PRINT_DEBUG("[PROCDUMP] Failed to get data of process 0x%" PRIx64 "\n", task->process_base);
         return;
     }
+    if (!task->name.empty())
+    {
+        g_free(const_cast<char*>(task->process_data.name));
+        task->process_data.name = g_strdup(task->name.c_str());
+    }
 
     auto vmi = vmi_lock_guard(drakvuf);
     std::vector<vm_area_info> vma_list;
 
     if (use_maple_tree)
-        vma_list = get_vmas_from_maple_tree(drakvuf, vmi, task->process_data);
+        vma_list = get_vmas_from_maple_tree(drakvuf, vmi, task->process_data, task->mm);
     else
-        vma_list = get_vmas_from_list(drakvuf, vmi, task->process_data);
+        vma_list = get_vmas_from_list(drakvuf, vmi, task->process_data, task->mm);
 
+    task->truncated = limit_size(vmi, task->dtb, vma_list);
     calculate_offset(vma_list, &task->note_offset);
 
     if (vma_list.empty())
@@ -729,11 +772,23 @@ void linux_procdump::dump_process(drakvuf_t drakvuf, std::shared_ptr<linux_procd
 
 void linux_procdump::start_dump_process(vmi_pid_t pid, bool reason)
 {
-    addr_t process_base = 0;
-    if (!drakvuf_get_process_by_pid(drakvuf, pid, &process_base, nullptr))
+    linux_process process;
+    if (!drakvuf_get_process_by_pid(drakvuf, pid, &process.task, &process.dtb) || !read_mm(process.task, &process.mm))
         return;
 
-    auto proc_name = drakvuf_get_process_name(drakvuf, process_base, true);
+    start_dump_process(process, reason);
+}
+
+bool linux_procdump::read_mm(addr_t task, addr_t* mm)
+{
+    auto vmi = vmi_lock_guard(drakvuf);
+    return VMI_SUCCESS == vmi_read_addr_va(vmi, task + this->offsets[TASK_STRUCT_ACTIVE_MM], 0, mm) && *mm;
+}
+
+void linux_procdump::start_dump_process(const linux_process& process, bool reason)
+{
+    const addr_t process_base = process.task;
+    char* proc_name = process.name.empty() ? drakvuf_get_process_name(drakvuf, process_base, true) : g_strdup(process.name.c_str());
     if (proc_name && exclude.match(proc_name))
     {
         //fill some data for output message
@@ -742,7 +797,7 @@ void linux_procdump::start_dump_process(vmi_pid_t pid, bool reason)
 
         g_free(proc_name);
 
-        addr_t cr3;
+        addr_t cr3 = 0;
         drakvuf_get_process_dtb(drakvuf, process_base, &cr3);
         x86_registers_t regs
         {
@@ -776,6 +831,9 @@ void linux_procdump::start_dump_process(vmi_pid_t pid, bool reason)
             procdumps_count++,
             dump_compression,
             reason);
+    task->mm = process.mm;
+    task->dtb = process.dtb;
+    task->name = process.name;
 
     g_free(proc_name);
     dump_process(drakvuf, task);
@@ -786,6 +844,38 @@ bool linux_procdump::is_process_handled(vmi_pid_t pid)
     return this->finished.find(pid) != this->finished.end();
 }
 
+/*
+ * acct_collect(long exitcode, int group_dead): do_exit calls it for every thread, after counting it
+ * out of the process and before giving up its memory. The kernel says which thread is the last;
+ * the count read at do_exit does not, when two are on their way out at once, as at any exit() of
+ * a program with more than one thread. All is taken from the leaving thread: the main thread, by
+ * which a process is found, may have left before and has no memory any more.
+ */
+event_response_t linux_procdump::acct_collect_cb(drakvuf_t drakvuf, drakvuf_trap_info* info)
+{
+    const auto pid = info->proc_data.pid;
+    linux_process process{ info->proc_data.base_addr, 0, info->regs->cr3 };
+    if (!pid || !read_mm(process.task, &process.mm))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    if (!static_cast<uint32_t>(drakvuf_get_function_argument(drakvuf, info, 2)))
+    {
+        if (info->proc_data.tid == static_cast<uint32_t>(pid))
+        {
+            process.name = info->proc_data.name ?: "";
+            this->without_main_thread[pid] = process;
+        }
+        return VMI_EVENT_RESPONSE_NONE;
+    }
+
+    this->without_main_thread.erase(pid);
+    if (!is_process_handled(pid))
+        start_dump_process(process, 1);
+
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+// For a kernel without process accounting
 event_response_t linux_procdump::do_exit_cb(drakvuf_t drakvuf, drakvuf_trap_info* info)
 {
     // do_exit runs once per thread: dump when the last one leaves, not while
@@ -827,24 +917,22 @@ linux_procdump::linux_procdump(drakvuf_t drakvuf, const procdump2_config* config
         PRINT_DEBUG("[PROCDUMP] Failed to get some offsets\n");
         throw -1;
     }
+    // Linux 6.1 put a tree in place of the list of a process's mappings. A kernel has one of the two,
+    // and the plugin must not end DRAKVUF, after the injection, because nobody named the right one.
+    if (!use_maple_tree)
+        use_maple_tree = !drakvuf_get_kernel_struct_members_array_rva(drakvuf, list_offset_names, this->list_offsets.size(), this->list_offsets.data());
     if (use_maple_tree)
     {
         if (!drakvuf_get_kernel_struct_members_array_rva(drakvuf, tree_offset_names, this->tree_offsets.size(), this->tree_offsets.data()))
         {
-            PRINT_DEBUG("[PROCDUMP] Failed to get maple tree offsets\n");
-            throw -1;
-        }
-    }
-    else
-    {
-        if (!drakvuf_get_kernel_struct_members_array_rva(drakvuf, list_offset_names, this->list_offsets.size(), this->list_offsets.data()))
-        {
-            PRINT_DEBUG("[PROCDUMP] Failed to get list offsets\n");
+            PRINT_DEBUG("[PROCDUMP] Failed to get the offsets of the list of mappings and of the maple tree\n");
             throw -1;
         }
     }
 
-    exit_hook = createSyscallHook("do_exit", &linux_procdump::do_exit_cb);
+    exit_hook = createSyscallHook("acct_collect", &linux_procdump::acct_collect_cb);
+    if (nullptr == exit_hook)
+        exit_hook = createSyscallHook("do_exit", &linux_procdump::do_exit_cb);
     if (nullptr == exit_hook)
     {
         PRINT_DEBUG("[PROCDUMP] Method do_exit not found.\n");
@@ -879,6 +967,12 @@ bool linux_procdump::stop_impl()
                 pids.push_back(pid); // pid is a new process
         }
     }
+
+    // Still running without their main thread, by which they would be found
+    for (const auto& [pid, process] : this->without_main_thread)
+        if (dump_new_processes_on_finish || pid == dump_process_on_finish)
+            if (std::find(running_processes_on_start.begin(), running_processes_on_start.end(), pid) == running_processes_on_start.end() && !is_process_handled(pid))
+                start_dump_process(process, 0);
 
     for (auto pid : pids)
         if (!is_process_handled(pid))

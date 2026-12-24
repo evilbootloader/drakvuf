@@ -170,6 +170,94 @@ static event_response_t ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     return 0;
 }
 
+// The object of the handle a service has put at handle_va, by the name the kernel gave it: the last part of its path
+std::string win_syscalls::object_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle_va)
+{
+    addr_t handle = 0;
+    {
+        vmi_reader_guard vmi(drakvuf);
+        ACCESS_CONTEXT(ctx,
+            .translate_mechanism = VMI_TM_PROCESS_DTB,
+            .dtb = info->regs->cr3,
+            .addr = handle_va
+        );
+        if (VMI_SUCCESS != vmi_read_addr(vmi, &ctx, &handle) || !handle)
+            return {};
+    }
+
+    const addr_t header = drakvuf_get_obj_by_handle(drakvuf, info->attached_proc_data.base_addr, handle);
+    unicode_string_t* us = header ? drakvuf_get_object_name(drakvuf, header + this->object_body) : nullptr;
+    if (!us)
+        return {};
+    std::string name = us->contents ? (const char*)us->contents : "";
+    vmi_free_unicode_str(us);
+    return name;
+}
+
+drakvuf_trap_t* init_syscall_return_bp(drakvuf_t drakvuf, drakvuf_trap_info_t* info, drakvuf_trap_t* trap);
+
+static event_response_t named_call_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto s = get_trap_plugin<win_syscalls>(info);
+    auto call = get_trap_params<win_syscalls::named_call>(info);
+    if (!call->verify_result_call_params(drakvuf, info))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    if (static_cast<int32_t>(info->regs->rax) >= 0)
+    {
+        const std::string name = s->object_name(drakvuf, info, call->args[0]);
+        const auto slash = call->read.rfind('\\');
+        const std::string read = slash == std::string::npos ? call->read : call->read.substr(slash + 1);
+        // Opened under another spelling an object keeps the name it was made with
+        if (!name.empty() && g_ascii_strcasecmp(name.c_str(), read.c_str()))
+            s->print_syscall(drakvuf, info, call->num, call->module, call->sc, call->args, call->origin, name);
+    }
+    s->destroy_trap(info->trap);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+void win_syscalls::follow_named_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint16_t num, const char* module, const syscall_t* sc,
+    const std::vector<uint64_t>& args, const syscall_origin& origin)
+{
+    // HANDLE* first, OBJECT_ATTRIBUTES* third in all four
+    static const char* const services[] = { "NtCreateMutant", "NtOpenMutant", "NtCreateEvent", "NtOpenEvent" };
+    if (!this->object_body || origin.mode != USER_MODE || this->is_stopping() || !sc || args.size() < 3 || !args[0] || !args[2] ||
+        std::none_of(std::begin(services), std::end(services), [&](const char* service) { return !strcmp(sc->name, service); }))
+        return;
+
+    // Most events have attributes and no name. A structure that can't be read may have one.
+    addr_t name = 0;
+    {
+        vmi_reader_guard vmi(drakvuf);
+        ACCESS_CONTEXT(ctx,
+            .translate_mechanism = VMI_TM_PROCESS_DTB,
+            .dtb = info->regs->cr3,
+            .addr = args[2] + 16    // OBJECT_ATTRIBUTES.ObjectName
+        );
+        if (VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &name) && !name)
+            return;
+    }
+    auto read = read_object_attributes(drakvuf, info, sc->name, "ObjectAttributes", args[2], false);
+
+    addr_t user_rsp = 0;
+    if (!drakvuf_get_user_rsp(drakvuf, info, &user_rsp))
+        return;
+    this->register_prepared_trap<named_call>(info, named_call_cb, init_syscall_return_bp, sc->name,
+        [&](drakvuf_trap_t* trap, named_call* call)
+    {
+        call->set_result_call_params(info, user_rsp);
+        call->num = num;
+        call->module = module;
+        call->sc = sc;
+        call->args = args;
+        call->origin = origin;
+        if (read)
+            call->read = std::move(read->name);
+        trap->breakpoint.module = module;
+        trap->mt_safe = true;
+    });
+}
+
 void win_syscalls::print_kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_syscall& call)
 {
     char exit_status_buf[NTSTATUS_MAX_FORMAT_STR_SIZE] = {0};
@@ -293,6 +381,11 @@ static std::optional<syscalls_module> resolve_module(drakvuf_t drakvuf, addr_t a
     //
     if (pid == 4)
     {
+        {
+            // Read anew, not added to: an address in no driver would grow the list on every call
+            std::lock_guard<std::mutex> lock(s->procs_mtx);
+            s->procs[pid].clear();
+        }
         if (drakvuf_enumerate_drivers(drakvuf, enum_modules_cb, s))
         {
             return lookup();
@@ -639,7 +732,8 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 
     auto args = extract_args(drakvuf, info, s->register_size, num_args);
     auto origin = get_syscall_origin(drakvuf, info, s, w->num, !strcmp(w->type, "nt"));
-    s->print_syscall(drakvuf, info, w->num, w->type, sc, std::move(args), origin);
+    s->print_syscall(drakvuf, info, w->num, w->type, sc, args, origin);
+    s->follow_named_call(drakvuf, info, w->num, w->type, sc, args, origin);
 
     if (s->disable_sysret || s->is_stopping())
         return VMI_EVENT_RESPONSE_NONE;
@@ -803,7 +897,8 @@ event_response_t win_syscalls::dispatcher_cb(drakvuf_t drakvuf, drakvuf_trap_inf
     trap.name = target.name;
     drakvuf_trap_info_t named_info = *info;
     named_info.trap = &trap;
-    this->print_syscall(drakvuf, &named_info, target.num, type, target.sc, std::move(args), origin);
+    this->print_syscall(drakvuf, &named_info, target.num, type, target.sc, args, origin);
+    this->follow_named_call(drakvuf, info, target.num, type, target.sc, args, origin);
 
     if (this->disable_sysret || this->is_stopping())
         return VMI_EVENT_RESPONSE_NONE;
@@ -955,6 +1050,9 @@ win_syscalls::win_syscalls(drakvuf_t drakvuf, const syscalls_config* config, out
     : syscalls_base(drakvuf, config, output)
     , win32k_profile{ config->win32k_profile ?: "" }
 {
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_OBJECT_HEADER", "Body", &this->object_body))
+        this->object_body = 0;
+
     auto vmi = vmi_lock_guard(drakvuf);
 
     if ( !this->is32bit )
@@ -1237,7 +1335,7 @@ event_response_t win_syscalls::delete_process_cb(drakvuf_t drakvuf, drakvuf_trap
 void win_syscalls::print_syscall(
     drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     int nr, const char* module, const syscall_t* sc,
-    std::vector<uint64_t> args, const syscall_origin& origin
+    std::vector<uint64_t> args, const syscall_origin& origin, const std::string& object_name
 )
 {
     // The trap is already named after the syscall when it is known
@@ -1254,7 +1352,9 @@ void win_syscalls::print_syscall(
                 // mutex... -- under capemon's name for it. At the kernel's
                 // entry the structure has the kernel's layout, also for WoW64.
                 fmt_args.push_back(keyval(sc->args[i].name, fmt::Xval(val)));
-                if ( sc->args[i].dir == DIR_IN || sc->args[i].dir == DIR_INOUT )
+                if ( !object_name.empty() )
+                    fmt_args.push_back(keyval(object_attributes_detail::lookup(sc->name, sc->args[i].name).label, fmt::Estr(object_name)));
+                else if ( sc->args[i].dir == DIR_IN || sc->args[i].dir == DIR_INOUT )
                 {
                     if (auto object = read_object_attributes(drakvuf, info, sc->name, sc->args[i].name,
                                 args[i], drakvuf_get_address_width(drakvuf) == 4))

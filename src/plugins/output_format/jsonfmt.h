@@ -115,6 +115,25 @@ namespace jsonfmt
 template <class T>
 constexpr bool print_data(std::ostream& os, const T& data, char sep);
 
+// std::quoted escapes the quote and the backslash only. A control character is no JSON either way,
+// and a line feed in a name the guest chose cut the record in two.
+inline void print_quoted(std::ostream& os, std::string_view text)
+{
+    static const char hex[] = "0123456789abcdef";
+    os << '"';
+    for (const char c : text)
+    {
+        const auto byte = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\')
+            os << '\\' << c;
+        else if (byte < 0x20)
+            os << "\\u00" << hex[byte >> 4] << hex[byte & 0xf];
+        else
+            os << c;
+    }
+    os << '"';
+}
+
 template <class T, class = void>
 class DataPrinter
 {
@@ -157,14 +176,14 @@ public:
     {
         // raw string produces malformed json
         // so force quoting it
-        os << std::quoted(data.value);
+        print_quoted(os, data.value);
         return true;
     }
 
     template <class Tv = T>
     static bool print(std::ostream& os, const fmt::Qstr<Tv>& data, char)
     {
-        os << std::quoted(data.value);
+        print_quoted(os, data.value);
         return true;
     }
 

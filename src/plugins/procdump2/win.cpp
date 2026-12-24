@@ -408,6 +408,20 @@ event_response_t win_procdump2::dispatcher(drakvuf_trap_info_t* info)
         return VMI_EVENT_RESPONSE_NONE;
     }
 
+    /* A thread runs one injected call at a time, and inject_function_call refuses a second one.
+     *
+     * What was removed above is this trap's own injection only: a call another trap injected
+     * (a DLL's pages read in for its hooks, a file being extracted, a delayed host process) may
+     * wait for I/O, and the APC that ends the wait comes through here. Such a thread can't
+     * work for a task. The task stays pending until an APC is delivered to a free one.
+     */
+    if (drakvuf_lookup_injection(drakvuf, info) ||
+        this->working_threads.find(info->attached_proc_data.tid) != this->working_threads.end())
+    {
+        PROCDUMP2_DEBUG(info, "Skip thread with an injected call in progress");
+        return VMI_EVENT_RESPONSE_NONE;
+    }
+
     /* Search first pending task. */
 
     /* Ensure that single thread attaches to single target process only.
@@ -612,7 +626,8 @@ bool win_procdump2::dispatch_host_wakeup(
         case procdump_stage::allocate_pool:
         case procdump_stage::copy_memory:
             PROCDUMP2_DEBUG_CTX(info, ctx, "Delayed host process wake up - delay it");
-            delay_execution(info, ctx->hosts[pidtid], 500);
+            if (!delay_execution(info, ctx->hosts[pidtid], 500))
+                restore(info, ctx->hosts[pidtid]);
             return true;
     }
 
@@ -793,9 +808,13 @@ void win_procdump2::dispatch_active_lookup_process(drakvuf_trap_info_t* info,
     else if (ctx->need_suspend)
     {
         PROCDUMP2_DEBUG_CTX(info, ctx, "Suspend target process");
-        suspend(info, ctx, ctx->working);
-        ctx->stage(procdump_stage::suspend);
-        ctx->need_suspend = false;
+        if (suspend(info, ctx, ctx->working))
+        {
+            ctx->stage(procdump_stage::suspend);
+            ctx->need_suspend = false;
+        }
+        else
+            requeue_task(info, ctx, false);
     }
     else
     {
@@ -807,9 +826,8 @@ void win_procdump2::dispatch_active_allocate_pool(drakvuf_trap_info_t* info,
     std::shared_ptr<win_procdump2_ctx> ctx)
 {
     addr_t pool = info->regs->rax;
-    if (pool && !is_timeouted())
+    if (pool && !is_timeouted() && pools->add(pool))
     {
-        pools->add(pool);
         ctx->pool = pools->get();
         if (!start_copy_memory(info, ctx))
         {
@@ -968,7 +986,7 @@ void win_procdump2::dispatch_active_target_wakeup(drakvuf_trap_info_t* info,
 bool win_procdump2::dispatch_pending_pending(drakvuf_trap_info_t* info,
     std::shared_ptr<win_procdump2_ctx> ctx)
 {
-    if (!is_timeouted())
+    if (!is_timeouted() && !ctx->gave_up)
         return dispatch_pending_on_run(info, ctx);
     else
         return dispatch_pending_on_timeout(info, ctx);
@@ -1207,8 +1225,11 @@ void win_procdump2::dispatch_new_do_suspend(drakvuf_trap_info_t* info,
         PROCDUMP2_DEBUG_CTX(info, ctx, "Suspend self-terminating");
         memcpy(&ctx->target.regs, info->regs, sizeof(x86_registers_t));
         ctx->need_suspend = false;
-        suspend(info, ctx, ctx->target);
-        ctx->stage(procdump_stage::suspend);
+        if (suspend(info, ctx, ctx->target))
+            ctx->stage(procdump_stage::suspend);
+        else
+            // It terminates now, so there is nothing left to dump
+            dispatch_pending_on_timeout_finish(info, ctx);
     }
 }
 
@@ -1250,7 +1271,8 @@ bool win_procdump2::dispatch_target_wakeup_target_wakeup(drakvuf_trap_info_t* in
             "Suspended target process wake up while not finished but "
             "working thread still active - keep alive"
         );
-        delay_execution(info, ctx->target, 100);
+        if (!delay_execution(info, ctx->target, 100))
+            restore(info, ctx->target);
     }
     else
     {
@@ -1273,6 +1295,7 @@ bool win_procdump2::dispatch_target_wakeup_target_wakeup(drakvuf_trap_info_t* in
 bool win_procdump2::dispatch_target_wakeup_default(drakvuf_trap_info_t* info,
     std::shared_ptr<win_procdump2_ctx> ctx)
 {
+    bool suspended = false;
     if (ctx->can_resuspend_target())
     {
         PROCDUMP2_DEBUG_CTX(info, ctx,
@@ -1280,9 +1303,9 @@ bool win_procdump2::dispatch_target_wakeup_default(drakvuf_trap_info_t* info,
             "(retries %d)"
             , ctx->target_suspend_count
         );
-        suspend(info, ctx, ctx->target);
+        suspended = suspend(info, ctx, ctx->target);
     }
-    else
+    if (!suspended)
     {
         ctx->stage(procdump_stage::target_wakeup);
         dispatch_target_wakeup(info, ctx);
@@ -1327,7 +1350,8 @@ void win_procdump2::allocate_pool(
     if (!inject_function_call(drakvuf, info, &regs, args.data(), args.size(), malloc_va, ctx->working.set_stack_marker()))
     {
         PROCDUMP2_DEBUG_CTX(info, ctx, "Failed to inject ExAllocatePoolWithTag");
-        throw -1;
+        requeue_task(info, ctx, false);
+        return;
     }
 
     ctx->working.ret_pid = info->attached_proc_data.pid;
@@ -1356,7 +1380,8 @@ void win_procdump2::copy_memory(drakvuf_trap_info_t* info,
     if (!inject_function_call(drakvuf, info, &regs, args.data(), args.size(), copy_virt_mem_va, ctx->working.set_stack_marker()))
     {
         PROCDUMP2_DEBUG_CTX(info, ctx, "Failed to inject MmCopyVirtualMemory");
-        throw -1;
+        requeue_task(info, ctx, true);
+        return;
     }
 
     ctx->current_dump_base = addr;
@@ -1378,7 +1403,8 @@ void win_procdump2::get_irql(drakvuf_trap_info_t* info, std::shared_ptr<win_proc
     if (!inject_function_call(drakvuf, info, &regs, nullptr, 0, current_irql_va, ctx->working.set_stack_marker()))
     {
         PROCDUMP2_DEBUG_CTX(info, ctx, "Failed to inject KeGetCurrentIrql");
-        throw -1;
+        requeue_task(info, ctx, false);
+        return;
     }
 
     ctx->working.ret_pid = info->attached_proc_data.pid;
@@ -1403,7 +1429,8 @@ void win_procdump2::lookup_process(drakvuf_trap_info_t* info,
     if (!inject_function_call(drakvuf, info, &regs, args.data(), args.size(), this->lookup_process_va, ctx->working.set_stack_marker()))
     {
         PROCDUMP2_DEBUG_CTX(info, ctx, "Failed to inject PsLookupProcessByProcessId");
-        throw -1;
+        requeue_task(info, ctx, false);
+        return;
     }
 
     ctx->working.ret_pid = info->attached_proc_data.pid;
@@ -1429,7 +1456,9 @@ void win_procdump2::deref_process(drakvuf_trap_info_t* info,
     if (!inject_function_call(drakvuf, info, &regs, args.data(), args.size(), this->deref_object_va, ctx->working.set_stack_marker()))
     {
         PROCDUMP2_DEBUG_CTX(info, ctx, "Failed to inject ObfDereferenceObject");
-        throw -1;
+        // The target runs again: all that is lost is that its EPROCESS keeps a reference
+        handle_workig_finish(info, ctx);
+        return;
     }
 
     ctx->working.ret_pid = info->attached_proc_data.pid;
@@ -1451,7 +1480,8 @@ void win_procdump2::resume(drakvuf_trap_info_t* info,
     if (!inject_function_call(drakvuf, info, &regs, args.data(), args.size(), resume_process_va, ctx->working.set_stack_marker()))
     {
         PROCDUMP2_DEBUG_CTX(info, ctx, "Failed to inject PsResumeProcess");
-        throw -1;
+        requeue_task(info, ctx, true);
+        return;
     }
 
     ctx->working.ret_pid = info->attached_proc_data.pid;
@@ -1461,14 +1491,14 @@ void win_procdump2::resume(drakvuf_trap_info_t* info,
     ctx->stage(procdump_stage::resume);
 }
 
-/* Inject PsSuspendProcess for target process.
+/* Inject PsSuspendProcess for target process. False if the thread refused the call.
  *
  * Notes
  *
  * The callee should set the correct state and save registers or
  * leave them as is.
  */
-void win_procdump2::suspend(drakvuf_trap_info_t* info,
+bool win_procdump2::suspend(drakvuf_trap_info_t* info,
     std::shared_ptr<win_procdump2_ctx> task_ctx,
     return_ctx& ret_ctx)
 {
@@ -1482,7 +1512,7 @@ void win_procdump2::suspend(drakvuf_trap_info_t* info,
             suspend_process_va, ret_ctx.set_stack_marker()) )
     {
         PROCDUMP2_DEBUG(info, "Failed to inject PsSuspendProcess");
-        throw -1;
+        return false;
     }
 
     ret_ctx.ret_pid = info->attached_proc_data.pid;
@@ -1490,9 +1520,11 @@ void win_procdump2::suspend(drakvuf_trap_info_t* info,
     ret_ctx.ret_tid = info->attached_proc_data.tid;
     ret_ctx.restored = false;
     task_ctx->target_suspend_count++;
+    return true;
 }
 
-void win_procdump2::delay_execution(drakvuf_trap_info_t* info,
+// False if the thread refused the call: it goes on as if it had not been delayed
+bool win_procdump2::delay_execution(drakvuf_trap_info_t* info,
     return_ctx& ctx,
     uint16_t msec)
 {
@@ -1509,13 +1541,14 @@ void win_procdump2::delay_execution(drakvuf_trap_info_t* info,
     if (!inject_function_call(drakvuf, info, &regs, args.data(), args.size(), delay_execution_va, ctx.set_stack_marker()))
     {
         PROCDUMP2_DEBUG(info, "Failed to inject KeDelayExecutionThread");
-        throw -1;
+        return false;
     }
 
     ctx.ret_pid = info->attached_proc_data.pid;
     ctx.ret_rsp = regs.rsp;
     ctx.ret_tid = info->attached_proc_data.tid;
     ctx.restored = false;
+    return true;
 }
 
 /*****************************************************************************
@@ -1862,6 +1895,20 @@ void win_procdump2::restore_worker(drakvuf_trap_info_t* info,
     //while handline KiDeliverApc hook.
     ctx->working.ret_pid = 0;
     this->working_threads.erase(info->attached_proc_data.tid);
+}
+
+/* The worker refused an injected call. It goes on with its own work, and the task waits for
+ * another one: to start over, or, when the dump has been begun (`give_up`), only to resume the
+ * target. A dump is written once from start to end, it can't be taken up in the middle.
+ */
+void win_procdump2::requeue_task(drakvuf_trap_info_t* info,
+    std::shared_ptr<win_procdump2_ctx> ctx, bool give_up)
+{
+    restore_worker(info, ctx);
+    ctx->gave_up |= give_up;
+    ctx->stage(procdump_stage::pending);
+    this->active.erase(ctx->target_process_pid);
+    this->pending[ctx->target_process_pid] = ctx;
 }
 
 void win_procdump2::save_file_metadata(std::shared_ptr<win_procdump2_ctx> ctx,

@@ -121,16 +121,18 @@ namespace procdump2_ns
 class pool_manager
 {
 public:
-    void add(addr_t base)
+    // False if the pool is known already
+    bool add(addr_t base)
     {
         if (unused.find(base) != unused.end() ||
             used.find(base) != used.end())
         {
             PRINT_DEBUG("[PROCDUMP] Re-add pool %#lx\n", base);
-            throw -1;
+            return false;
         }
 
         unused.insert(base);
+        return true;
     }
 
     void free(addr_t base)
@@ -276,6 +278,8 @@ private:
 public:
     /* Basic context */
     bool need_suspend{false};
+    /* The dump was begun and can't be finished: only resume the target. */
+    bool gave_up{false};
     /* For self-terminating process working thread injects PsSuspendProcess.
      * Thus it should remove task.
      */
@@ -377,6 +381,9 @@ public:
 
     const char* status() const
     {
+        if (gave_up)
+            return "Fail";
+
         switch (m_stage)
         {
             case procdump_stage::finished:

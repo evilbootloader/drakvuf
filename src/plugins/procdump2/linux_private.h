@@ -161,6 +161,10 @@ struct linux_procdump_task_t
 {
     std::string data_file_name;
     addr_t process_base;
+    addr_t mm = 0;
+    addr_t dtb = 0;
+    std::string name;           // where it can't be read from the task any more
+    bool truncated = false;     // part of its memory is left out for its size
     const uint64_t idx = 0;
     bool reason = 0;
     std::unique_ptr<ProcdumpWriter> writer;

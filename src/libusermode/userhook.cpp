@@ -1231,7 +1231,9 @@ static event_response_t copy_on_write_ret_cb(drakvuf_t drakvuf, drakvuf_trap_inf
             hook->shared = false;
             hook->pid = proc_data.pid;
 
-            make_trap(vmi, drakvuf, info->regs->cr3, hook, hook_va);
+            // Not HOOK_OK, it would be left in place when the process and its targets are gone
+            if (make_trap(vmi, drakvuf, info->regs->cr3, hook, hook_va))
+                hook->state = HOOK_OK;
         }
     }
 

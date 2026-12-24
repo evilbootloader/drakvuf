@@ -129,6 +129,11 @@
 #define DUMP_MAX_BYTES (64ULL << 20)
 #define DUMP_NAME_REFUSED "(not dumped: size above ceiling)"
 
+// All dumps of a trace. The one above is no limit on their number: 60 refused mprotect calls
+// left 3.75 GiB on the host in 10 s. Past it there is the record and no file, as above.
+#define DUMP_MAX_TOTAL_BYTES (2ULL << 30)
+#define DUMP_NAME_TOTAL "(not dumped: the trace's dumps are at their ceiling)"
+
 static void save_file_metadata(const proc_data_t* proc,
     const char* file_path,
     const char* data_file_name,
@@ -229,6 +234,12 @@ bool dump_memory_region(
         goto printout;
     }
 
+    if (len_bytes > DUMP_MAX_TOTAL_BYTES - plugin->dumped_bytes)
+    {
+        display_file = DUMP_NAME_TOTAL;
+        goto printout;
+    }
+
     aligned_addr = ctx->addr & ~(VMI_PS_4KB - 1);
     intra_page_offset = ctx->addr & (VMI_PS_4KB - 1);
 
@@ -294,6 +305,9 @@ bool dump_memory_region(
 
     display_file = (const char*)file;
 
+    // The same memory dumped again replaces its file
+    if (access(file_path, F_OK) != 0)
+        plugin->dumped_bytes += len_bytes;
     if (rename(tmp_file_path, file_path) != 0)
         goto done;
 
@@ -516,6 +530,7 @@ void memdump::setup_usermode_dotnet_hooks(const memdump_config* c)
 memdump::memdump(drakvuf_t drakvuf, const memdump_config* c, output_format_t output)
     : pluginex(drakvuf, output)
     , dumps_count()
+    , dumped_bytes()
     , memdump_dir(c->memdump_dir)
     , dll_base_rva(0)
     , dll_base_wow_rva(0)

@@ -197,6 +197,14 @@ event_response_t ebpfmon::sys_bpf_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
 ebpfmon::ebpfmon(drakvuf_t drakvuf, output_format_t output)
     : pluginex(drakvuf, output)
 {
+    // security_bpf(int cmd, union bpf_attr *attr, unsigned int size) is called with the kernel's
+    // copy of the attributes, before the command is carried out. At the system call's entry they
+    // are the caller's: not there to be read when it has not touched the page yet, and still its
+    // to change. Not seen here: calls refused for the attributes' size or address.
+    ebpfhook = createSyscallHook("security_bpf", &ebpfmon::sys_bpf_cb, "bpf");
+    if (nullptr != ebpfhook)
+        return;
+
     // Since 5.14 the compiler usually folds __do_sys_bpf into its caller and
     // the body is __sys_bpf(int cmd, bpfptr_t uattr, unsigned int size). A
     // bpfptr_t travels in two registers, pointer first, so cmd and the
@@ -206,7 +214,7 @@ ebpfmon::ebpfmon(drakvuf_t drakvuf, output_format_t output)
         ebpfhook = createSyscallHook("__sys_bpf", &ebpfmon::sys_bpf_cb, "bpf");
     if (nullptr == ebpfhook)
     {
-        fprintf(stderr, "[EBPFMON] Neither __do_sys_bpf nor __sys_bpf found, ebpfmon disabled\n");
+        fprintf(stderr, "[EBPFMON] None of security_bpf, __do_sys_bpf and __sys_bpf found, ebpfmon disabled\n");
         return;
     }
 }

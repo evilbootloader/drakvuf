@@ -126,6 +126,17 @@ struct ApimonReturnHookData : PluginResult
 
 }
 
+// What is kept per process grows with every place its calls come from, and a process can map a
+// system DLL again and again and call from each view. Past these the cache is started over.
+static constexpr size_t MAX_MODULES = 4096;                 // of a process
+static constexpr size_t MAX_UNWIND_TABLES = 16384;
+static constexpr size_t MAX_UNWIND_BYTES = 128ULL << 20;    // of all processes, their DLLs' come to about 25 MiB
+
+static size_t table_bytes(const apimon_unwind_table& entry)
+{
+    return entry.table ? entry.table->size() * sizeof(x64_unwind::runtime_function) : 0;
+}
+
 static event_response_t delete_process_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto plugin  = get_trap_plugin<apimon>(info);
@@ -145,7 +156,10 @@ static event_response_t delete_process_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
     {
         std::lock_guard<std::mutex> lock(plugin->unwind_mtx);
         auto& tables = plugin->unwind_tables;
-        tables.erase(tables.lower_bound({ pid, 0 }), tables.upper_bound({ pid, ~addr_t(0) }));
+        const auto first = tables.lower_bound({ pid, 0 }), last = tables.upper_bound({ pid, ~addr_t(0) });
+        for (auto it = first; it != last; ++it)
+            plugin->unwind_bytes -= table_bytes(it->second);
+        tables.erase(first, last);
     }
     plugin->returns.forget_process(pid);
     return VMI_EVENT_RESPONSE_NONE;
@@ -803,7 +817,10 @@ std::optional<apimon_module> apimon::find_module(drakvuf_t drakvuf, addr_t proce
                     .system = system
                 };
                 std::lock_guard<std::mutex> lock(this->procs_mtx);
-                this->procs[pid].push_back(module);
+                auto& modules = this->procs[pid];
+                if (modules.size() >= MAX_MODULES)
+                    modules.clear();
+                modules.push_back(module);
                 return module;
             }
         }
@@ -873,8 +890,18 @@ std::shared_ptr<const std::vector<x64_unwind::runtime_function>> apimon::unwind_
     };
 
     auto table = read();
+    apimon_unwind_table entry{ table, now };
+    const size_t bytes = table_bytes(entry);
     std::lock_guard<std::mutex> lock(this->unwind_mtx);
-    this->unwind_tables[key] = apimon_unwind_table{ table, now };
+    if (this->unwind_tables.size() >= MAX_UNWIND_TABLES || this->unwind_bytes + bytes > MAX_UNWIND_BYTES)
+    {
+        // A table in use stays until its user is done
+        this->unwind_tables.clear();
+        this->unwind_bytes = 0;
+    }
+    auto& slot = this->unwind_tables[key];
+    this->unwind_bytes += bytes - table_bytes(slot);
+    slot = std::move(entry);
     return table;
 }
 

@@ -132,6 +132,17 @@ private:
     uint64_t procdumps_count{0};
     std::set<vmi_pid_t> finished;
 
+    // A process as one of its threads leads to it
+    struct linux_process
+    {
+        addr_t task{0};     // task_struct of the thread
+        addr_t mm{0};
+        addr_t dtb{0};
+        std::string name{}; // where it can't be read from the task any more
+    };
+    // Running on after their main thread has left
+    std::map<vmi_pid_t, linux_process> without_main_thread;
+
     uint32_t timeout{0};
     vmi_pid_t dump_process_on_finish{0};
     bool dump_new_processes_on_finish{0};
@@ -139,7 +150,7 @@ private:
     std::vector<vmi_pid_t> running_processes_on_start;
     const std::filesystem::path procdump_dir;
     dump_compression_t const dump_compression;
-    bool const use_maple_tree{false};
+    bool use_maple_tree{false};
     const exclude_matcher exclude;
     int address_width = drakvuf_get_address_width(drakvuf) * 8;
     uint32_t begin_stop_at{0};
@@ -149,11 +160,13 @@ private:
     void read_range_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list);
     void read_range_leafes(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list);
     void read_arange_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list);
-    std::vector<vm_area_info> get_vmas_from_maple_tree(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data);
-    std::vector<vm_area_info> get_vmas_from_list(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data);
+    std::vector<vm_area_info> get_vmas_from_maple_tree(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm);
+    std::vector<vm_area_info> get_vmas_from_list(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm);
 
     void start_copy_memory(drakvuf_t drakvuf, vmi_instance_t vmi, std::shared_ptr<linux_procdump_task_t> task, std::vector<vm_area_info> vma_list);
     void start_dump_process(vmi_pid_t pid, bool reason);
+    void start_dump_process(const linux_process& process, bool reason);
+    bool read_mm(addr_t task, addr_t* mm);
 
     bool is_process_handled(vmi_pid_t pid);
     void dump_zero_page(std::shared_ptr<linux_procdump_task_t> task);
@@ -171,6 +184,7 @@ private:
     void save_file_metadata(std::shared_ptr<linux_procdump_task_t> task);
     std::vector<vmi_pid_t> get_running_processes();
 
+    event_response_t acct_collect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t do_exit_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 };
 

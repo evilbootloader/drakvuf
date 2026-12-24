@@ -618,6 +618,7 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
                 print_extraction_failure(info, task->filename,
                     "Writes during extraction exceeded the deferred-write cap; the copy is incomplete");
             task->deferred_dropped = true;
+            task->incomplete = true;
             PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] Dropped a deferred NtWriteFile of %" PRIu64 " bytes\n"
                 , info->event_uid
                 , info->attached_proc_data.pid, info->attached_proc_data.tid, len
@@ -755,6 +756,9 @@ win_fileextractor::error win_fileextractor::dispatch_task(
         g_get_real_time() / G_USEC_PER_SEC - begin_stop_at > timeout)
     {
         print_extraction_failure(info, task.filename, "Timeout");
+        task.incomplete = true;
+        if (task.idx)
+            update_file_metadata(info, task);
         return error::error;
     }
 
@@ -1787,6 +1791,8 @@ void win_fileextractor::update_file_metadata(drakvuf_trap_info_t* info,
         "FileHash",
         json_object_new_string(task.file_sha256.data()));
 
+    if (task.incomplete)
+        json_object_object_add(jobj, "Incomplete", json_object_new_boolean(true));
 
     fseek(fp, 0, SEEK_SET);
     fprintf(fp, "%s\n", json_object_get_string(jobj));

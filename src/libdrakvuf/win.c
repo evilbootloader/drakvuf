@@ -122,6 +122,9 @@
 
 bool fill_wow_offsets(drakvuf_t drakvuf, size_t size, const char* names [][2]);
 
+/* The lists walked below are the guest's: one that loops without coming back to its head never ends */
+#define MAX_MODULES 16384
+
 static void free_module_info(module_info_t* module_info)
 {
     if (!module_info) return;
@@ -138,8 +141,11 @@ bool win_enumerate_module_info_ctx(drakvuf_t drakvuf, addr_t module_list_head, a
     addr_t next_module = module_list_head;
 
     /* walk the module list */
-    while (1)
+    for (size_t seen = 0; ; seen++)
     {
+        if (seen > MAX_MODULES)
+            return false;
+
         /* follow the next pointer */
         addr_t tmp_next = 0;
         ctx->addr = next_module;
@@ -212,8 +218,11 @@ bool win_enumerate_module_info_ctx_wow(drakvuf_t drakvuf, addr_t module_list_hea
     addr_t next_module = module_list_head;
 
     /* walk the module list */
-    while (1)
+    for (size_t seen = 0; ; seen++)
     {
+        if (seen > MAX_MODULES)
+            return false;
+
         /* follow the next pointer */
         uint32_t tmp_next = 0;
         ctx->addr = next_module;

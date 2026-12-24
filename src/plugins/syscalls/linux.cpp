@@ -348,7 +348,14 @@ std::optional<std::string> linux_syscalls::resolve_module(drakvuf_t drakvuf, dra
     if (drakvuf_linux_find_vma(drakvuf, task, addr, &start, &end))
     {
         std::lock_guard<std::mutex> lock(this->mappings_mtx);
+        const size_t bytes = sizeof(mapping) + name.size();
+        if (this->mappings_bytes + bytes > MAX_MAPPINGS_BYTES || this->mappings[key].size() >= MAX_MAPPINGS_PER_MM)
+        {
+            this->mappings.clear();
+            this->mappings_bytes = 0;
+        }
         this->mappings[key].push_back({ start, end, name });
+        this->mappings_bytes += bytes;
     }
     return name;
 }

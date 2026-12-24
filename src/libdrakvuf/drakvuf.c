@@ -891,6 +891,18 @@ bool drakvuf_get_process_data(drakvuf_t drakvuf, addr_t process_base, proc_data_
     return success;
 }
 
+/* What was read ends at the limit, not where the guest's string does: said in the string, since
+ * a reader of the trace would take it for all of it. The string is malloc'd. */
+static char* mark_cut(char* str, size_t length)
+{
+    static const char note[] = " [cut by DRAKVUF]";
+    char* longer = realloc(str, length + sizeof(note));
+    if (!longer)
+        return str;
+    memcpy(longer + length, note, sizeof(note));
+    return longer;
+}
+
 char* drakvuf_read_ascii_str(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t addr)
 {
     drakvuf_reader_lock(drakvuf);
@@ -905,7 +917,8 @@ char* drakvuf_read_ascii_str(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
 
     drakvuf_reader_unlock(drakvuf);
 
-    return ret;
+    size_t length = ret ? strlen(ret) : 0;
+    return length >= VMI_READ_STR_MAX ? mark_cut(ret, length) : ret;
 }
 
 static unicode_string_t* _drakvuf_read_unicode_common(drakvuf_t drakvuf, const access_context_t* ctx)
@@ -1034,7 +1047,7 @@ size_t drakvuf_wchar_string_length(drakvuf_t drakvuf, const access_context_t* ct
 
     size_t str_len = 0;
     uint16_t wchar = 1;
-    for ( ; wchar ; str_len += 2 )
+    for ( ; wchar && str_len < VMI_READ_STR_MAX ; str_len += 2 )
     {
         mutable_ctx.addr = ctx->addr + str_len;
         if ( VMI_FAILURE == vmi_read_16(vmi, &mutable_ctx, &wchar) )
@@ -1054,6 +1067,11 @@ static unicode_string_t* _drakvuf_read_wchar_array(drakvuf_t drakvuf, const acce
     vmi_instance_t vmi = drakvuf_vmi(drakvuf);
 
     unicode_string_t us;
+
+    // The length is the guest's too, where it is a field of a structure
+    const bool cut = length >= VMI_READ_STR_MAX / 2;
+    if ( cut )
+        length = VMI_READ_STR_MAX / 2;
 
     us.length = length * 2;
     us.contents = (uint8_t*)g_try_malloc0(sizeof(uint8_t) * (length * 2 + 2));
@@ -1090,6 +1108,12 @@ static unicode_string_t* _drakvuf_read_wchar_array(drakvuf_t drakvuf, const acce
         memset((void*) out, 0, sizeof(*out));
         free(out);
         return NULL;
+    }
+
+    if ( cut && out->contents )
+    {
+        out->contents = (uint8_t*)mark_cut((char*)out->contents, strlen((char*)out->contents));
+        out->length = strlen((char*)out->contents);
     }
 
     return out;
