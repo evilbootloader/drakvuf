@@ -125,6 +125,10 @@ public:
 
     /* Offsets */
     std::array<size_t, procmon_ns::__LINUX_OFFSET_MAX> offsets;
+    // task_struct.fs and fs_struct.pwd, 0 where the profile has them not: an
+    // exec is then printed without Cwd
+    addr_t task_fs = 0;
+    addr_t fs_pwd = 0;
 
     /* Hooks */
     std::unique_ptr<libhook::SyscallHook> exec_hook;
@@ -163,6 +167,7 @@ public:
     bool get_struct_field_pointer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t struct_addr, int offset_field, addr_t* value);
     std::string get_string_from_struct(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t struct_base, int offset_field);
 
+    std::string get_cwd(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     procmon_ns::task_creds get_current_credentials(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     bool get_cred_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t struct_cred, int offset_field, uint32_t* value);
 

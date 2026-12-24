@@ -1396,12 +1396,27 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
 
     // A relative path is resolved from the working directory, unless a
     // dirfd says from where: FileName stays as the process passed it, and
-    // Cwd says what it is relative to.
+    // Cwd, or the dirfd's own path (`dirfd_path`, `olddirfd_path`,
+    // `newdirfd_path`), says what it is relative to. An empty path can be the
+    // descriptor's file itself (AT_EMPTY_PATH).
     bool relative = false;
-    auto from_cwd = [&relative](const char* path, int dirfd = AT_FDCWD)
+    auto from_cwd = [&relative](const char* path)
     {
-        if (path && path[0] && path[0] != '/' && dirfd == AT_FDCWD)
+        if (path && path[0] && path[0] != '/')
             relative = true;
+    };
+    auto from_dirfd = [&](const char* path, uint64_t arg, const std::string& name)
+    {
+        const int dirfd = static_cast<int>(arg);
+        params.args[name] = std::to_string(dirfd);
+        if (dirfd == AT_FDCWD)
+            from_cwd(path);
+        else if (path && path[0] != '/')
+        {
+            std::string directory = get_filename_from_fd(drakvuf, info, dirfd);
+            if (!directory.empty())
+                params.args[name + "_path"] = directory;
+        }
     };
 
     // Extract file information based on syscall type
@@ -1450,12 +1465,11 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_openat2:
         {
             // int openat(int dirfd, const char *pathname, int flags, mode_t mode)
-            params.args["dirfd"] = std::to_string((int)arg0);
             char* pathname = read_user_string(drakvuf, info, arg1);
+            from_dirfd(pathname, arg0, "dirfd");
             if (pathname)
             {
                 params.filename = pathname;
-                from_cwd(pathname, (int)arg0);
                 g_free(pathname);
             }
             params.args["flags"] = std::to_string(arg2);
@@ -1550,12 +1564,11 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_readlinkat:
         {
             // syscalls with (int dirfd, const char *pathname, ...)
-            params.args["dirfd"] = std::to_string((int)arg0);
             char* pathname = read_user_string(drakvuf, info, arg1);
+            from_dirfd(pathname, arg0, "dirfd");
             if (pathname)
             {
                 params.filename = pathname;
-                from_cwd(pathname, (int)arg0);
                 g_free(pathname);
             }
             break;
@@ -1566,20 +1579,18 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_linkat:
         {
             // syscalls with (int olddirfd, const char *oldpath, int newdirfd, const char *newpath, ...)
-            params.args["olddirfd"] = std::to_string((int)arg0);
             char* oldpath = read_user_string(drakvuf, info, arg1);
+            from_dirfd(oldpath, arg0, "olddirfd");
             if (oldpath)
             {
                 params.filename = oldpath;
-                from_cwd(oldpath, (int)arg0);
                 g_free(oldpath);
             }
-            params.args["newdirfd"] = std::to_string((int)arg2);
             char* newpath = read_user_string(drakvuf, info, arg3);
+            from_dirfd(newpath, arg2, "newdirfd");
             if (newpath)
             {
                 params.args["newpath"] = newpath;
-                from_cwd(newpath, (int)arg2);
                 g_free(newpath);
             }
             break;
@@ -1596,12 +1607,11 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
                 params.filename = target;
                 g_free(target);
             }
-            params.args["newdirfd"] = std::to_string((int)arg1);
             char* linkpath = read_user_string(drakvuf, info, arg2);
+            from_dirfd(linkpath, arg1, "newdirfd");
             if (linkpath)
             {
                 params.args["newpath"] = linkpath;
-                from_cwd(linkpath, (int)arg1);
                 g_free(linkpath);
             }
             break;

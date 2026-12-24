@@ -210,6 +210,26 @@ std::string linux_procmon::get_string_from_struct(drakvuf_t drakvuf, drakvuf_tra
     return result;
 }
 
+// The working directory of the calling task, fs->pwd: where the command
+// line's relative names start. "" when it cannot be read.
+std::string linux_procmon::get_cwd(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    if (!this->task_fs || !this->fs_pwd)
+        return {};
+
+    addr_t fs = 0;
+    {
+        vmi_reader_guard vmi(drakvuf);
+        if (VMI_FAILURE == vmi_read_addr_va(vmi, info->proc_data.base_addr + this->task_fs, 0, &fs) || !fs)
+            return {};
+    }
+
+    char* path = drakvuf_get_filepath_from_path(drakvuf, fs + this->fs_pwd);
+    std::string result = path ?: "";
+    g_free(path);
+    return result;
+}
+
 static std::pair<std::string, std::map<std::string, std::string>> parse_top_stack(drakvuf_t drakvuf, drakvuf_trap_info_t* info, std::unordered_set<std::string> filter, uint64_t p, uint32_t argc, uint32_t envc)
 {
     if (!p)
@@ -579,6 +599,10 @@ event_response_t linux_procmon::execve_ret_cb(drakvuf_t drakvuf, drakvuf_trap_in
     if (!filename.empty())
         extra_args.emplace_back(keyval("FileName", fmt::Estr(filename)));
 
+    auto cwd = get_cwd(drakvuf, info);
+    if (!cwd.empty())
+        extra_args.emplace_back(keyval("Cwd", fmt::Estr(cwd)));
+
     uint32_t pgid;
     if (drakvuf_get_process_group_id(drakvuf, info->proc_data.base_addr, &pgid))
         extra_args.emplace_back(keyval("PGID", fmt::Nval(pgid)));
@@ -659,6 +683,13 @@ linux_procmon::linux_procmon(drakvuf_t drakvuf, const procmon_config* config, ou
     {
         PRINT_DEBUG("[PROCMON] Failed to get offsets.\n");
         return;
+    }
+
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "task_struct", "fs", &this->task_fs) ||
+        !drakvuf_get_kernel_struct_member_rva(drakvuf, "fs_struct", "pwd", &this->fs_pwd))
+    {
+        PRINT_DEBUG("[PROCMON] No offsets of the working directory.\n");
+        this->task_fs = this->fs_pwd = 0;
     }
 
     // to maintain backward compatibility
