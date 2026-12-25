@@ -490,6 +490,9 @@ enum
     CURDIR_HANDLE,
     CURDIR_DOSPATH,
     CLIENT_ID_UNIQUE_THREAD,
+    PROCESS_PEB,
+    PROCESS_ACTIVE_THREADS,
+    PEB_PROCESS_PARAMETERS,
     __WINDOWS_OFFSET_MAX
 };
 
@@ -502,6 +505,9 @@ static const char* windows_offset_names[__WINDOWS_OFFSET_MAX][2] =
     [CURDIR_HANDLE]                        = { "_CURDIR", "Handle" },
     [CURDIR_DOSPATH]                       = { "_CURDIR", "DosPath" },
     [CLIENT_ID_UNIQUE_THREAD]              = { "_CLIENT_ID", "UniqueThread" },
+    [PROCESS_PEB]                          = { "_EPROCESS", "Peb" },
+    [PROCESS_ACTIVE_THREADS]               = { "_EPROCESS", "ActiveThreads" },
+    [PEB_PROCESS_PARAMETERS]               = { "_PEB", "ProcessParameters" },
 };
 
 } // procmon_ns

@@ -170,11 +170,251 @@ struct process_visitor_ctx
 
 } // namespace
 
+/*
+ * A UNICODE_STRING of a process, which that process or its creator filled in. GetCommandLineW gives a
+ * program the characters up to the NUL whatever Length says, so whoever goes by Length can be shown less:
+ * read to the NUL here. MaximumLength is not looked at, and an unpaired surrogate is replaced, for either
+ * would otherwise make the text unreadable (vmi_read_unicode_str).
+ */
+static std::optional<std::string> read_text(drakvuf_t drakvuf, access_context_t ctx, addr_t string, size_t pointer_size)
+{
+    vmi_reader_guard vmi(drakvuf);
+    uint16_t length = 0;
+    addr_t buffer = 0;
+
+    ctx.addr = string;
+    if (VMI_SUCCESS != vmi_read_16(vmi, &ctx, &length))
+        return {};
+
+    ctx.addr = string + pointer_size;
+    if (VMI_SUCCESS != vmi_read(vmi, &ctx, pointer_size, &buffer, nullptr))
+        return {};
+
+    if (!buffer)
+        return length ? std::nullopt : std::make_optional<std::string>();
+
+    ctx.addr = buffer;
+    // Counts the NUL. 0 where a page before it cannot be read, and then the text goes on for longer than is known
+    const size_t to_nul = drakvuf_wchar_string_length(drakvuf, &ctx);
+    if (!to_nul)
+        return {};
+
+    const size_t count = to_nul - 1;
+    std::vector<gunichar2> text(count + 1);
+    if (count && VMI_SUCCESS != vmi_read(vmi, &ctx, count * sizeof(gunichar2), text.data(), nullptr))
+        return {};
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        const bool high = text[i] >= 0xD800 && text[i] < 0xDC00;
+        if (high && text[i + 1] >= 0xDC00 && text[i + 1] < 0xE000)
+            ++i;
+        else if (text[i] >= 0xD800 && text[i] < 0xE000)
+            text[i] = 0xFFFD;
+    }
+
+    gchar* utf8 = g_utf16_to_utf8(text.data(), count, nullptr, nullptr, nullptr);
+    if (!utf8)
+        return {};
+    std::string result(utf8);
+    g_free(utf8);
+
+    if (to_nul >= VMI_READ_STR_MAX / 2)
+        result += " [cut by DRAKVUF]";
+    return result;
+}
+
+/*
+ * What the process has in its own memory. The kernel puts it there while it creates the process, from
+ * the creator's parameters as it captured them. Until the process runs its creator can write there, and
+ * from then on the process can: the creator's memory, which it changes as it likes, is not read.
+ */
+static process_parameters read_own_parameters(win_procmon* f, drakvuf_t drakvuf, addr_t process)
+{
+    process_parameters own;
+
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB
+    );
+    if (!drakvuf_get_process_dtb(drakvuf, process, &ctx.dtb))
+        return own;
+
+    vmi_reader_guard vmi(drakvuf);
+    // The page tables may lie where those of an earlier process did
+    vmi_v2pcache_flush(vmi, ctx.dtb);
+
+    // A 32-bit program of an x64 Windows reads a copy of its own. Where the kernel does not make it
+    // with the first, the process does as it starts: it is not there yet, and the first is what it will be.
+    if (f->peb32_process_parameters)
+    {
+        const addr_t peb32 = drakvuf_get_wow_peb(drakvuf, &ctx, process);
+        if (peb32)
+        {
+            // Of the 32-bit _RTL_USER_PROCESS_PARAMETERS, which the kernel's symbols do not have
+            constexpr addr_t IMAGE_PATH_NAME32 = 0x38, COMMAND_LINE32 = 0x40;
+            uint32_t parameters32 = 0;
+
+            ctx.addr = peb32 + f->peb32_process_parameters;
+            if (VMI_SUCCESS != vmi_read_32(vmi, &ctx, &parameters32))
+                return own;
+            if (parameters32)
+            {
+                own.image_path = read_text(drakvuf, ctx, parameters32 + IMAGE_PATH_NAME32, sizeof(uint32_t));
+                own.command_line = read_text(drakvuf, ctx, parameters32 + COMMAND_LINE32, sizeof(uint32_t));
+                return own;
+            }
+        }
+    }
+
+    addr_t peb = 0;
+    ctx.addr = process + f->offsets[PROCESS_PEB];
+    if (VMI_SUCCESS != vmi_read_addr(vmi, &ctx, &peb) || !peb)
+        return own;
+
+    addr_t parameters = 0;
+    ctx.addr = peb + f->offsets[PEB_PROCESS_PARAMETERS];
+    if (VMI_SUCCESS != vmi_read_addr(vmi, &ctx, &parameters) || !parameters)
+        return own;
+
+    const size_t pointer_size = drakvuf_get_address_width(drakvuf);
+    own.image_path = read_text(drakvuf, ctx, parameters + f->offsets[USER_PROCESS_PARAMS_IMAGEPATHNAME], pointer_size);
+    own.command_line = read_text(drakvuf, ctx, parameters + f->offsets[USER_PROCESS_PARAMS_COMMANDLINE], pointer_size);
+    return own;
+}
+
+// null in the record where it could not be read, which "" is not
+static std::optional<fmt::Qstr<const char*>> printable(const std::optional<std::string>& text)
+{
+    if (!text)
+        return {};
+    return fmt::Qstr<const char*>(text->c_str());
+}
+
+// The same, as the CommandLine of a creation is printed
+static std::optional<fmt::Qstr<const char*>> printable_escaped(const std::optional<std::string>& text)
+{
+    if (!text)
+        return {};
+    gchar* escaped = g_strescape(text->c_str(), nullptr);
+    fmt::Qstr<const char*> result(escaped);
+    g_free(escaped);
+    return result;
+}
+
+/*
+ * "ProcessStart": a record of the new process, not of a call. It is printed when its first thread is let
+ * run, or once its creation is printed, whichever is later, and again if only a later try could read it.
+ */
+static void print_process_start(win_procmon* f, drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid)
+{
+    auto it = f->starting.find(pid);
+    if (it == f->starting.end())
+        return;
+
+    const auto& child = it->second;
+    proc_data_t proc_data{};
+    if (!drakvuf_get_process_data(drakvuf, child.process, &proc_data))
+        return; // retry_process_start tries again
+
+    fmt::print(f->m_output_format, "procmon", drakvuf, nullptr,
+        keyval("TimeStamp", TimeVal{UNPACK_TIMEVAL(info->timestamp)}),
+        keyval("PID", fmt::Nval(pid)),
+        keyval("PPID", fmt::Nval(proc_data.ppid)),
+        keyval("TID", fmt::Nval(child.tid)),
+        keyval("UserId", fmt::Nval(proc_data.userid)),
+        keyval("ProcessName", fmt::Estr(proc_data.name)),
+        keyval("Method", fmt::Qstr("ProcessStart")),
+        keyval("EventUID", fmt::Xval(info->event_uid)),
+        keyval("ImagePathName", printable(child.own.image_path)),
+        keyval("CommandLine", printable_escaped(child.own.command_line))
+    );
+    g_free(const_cast<char*>(proc_data.name));
+
+    if (child.own.command_line)
+        f->starting.erase(it);
+}
+
+/*
+ * At the process's own calls, while its command line is not known: a page of it was not there when it
+ * began to run, or that moment was missed.
+ */
+static void retry_process_start(win_procmon* f, drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto it = f->starting.find(info->proc_data.pid);
+    if (it == f->starting.end() || !it->second.announced)
+        return;
+
+    auto& child = it->second;
+    child.own = read_own_parameters(f, drakvuf, child.process);
+    // That it cannot be read is said once
+    if (!child.own.command_line && child.tid)
+        return;
+
+    child.tid = info->proc_data.tid;
+    print_process_start(f, drakvuf, info, info->proc_data.pid);
+}
+
+static event_response_t insert_thread_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto plugin = get_trap_plugin<win_procmon>(info);
+    // PETHREAD Thread, PEPROCESS Process
+    addr_t process = drakvuf_get_function_argument(drakvuf, info, 2);
+    if (!drakvuf_is_process(drakvuf, info->regs->cr3, process))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    uint32_t threads = 0;
+    {
+        vmi_reader_guard vmi(drakvuf);
+        if (VMI_SUCCESS != vmi_read_32_va(vmi, process + plugin->offsets[PROCESS_ACTIVE_THREADS], 0, &threads))
+            return VMI_EVENT_RESPONSE_NONE;
+    }
+
+    // The first thread of a process, which has its parameters by now and cannot have run
+    vmi_pid_t pid = 0;
+    if (threads || !drakvuf_get_process_pid(drakvuf, process, &pid) || !pid)
+        return VMI_EVENT_RESPONSE_NONE;
+
+    starting_process child;
+    child.process = process;
+
+    auto creation = plugin->creating.find(info->proc_data.tid);
+    if (creation != plugin->creating.end())
+        creation->second = { pid, read_own_parameters(plugin, drakvuf, process) };
+    else
+        // NtCreateProcessEx has returned and is printed; this is its creator's NtCreateThreadEx
+        child.announced = true;
+
+    plugin->starting[pid] = child;
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+/*
+ * A new thread comes here once it is let run, for a process created suspended when it is resumed, and
+ * before it has executed anything in user mode. What the creator wrote into the process meanwhile is
+ * what the program will read.
+ */
+static event_response_t begin_thread_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto plugin = get_trap_plugin<win_procmon>(info);
+
+    auto it = plugin->starting.find(info->proc_data.pid);
+    if (it == plugin->starting.end() || it->second.tid)
+        return VMI_EVENT_RESPONSE_NONE;
+
+    auto& child = it->second;
+    child.tid = info->proc_data.tid;
+    child.own = read_own_parameters(plugin, drakvuf, child.process);
+    // Else NtCreateUserProcess has not returned yet, and process_creation_return_hook prints it
+    if (child.announced)
+        print_process_start(plugin, drakvuf, info, info->proc_data.pid);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
 static void print_process_creation_result(
     win_procmon* f, drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     reg_t status, addr_t new_process_handle, vmi_pid_t new_pid,
     addr_t new_thread_handle, uint32_t new_tid,
-    addr_t user_process_parameters_addr)
+    addr_t user_process_parameters_addr, const created_process& child)
 {
     addr_t cmdline_addr = user_process_parameters_addr + f->offsets[USER_PROCESS_PARAMS_COMMANDLINE];
     addr_t imagepath_addr = user_process_parameters_addr + f->offsets[USER_PROCESS_PARAMS_IMAGEPATHNAME];
@@ -224,6 +464,12 @@ static void print_process_creation_result(
         drakvuf_get_process_data(drakvuf, process, &proc_data);
     }
 
+    // NewPid and the creator's strings are from its memory after the call, where it can have put anything:
+    // the handles, or the strings, of something else. Child* is what the kernel made.
+    std::optional<fmt::Nval<vmi_pid_t>> child_pid;
+    if (child.pid)
+        child_pid = fmt::Nval(child.pid);
+
     fmt::print(f->m_output_format, "procmon", drakvuf, info,
         keyval("Status", fmt::Xval(status)),
         keyval("NewProcessHandle", fmt::Xval(new_process_handle)),
@@ -234,7 +480,10 @@ static void print_process_creation_result(
         keyval("ImagePathName", fmt::Qstr(imagepath)),
         keyval("DllPath", fmt::Qstr(dllpath)),
         keyval("CWD", fmt::Qstr(curdir)),
-        keyval("Bitness", fmt::Nval(static_cast<int>(proc_data.bitness)))
+        keyval("Bitness", fmt::Nval(static_cast<int>(proc_data.bitness))),
+        keyval("ChildPid", child_pid),
+        keyval("ChildImagePathName", printable(child.own.image_path)),
+        keyval("ChildCommandLine", printable_escaped(child.own.command_line))
     );
 
     g_free(cmdline);
@@ -291,7 +540,25 @@ static event_response_t process_creation_return_hook(drakvuf_t drakvuf, drakvuf_
     if (!drakvuf_get_tid_from_handle(drakvuf, info, new_thread_handle, &new_tid))
         new_tid = 0;
 
-    print_process_creation_result(plugin, drakvuf, info, status, new_process_handle, new_pid, new_thread_handle, new_tid, user_process_parameters_addr);
+    created_process child;
+    auto creation = plugin->creating.find(info->proc_data.tid);
+    if (creation != plugin->creating.end())
+    {
+        child = creation->second;
+        plugin->creating.erase(creation);
+    }
+
+    print_process_creation_result(plugin, drakvuf, info, status, new_process_handle, new_pid, new_thread_handle, new_tid, user_process_parameters_addr, child);
+
+    auto started = plugin->starting.find(child.pid);
+    if (child.pid && started != plugin->starting.end())
+    {
+        started->second.announced = true;
+        // It runs already: its creator did not ask for a suspended one
+        if (started->second.tid)
+            print_process_start(plugin, drakvuf, info, child.pid);
+    }
+
     plugin->destroy_trap(info->trap);
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -373,6 +640,8 @@ static event_response_t create_user_process_hook(
     params->new_process_handle_addr = process_handle_addr;
     params->new_thread_handle_addr = thread_handle_addr;
     params->user_process_parameters_addr = user_process_parameters_addr;
+    // insert_thread_hook_cb says which process this call makes
+    plugin->creating[info->proc_data.tid] = {};
     return VMI_EVENT_RESPONSE_NONE;
 }
 
@@ -417,6 +686,7 @@ static event_response_t terminate_process_hook(
     addr_t process_handle, addr_t exit_status)
 {
     auto plugin = get_trap_plugin<win_procmon>(info);
+    retry_process_start(plugin, drakvuf, info);
 
     vmi_pid_t exit_pid;
     if (!drakvuf_get_pid_from_handle(drakvuf, info, process_handle, &exit_pid))
@@ -444,6 +714,11 @@ static event_response_t clean_process_address_space_hook_cb(drakvuf_t drakvuf, d
     vmi_pid_t exit_pid;
     if (!drakvuf_get_process_pid(drakvuf, cleaned_process_base, &exit_pid))
         exit_pid = -1;
+
+    // Kept while its creation is still to be printed, and its start after that
+    auto child = plugin->starting.find(exit_pid);
+    if (child != plugin->starting.end() && (child->second.announced || !child->second.tid))
+        plugin->starting.erase(child);
 
     fmt::print(plugin->m_output_format, "procmon", drakvuf, info,
         keyval("ExitPid", fmt::Nval(exit_pid))
@@ -671,6 +946,8 @@ static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvu
     uint32_t new_protect = drakvuf_get_function_argument(drakvuf, info, 4);
 
     auto plugin = get_trap_plugin<win_procmon>(info);
+    // The loader's first calls are of this kind
+    retry_process_start(plugin, drakvuf, info);
 
     fmt::print(plugin->m_output_format, "procmon", drakvuf, info,
         keyval("ProcessHandle", fmt::Xval(process_handle)),
@@ -761,6 +1038,10 @@ win_procmon::win_procmon(drakvuf_t drakvuf, output_format_t output) : pluginex(d
     if (!drakvuf_get_kernel_struct_members_array_rva(drakvuf, windows_offset_names, this->offsets.size(), this->offsets.data()))
         throw -1;
 
+    // Not in the profile of a 32-bit Windows
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_PEB32", "ProcessParameters", &this->peb32_process_parameters))
+        this->peb32_process_parameters = 0;
+
     breakpoint_in_system_process_searcher bp;
     if (!register_trap(nullptr, create_user_process_hook_cb, bp.for_syscall_name("NtCreateUserProcess")) ||
         !register_trap(nullptr, create_process_ex_hook_cb, bp.for_syscall_name("NtCreateProcessEx")) ||
@@ -773,4 +1054,11 @@ win_procmon::win_procmon(drakvuf_t drakvuf, output_format_t output) : pluginex(d
     {
         throw -1;
     }
+
+    // Internal functions of the kernel, which another version may not have. Without them the records say
+    // that a child's own parameters are not known (null), and the rest of the plugin works. No limit on
+    // their hits: a sample could use it up with threads of its own, and then start what it wants to hide.
+    if (!register_trap(nullptr, insert_thread_hook_cb, bp.for_syscall_name("PspInsertThread"), nullptr, UNLIMITED_TTL) ||
+        !register_trap(nullptr, begin_thread_hook_cb, bp.for_syscall_name("DbgkCreateThread"), nullptr, UNLIMITED_TTL))
+        fprintf(stderr, "[PROCMON] No hook on PspInsertThread or DbgkCreateThread: command lines are the creator's word\n");
 }

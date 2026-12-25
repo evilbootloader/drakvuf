@@ -106,13 +106,49 @@
 #define WIN_PROCMON_H
 
 #include <glib.h>
+#include <optional>
+#include <string>
+#include <unordered_map>
 #include "plugins/plugins_ex.h"
 #include "private.h"
+
+// What a process has in its own memory of how it was started; nothing where that cannot be read
+struct process_parameters
+{
+    std::optional<std::string> image_path;
+    std::optional<std::string> command_line;
+};
+
+// The process an NtCreateUserProcess made, as the kernel has it: pid is 0 until its first thread is there
+struct created_process
+{
+    vmi_pid_t pid = 0;
+    process_parameters own;
+};
+
+// A process whose first thread was inserted and which has not told its command line since it runs
+struct starting_process
+{
+    addr_t process = 0;
+    // The record of its creation is printed: its own record comes after that one
+    bool announced = false;
+    // The thread it began to run in, 0 until then, and what it had in its memory at that moment
+    uint32_t tid = 0;
+    process_parameters own;
+};
 
 class win_procmon : public pluginex
 {
 public:
     std::array<size_t, procmon_ns::__WINDOWS_OFFSET_MAX> offsets;
+    // _PEB32.ProcessParameters, 0 where the kernel runs no 32-bit programs beside its own
+    addr_t peb32_process_parameters = 0;
+
+    // Without a lock: only used by callbacks that are not mt_safe, which run one at a time.
+    // By the TID of the thread that is in NtCreateUserProcess
+    std::unordered_map<uint32_t, created_process> creating;
+    // By PID
+    std::unordered_map<vmi_pid_t, starting_process> starting;
 
     win_procmon(drakvuf_t drakvuf, output_format_t output);
     win_procmon(const win_procmon&) = delete;
