@@ -105,6 +105,7 @@
 #ifndef PRINTERS_H
 #define PRINTERS_H
 
+#include <atomic>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -171,6 +172,18 @@ public:
     virtual std::string print_sized(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument, uint64_t length) const
     {
         return print(drakvuf, info, argument);
+    }
+    // For a function programs call too often to report every call of
+    // (BitsMessagePrinter): whether this argument decides that, and then,
+    // asked before anything else is done for the call, what the record gets
+    // beside the argument itself -- nothing: no record.
+    virtual bool selects() const
+    {
+        return false;
+    }
+    virtual std::optional<std::vector<std::string>> select(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
+    {
+        return std::vector<std::string>{};
     }
     virtual ~ArgumentPrinter();
 };
@@ -492,6 +505,41 @@ public:
     using ArgumentPrinter::ArgumentPrinter;
 
     std::string print(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const;
+};
+
+/*
+ * The RPC_MESSAGE of I_RpcSend and I_RpcSendReceive, one of which every RPC
+ * and every COM call to another process goes through. Reported are the calls
+ * that give a BITS job or the BITS manager a string: a URL and the local
+ * file it is for, a job's name, the command to run when it is done. The
+ * transfer is made by the service, and no other record in the caller names
+ * them. The record's further arguments: Interface, ProcNum, a String each,
+ * Type (CreateJob's), and Unread, how many bytes of the message are missing.
+ *
+ * The caller writes the message and can send as many as it likes, so what is
+ * read of all of them has an end: after it a call has Unread alone.
+ */
+class BitsMessagePrinter : public ArgumentPrinter
+{
+public:
+    // Of one message: two hundred files, BITS' own limit for a job, with
+    // names of 80 characters
+    static constexpr size_t MAX_MESSAGE = 64 * 1024;
+    static constexpr size_t MAX_STRINGS = 1024;
+    // Of all messages of one hook line that had text, in one run
+    static constexpr size_t MAX_ALL = 16 * 1024 * 1024;
+
+    using ArgumentPrinter::ArgumentPrinter;
+
+    bool selects() const
+    {
+        return true;
+    }
+    std::optional<std::vector<std::string>> select(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const;
+
+private:
+    // The callbacks of several vCPUs run at once (--parallel-events)
+    mutable std::atomic<size_t> reported{ 0 };
 };
 
 /*

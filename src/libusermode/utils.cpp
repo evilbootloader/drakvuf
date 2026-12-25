@@ -259,6 +259,10 @@ std::unique_ptr<ArgumentPrinter> make_arg_printer(
     {
         return std::make_unique<ContextPrinter>(name, config);
     }
+    else if (type == "bits_rpc_message")
+    {
+        return std::make_unique<BitsMessagePrinter>(name, config);
+    }
     // buffer[Len] / obuffer[Len]: Len is resolved to an index by parse_arguments
     else if ((type.rfind("buffer[", 0) == 0 || type.rfind("obuffer[", 0) == 0) && type.back() == ']')
     {

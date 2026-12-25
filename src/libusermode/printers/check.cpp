@@ -225,6 +225,108 @@ START_TEST(test_ansi_string)
 }
 END_TEST
 
+// A marshalled request: 32-bit counts and pointers, or NDR64's
+struct request
+{
+    size_t width;
+    std::vector<uint8_t> bytes;
+
+    request& number(uint64_t value, size_t size)
+    {
+        while (bytes.size() % size)
+            bytes.push_back(0xcc);
+        for (size_t i = 0; i < size; ++i)
+            bytes.push_back(value >> (8 * i));
+        return *this;
+    }
+    request& orpcthis()
+    {
+        number(5, 2).number(7, 2).number(0, 4).number(0, 4);    // COMVERSION, flags, reserved
+        for (uint8_t i = 0; i < 16; ++i)                        // the causality id
+            bytes.push_back(0x91 + i);
+        return number(0, width);                                // no extensions
+    }
+    request& string(const std::u16string& s)
+    {
+        number(s.size() + 1, width).number(0, width).number(s.size() + 1, width);
+        for (char16_t c : s)
+            number(c, 2);
+        return number(0, 2);
+    }
+    ndr_text read(size_t max = 100) const
+    {
+        return ndr_strings(bytes.data(), bytes.size(), max);
+    }
+};
+
+using strings = std::vector<std::string>;
+
+static request message(size_t width)
+{
+    return request{ width, {} };
+}
+
+START_TEST(test_ndr_strings)
+{
+    for (size_t width : { 4, 8 })
+    {
+        // IBackgroundCopyJob::AddFile
+        auto file = message(width).orpcthis().string(u"http://a.example/x").string(u"C:\\x").read();
+        ck_assert(file.strings == (strings{ "http://a.example/x", "C:\\x" }) && !file.cut);
+
+        // AddFileSet: the count, the array of pointer pairs, then what they point to
+        auto set = message(width);
+        set.orpcthis().number(2, 4).number(2, width);
+        for (int i = 0; i < 4; ++i)
+            set.number(0x20000 + 4 * i, width);
+        set.string(u"http://a/1").string(u"C:\\1").string(u"http://a/\u017c\U0001F600").string(u"");
+        ck_assert(set.read().strings == (strings{ "http://a/1", "C:\\1", "http://a/\xc5\xbc\xf0\x9f\x98\x80", "" }));
+        ck_assert(!set.read(4).cut);
+        ck_assert(set.read(3).cut && set.read(3).strings.size() == 3);
+
+        // CreateJob: the type follows the name, for both parities of its length
+        for (const auto& name : { u"job", u"job4" })
+        {
+            auto job = message(width).orpcthis().string(name).number(1, width == 8 ? 4 : 2);
+            ck_assert(job.read().after + 2 <= job.bytes.size() && job.bytes[job.read().after] == 1);
+        }
+
+        // Half a surrogate pair is no character
+        const auto half = std::u16string(u"a") + char16_t(0xd800) + u"b";
+        ck_assert(message(width).orpcthis().string(half).read().strings == (strings{ "a\xef\xbf\xbd" "b" }));
+        // GetState: nothing but the header
+        ck_assert(message(width).orpcthis().read().strings.empty());
+    }
+}
+END_TEST
+
+START_TEST(test_ndr_strings_none)
+{
+    const auto whole = message(4).string(u"http://a/x");
+    // Every length short of the string, as where a page of the message is not there
+    for (size_t size = 0; size < whole.bytes.size(); ++size)
+        ck_assert(ndr_strings(whole.bytes.data(), size, 100).strings.empty());
+    ck_assert(ndr_strings(whole.bytes.data(), whole.bytes.size(), 100).strings.size() == 1);
+
+    // A count past the end or of 2^63 characters, an offset, no NUL at the end, one before it
+    ck_assert(message(4).number(9, 4).number(0, 4).number(9, 4).number('a', 2).number(0, 2).read().strings.empty());
+    ck_assert(message(8).number(1ULL << 63, 8).number(0, 8).number(1ULL << 63, 8).number('a', 2).number(0, 2).read().strings.empty());
+    ck_assert(message(4).number(2, 4).number(1, 4).number(2, 4).number('a', 2).number(0, 2).read().strings.empty());
+    ck_assert(message(4).number(2, 4).number(0, 4).number(2, 4).number('a', 2).number('b', 2).read().strings.empty());
+    ck_assert(message(4).number(3, 4).number(0, 4).number(3, 4).number('a', 2).number(0, 2).number(0, 2).read().strings.empty());
+}
+END_TEST
+
+START_TEST(test_bits_interface)
+{
+    // {37668d37-507e-4160-9316-26306d150b12} as it is in memory
+    uint8_t job[] = { 0x37, 0x8d, 0x66, 0x37, 0x7e, 0x50, 0x60, 0x41, 0x93, 0x16, 0x26, 0x30, 0x6d, 0x15, 0x0b, 0x12 };
+    ck_assert(bits_interface(job) == std::string("IBackgroundCopyJob"));
+    job[15] ^= 1;
+    ck_assert(!bits_interface(job));
+}
+END_TEST
+
 Suite* escape_str_suite(void)
 {
     Suite* s;
@@ -246,6 +348,9 @@ Suite* escape_str_suite(void)
     tcase_add_test(tc_core, test_sockaddr_in6);
     tcase_add_test(tc_core, test_sockaddr_un);
     tcase_add_test(tc_core, test_ansi_string);
+    tcase_add_test(tc_core, test_ndr_strings);
+    tcase_add_test(tc_core, test_ndr_strings_none);
+    tcase_add_test(tc_core, test_bits_interface);
 
     suite_add_tcase(s, tc_core);
 

@@ -479,11 +479,25 @@ static event_response_t usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* i
         return VMI_EVENT_RESPONSE_NONE;
     }
 
+    const auto& printers = target->argument_printers;
+
+    // Every program calls such a function all the time, and an argument
+    // selects the few calls to report: the others cost this look alone
+    std::vector<std::string> selected;
+    for (size_t i = 0; i < printers.size(); ++i)
+    {
+        if (!printers[i]->selects())
+            continue;
+        auto fields = printers[i]->select(drakvuf, info, read_hook_argument(drakvuf, info, target->abi, i + 1, printers.size()));
+        if (!fields)
+            return VMI_EVENT_RESPONSE_NONE;
+        selected = std::move(*fields);
+    }
+
     // Read at the hook: the registers holding the arguments are not preserved
     // across the call, and an in parameter may be freed or changed by then
     apimon_call call{ target, {}, {}, ret_addr, plugin->find_caller(drakvuf, info, ret_addr), std::nullopt };
     auto& fmt_args = call.args;
-    const auto& printers = target->argument_printers;
 
     // All of them first: a buffer's length may be a later argument
     call.raw.reserve(printers.size());
@@ -585,6 +599,9 @@ static event_response_t usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* i
         }
     } 
             
+    for (auto& field : selected)
+        fmt_args.push_back(apimon_argument{ std::move(field), std::nullopt });
+
     call.module_name = plugin->resolve_module(drakvuf, info->proc_data.base_addr, ret_addr, info->proc_data.pid);
     const bool transient = !call.module_name;
 

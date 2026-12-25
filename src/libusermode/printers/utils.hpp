@@ -110,6 +110,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 std::string escape_str(const std::string& s);
 
@@ -133,5 +134,28 @@ std::optional<std::string> format_sockaddr(const uint8_t* buf, size_t len, bool 
  * for fewer bytes than the structure.
  */
 bool parse_ansi_string(const uint8_t* buf, size_t len, bool is32bit, uint16_t* length, uint64_t* buffer);
+
+/*
+ * The wide [string] parameters of a marshalled RPC request, in their order, as
+ * UTF-8. Each is its maximum count, its offset (0) and its actual count, all
+ * 32-bit or, where the two sides speak NDR64, 64-bit, and then that many
+ * characters, the last one a NUL. They are found by that shape, so what
+ * stands before them (DCOM's ORPCTHIS and its extensions) is not decoded.
+ */
+struct ndr_text
+{
+    std::vector<std::string> strings;
+    // More than max_strings are there
+    bool cut = false;
+    // Where an enum after the last string is: at once, in NDR64 4-aligned
+    size_t after = 0;
+};
+ndr_text ndr_strings(const uint8_t* buf, size_t len, size_t max_strings);
+
+/*
+ * The name of an interface programs give the BITS service jobs through
+ * (bits.h to bits5_0.h), by the 16 bytes of its IID; NULL for any other.
+ */
+const char* bits_interface(const uint8_t* iid);
 
 #endif

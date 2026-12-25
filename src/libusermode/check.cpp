@@ -177,6 +177,18 @@ START_TEST(test_parse_dll_hook_with_offset)
 }
 END_TEST
 
+START_TEST(test_parse_selecting_hook)
+{
+    auto entry = test_parse_dll_entry("rpcrt4.dll,I_RpcSend,no-retval,log,Message:bits_rpc_message");
+    ck_assert(entry.no_retval);
+    ck_assert(entry.argument_printers.size() == 1);
+    ck_assert(entry.argument_printers[0]->selects());
+
+    entry = test_parse_dll_entry("kernel32.dll,Sleep,log,dwMilliseconds:dword");
+    ck_assert(!entry.argument_printers[0]->selects());
+}
+END_TEST
+
 START_TEST(test_parse_go_hook)
 {
     // Go's conventions, with the offset before or after: reported at entry
@@ -393,6 +405,7 @@ static Suite* dll_hooks_parsing_suite(void)
     tcase_add_test(tc_core, test_parse_dll_hook);
     tcase_add_test(tc_core, test_parse_dll_hook_with_offset);
     tcase_add_test(tc_core, test_parse_dll_hook_with_empty_args);
+    tcase_add_test(tc_core, test_parse_selecting_hook);
     tcase_add_test(tc_core, test_parse_go_hook);
     tcase_add_test(tc_core, test_parse_when_hook);
     tcase_add_test(tc_core, test_narrow_integer_argument);

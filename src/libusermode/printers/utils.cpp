@@ -102,6 +102,7 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <algorithm>
 #include <cstring>
 #include <sstream>
 
@@ -199,6 +200,128 @@ bool parse_ansi_string(const uint8_t* buf, size_t len, bool is32bit, uint16_t* l
     for (size_t i = 0; i < width; i++)
         *buffer |= static_cast<uint64_t>(buf[at + i]) << (8 * i);
     return true;
+}
+
+static std::string utf16le_to_utf8(const uint8_t* buf, size_t units)
+{
+    std::string out;
+    out.reserve(units);
+    for (size_t i = 0; i < units; ++i)
+    {
+        uint32_t c = buf[2 * i] | (buf[2 * i + 1] << 8);
+        if (c >= 0xd800 && c < 0xe000)
+        {
+            // Half a pair alone is no character: U+FFFD, the record stays UTF-8
+            const uint32_t low = c < 0xdc00 && i + 1 < units ? buf[2 * i + 2] | (buf[2 * i + 3] << 8) : 0;
+            const bool pair = low >= 0xdc00 && low < 0xe000;
+            c = pair ? 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00) : 0xfffd;
+            i += pair;
+        }
+        if (c < 0x80)
+            out += static_cast<char>(c);
+        else if (c < 0x800)
+        {
+            out += static_cast<char>(0xc0 | (c >> 6));
+            out += static_cast<char>(0x80 | (c & 0x3f));
+        }
+        else if (c < 0x10000)
+        {
+            out += static_cast<char>(0xe0 | (c >> 12));
+            out += static_cast<char>(0x80 | ((c >> 6) & 0x3f));
+            out += static_cast<char>(0x80 | (c & 0x3f));
+        }
+        else
+        {
+            out += static_cast<char>(0xf0 | (c >> 18));
+            out += static_cast<char>(0x80 | ((c >> 12) & 0x3f));
+            out += static_cast<char>(0x80 | ((c >> 6) & 0x3f));
+            out += static_cast<char>(0x80 | (c & 0x3f));
+        }
+    }
+    return out;
+}
+
+// The characters of the string whose counts, `width` bytes each, are at `at`,
+// its NUL included; 0 where there is none
+static size_t ndr_string_at(const uint8_t* buf, size_t len, size_t at, size_t width)
+{
+    if (at % width || len - at < 3 * width)
+        return 0;
+    uint64_t counts[3];
+    if (width == 8)
+        memcpy(counts, buf + at, sizeof(counts));
+    else
+    {
+        uint32_t narrow[3];
+        memcpy(narrow, buf + at, sizeof(narrow));
+        std::copy(narrow, narrow + 3, counts);
+    }
+    const size_t text = at + 3 * width;
+    // The maximum is the actual count in what the proxies marshal. A larger
+    // one would do for the server, but then AddFileSet's own count of two
+    // files, after an ORPCTHIS without extensions, reads as a string
+    if (!counts[2] || counts[0] != counts[2] || counts[1] || counts[2] > (len - text) / 2)
+        return 0;
+    // Stops at the first NUL, and the counts of a string that would begin
+    // further on hold one: no byte is looked at for more than one of them
+    size_t end = 0;
+    while (end < counts[2] && (buf[text + 2 * end] || buf[text + 2 * end + 1]))
+        ++end;
+    return end + 1 == counts[2] ? counts[2] : 0;
+}
+
+ndr_text ndr_strings(const uint8_t* buf, size_t len, size_t max_strings)
+{
+    ndr_text out;
+    for (size_t at = 0; at < len; at += 4)
+    {
+        size_t width = 4;
+        size_t units = ndr_string_at(buf, len, at, width);
+        if (!units)
+            units = ndr_string_at(buf, len, at, width = 8);
+        if (!units)
+            continue;
+        if (out.strings.size() == max_strings)
+        {
+            out.cut = true;
+            break;
+        }
+        const size_t text = at + 3 * width;
+        const size_t end = text + 2 * units;
+        out.strings.push_back(utf16le_to_utf8(buf + text, units - 1));
+        out.after = width == 8 ? (end + 3) & ~size_t(3) : end;
+        // The next parameter's alignment, and the loop's own step
+        at = ((end + 3) & ~size_t(3)) - 4;
+    }
+    return out;
+}
+
+const char* bits_interface(const uint8_t* iid)
+{
+    struct guid
+    {
+        uint32_t data1;
+        uint16_t data2, data3;
+        uint8_t data4[8];
+    };
+    static_assert(sizeof(guid) == 16, "as in guest memory");
+    static const struct
+    {
+        guid id;
+        const char* name;
+    } known[] =
+    {
+        { { 0x37668d37, 0x507e, 0x4160, { 0x93, 0x16, 0x26, 0x30, 0x6d, 0x15, 0x0b, 0x12 } }, "IBackgroundCopyJob" },
+        { { 0x54b50739, 0x686f, 0x45eb, { 0x9d, 0xff, 0xd6, 0xa9, 0xa0, 0xfa, 0xa9, 0xaf } }, "IBackgroundCopyJob2" },
+        { { 0x443c8934, 0x90ff, 0x48ed, { 0xbc, 0xde, 0x26, 0xf5, 0xc7, 0x45, 0x00, 0x42 } }, "IBackgroundCopyJob3" },
+        { { 0x659cdeae, 0x489e, 0x11d9, { 0xa9, 0xcd, 0x00, 0x0d, 0x56, 0x96, 0x52, 0x51 } }, "IBackgroundCopyJob4" },
+        { { 0xe847030c, 0xbbba, 0x4657, { 0xaf, 0x6d, 0x48, 0x4a, 0xa4, 0x2b, 0xf1, 0xfe } }, "IBackgroundCopyJob5" },
+        { { 0x5ce34c0d, 0x0dc9, 0x4c1f, { 0x89, 0x7c, 0xda, 0xa1, 0xb7, 0x8c, 0xee, 0x7c } }, "IBackgroundCopyManager" },
+    };
+    for (const auto& entry : known)
+        if (!memcmp(&entry.id, iid, sizeof(guid)))
+            return entry.name;
+    return nullptr;
 }
 
 std::optional<std::string> format_sockaddr(const uint8_t* buf, size_t len, bool linux)

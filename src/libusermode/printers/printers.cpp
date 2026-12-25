@@ -106,6 +106,7 @@
 #include "utils.hpp"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <string>
 #include <sstream>
 #include <iomanip>
@@ -869,6 +870,53 @@ std::string ContextPrinter::print(drakvuf_t drakvuf, drakvuf_trap_info* info, ui
         fields.push_back(field.str());
     }
     return quoted(name, config, argument, joined(fields, ";"));
+}
+
+std::optional<std::vector<std::string>> BitsMessagePrinter::select(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
+{
+    if (!argument)
+        return std::nullopt;
+    const process_reader read{ drakvuf, info, drakvuf_process_is32bit(drakvuf, info) };
+
+    // RPC_MESSAGE (rpcdcep.h): Buffer at 0x10, BufferLength 0x18, ProcNum
+    // 0x1c, RpcInterfaceInformation 0x28; in a 32-bit process 0x8, 0xc, 0x10
+    // and 0x18. The last points to an RPC_CLIENT_INTERFACE: its length, then
+    // the interface's UUID, which for a COM call is the IID.
+    addr_t iface = 0;
+    uint8_t iid[16];
+    if (!read.ptr(argument + (read.is32 ? 0x18 : 0x28), iface) || !iface ||
+        read.bytes(iface + 4, iid, sizeof(iid)) != sizeof(iid))
+        return std::nullopt;
+    const char* interface_name = bits_interface(iid);
+    if (!interface_name)
+        return std::nullopt;
+
+    uint32_t numbers[2] = {};   // BufferLength, ProcNum
+    if (read.bytes(argument + (read.is32 ? 0xc : 0x18), numbers, sizeof(numbers)) != sizeof(numbers))
+        return std::nullopt;
+    const uint32_t length = numbers[0];
+    const uint32_t method = numbers[1] & 0x7fff;    // without RPC_FLAGS_VALID_BIT
+
+    addr_t buffer = 0;
+    std::vector<uint8_t> message(std::min<size_t>(length, MAX_MESSAGE));
+    size_t got = 0;
+    if (!message.empty() && reported < MAX_ALL && read.ptr(argument + (read.is32 ? 0x8 : 0x10), buffer) && buffer)
+        got = read.bytes(buffer, message.data(), message.size());
+    const auto text = ndr_strings(message.data(), got, MAX_STRINGS);
+    if (text.strings.empty() && got == length)
+        return std::nullopt;    // GetState, Resume, Complete...
+    reported += got;
+
+    std::vector<std::string> fields{ std::string("Interface=") + interface_name, "ProcNum=" + std::to_string(method) };
+    for (const auto& s : text.strings)
+        fields.push_back(quoted("String", config, buffer, s));
+    // IBackgroundCopyManager::CreateJob(name, type): an upload's file is read
+    constexpr uint32_t CREATE_JOB = 3;
+    if (method == CREATE_JOB && !text.strings.empty() && !strcmp(interface_name, "IBackgroundCopyManager") && text.after + 2 <= got)
+        fields.push_back("Type=" + std::to_string(message[text.after] | (message[text.after + 1] << 8)));
+    if (got < length || text.cut)
+        fields.push_back("Unread=" + std::to_string(text.cut ? length - text.after : length - got));
+    return fields;
 }
 
 std::string print_argument(drakvuf_t drakvuf, drakvuf_trap_info* info,
