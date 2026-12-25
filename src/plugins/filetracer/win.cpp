@@ -629,11 +629,38 @@ void win_filetracer::print_file_query_full_attributes(drakvuf_t drakvuf, drakvuf
     }
 }
 
-void win_filetracer::print_rename_file_info(vmi_instance_t vmi, drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, addr_t fileinfo)
+// TODO Remove hard-code. Retrieve from Volatility3 profile: profile["enums"]["_FILE_INFORMATION_CLASS"]
+#define FILE_BASIC_INFORMATION 4
+#define FILE_RENAME_INFORMATION 10
+#define FILE_LINK_INFORMATION 11
+#define FILE_DISPOSITION_INFORMATION 13
+#define FILE_END_OF_FILE_INFORMATION 20
+#define FILE_DISPOSITION_INFORMATION_EX 64
+#define FILE_RENAME_INFORMATION_EX 65
+#define FILE_LINK_INFORMATION_EX 72
+
+// The classes that give a file another name. RootDirectory, FileNameLength and
+// FileName are at the same offsets in all four structures.
+static char const* new_name_operation(uint32_t fileinfoclass)
+{
+    switch (fileinfoclass)
+    {
+        case FILE_LINK_INFORMATION:
+            return "FileLinkInformation";
+        case FILE_RENAME_INFORMATION_EX:
+            return "FileRenameInformationEx";
+        case FILE_LINK_INFORMATION_EX:
+            return "FileLinkInformationEx";
+        default:
+            return "FileRenameInformation";
+    }
+}
+
+void win_filetracer::print_rename_file_info(vmi_instance_t vmi, drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, addr_t fileinfo, uint32_t fileinfoclass)
 {
     if (!this->has_ole32) return;
 
-    const char* operation_name = "FileRenameInformation";
+    const char* operation_name = new_name_operation(fileinfoclass);
 
     ACCESS_CONTEXT(ctx);
     ctx.translate_mechanism = VMI_TM_PROCESS_DTB;
@@ -1011,13 +1038,6 @@ event_response_t win_filetracer::query_full_attributes_file_cb(drakvuf_t drakvuf
     return VMI_EVENT_RESPONSE_NONE;
 }
 
-// TODO Remove hard-code. Retrieve from Volatility3 profile: profile["enums"]["_FILE_INFORMATION_CLASS"]
-#define FILE_BASIC_INFORMATION 4
-#define FILE_RENAME_INFORMATION 10
-#define FILE_DISPOSITION_INFORMATION 13
-#define FILE_DISPOSITION_INFORMATION_EX 64
-#define FILE_END_OF_FILE_INFORMATION 20
-
 event_response_t win_filetracer::set_information_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     addr_t handle = drakvuf_get_function_argument(drakvuf, info, 1);
@@ -1036,10 +1056,13 @@ event_response_t win_filetracer::set_information_file_cb(drakvuf_t drakvuf, drak
         break;
 
         case FILE_RENAME_INFORMATION:
+        case FILE_LINK_INFORMATION:
+        case FILE_RENAME_INFORMATION_EX:
+        case FILE_LINK_INFORMATION_EX:
             if (this->has_ole32)
             {
                 auto vmi = vmi_lock_guard(drakvuf);
-                print_rename_file_info(vmi, drakvuf, info, handle, fileinfo);
+                print_rename_file_info(vmi, drakvuf, info, handle, fileinfo, fileinfoclass);
             }
             break;
 
