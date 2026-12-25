@@ -239,11 +239,22 @@ static std::pair<std::string, std::vector<std::string>> parse_top_stack(drakvuf_
     auto vmi = vmi_lock_guard(drakvuf);
     auto stack = p;
 
+    // By the task's new page tables, not by its PID: LibVMI keeps the page tables
+    // it once found for a PID, up to VMI_FLUSH_RATE events long, and an exec has
+    // just replaced them. dl_rendezvous looks every forked child up, so an exec
+    // soon after its fork had no command line and no variables. The new tables may
+    // lie where another process had its own: what is kept of those goes too.
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3);
+    vmi_v2pcache_flush(vmi, info->regs->cr3);
+
     // parse argv
     std::string command_line;
     for (uint32_t i = 0; i < argc; i++)
     {
-        auto tmp = vmi_read_str_va(vmi, stack, info->proc_data.pid);
+        ctx.addr = stack;
+        auto tmp = vmi_read_str(vmi, &ctx);
         if (tmp == nullptr)
             break;
 
@@ -264,7 +275,8 @@ static std::pair<std::string, std::vector<std::string>> parse_top_stack(drakvuf_
     std::vector<std::string> envp;
     for (uint32_t i = 0; i < envc; i++)
     {
-        auto env_string = vmi_read_str_va(vmi, stack, info->proc_data.pid);
+        ctx.addr = stack;
+        auto env_string = vmi_read_str(vmi, &ctx);
         if (env_string == nullptr)
             break;
 
