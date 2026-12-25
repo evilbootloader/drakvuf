@@ -196,8 +196,10 @@ char* win_get_filename_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     // FileName is the path on the volume, "\Users\x\a.tmp": the same file
     // named by a path argument has its drive. With the device it is the name
     // the kernel keeps for a process's image, "\Device\HarddiskVolume2\...".
-    // A name relative to another file object (no leading backslash: it was
-    // opened with a RootDirectory) is not a path on the device, and stays.
+    // A name relative to another file object (no leading backslash) is not a
+    // path on the device, and stays: none was seen, NTFS has the whole path
+    // in FileName also of a file opened with a RootDirectory. It keeps the
+    // spelling of the open, 8.3 short names included.
     if (filename && (!filename[0] || filename[0] == '\\'))
     {
         char* device = win_get_file_device_path(drakvuf, file);
