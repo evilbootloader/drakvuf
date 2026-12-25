@@ -1221,6 +1221,20 @@ char* linux_filetracer::read_user_string(drakvuf_t drakvuf, drakvuf_trap_info_t*
     return vmi_read_str(vmi, &ctx);
 }
 
+bool linux_filetracer::read_user_memory(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr, void* out, size_t size)
+{
+    if (!user_addr)
+        return false;
+
+    vmi_reader_guard vmi(drakvuf);
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3,
+        .addr = user_addr);
+
+    return VMI_SUCCESS == vmi_read(vmi, &ctx, size, out, nullptr);
+}
+
 std::string linux_filetracer::get_filename_from_fd(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int fd)
 {
     if (fd < 0)
@@ -1462,7 +1476,6 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         }
 
         case __NR_openat:
-        case __NR_openat2:
         {
             // int openat(int dirfd, const char *pathname, int flags, mode_t mode)
             char* pathname = read_user_string(drakvuf, info, arg1);
@@ -1473,6 +1486,30 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
                 g_free(pathname);
             }
             params.args["flags"] = std::to_string(arg2);
+            break;
+        }
+
+        case __NR_openat2:
+        {
+            // long openat2(int dirfd, const char *pathname, struct open_how *how, size_t size)
+            // How the file is opened is no argument but in the struct, { u64
+            // flags, mode, resolve; }. A record without `how_flags` is one
+            // whose struct could not be read or is too short for the kernel.
+            char* pathname = read_user_string(drakvuf, info, arg1);
+            from_dirfd(pathname, arg0, "dirfd");
+            if (pathname)
+            {
+                params.filename = pathname;
+                g_free(pathname);
+            }
+            params.args["how"] = std::to_string(arg2);
+            uint64_t how[3] = {};
+            if (arg3 >= sizeof(how) && read_user_memory(drakvuf, info, arg2, how, sizeof(how)))
+            {
+                params.args["how_flags"] = std::to_string(how[0]);
+                params.args["how_mode"] = std::to_string(how[1]);
+                params.args["how_resolve"] = std::to_string(how[2]);
+            }
             break;
         }
 

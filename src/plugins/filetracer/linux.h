@@ -201,6 +201,7 @@ public:
     std::string get_filename_from_fd(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int fd);
     std::string get_cwd(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     char* read_user_string(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr);
+    bool read_user_memory(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr, void* out, size_t size);
 
     /* File info parsing */
     bool get_file_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, linux_data* params, addr_t struct_addr);
