@@ -102,18 +102,29 @@
  *                                                                         *
  ***************************************************************************/
 #pragma once
+#include <type_traits>
 #include <libdrakvuf/libdrakvuf.h>
 
+/*
+ * Holds the VMI lock while it lives. Pass it on as vmi_instance_t or by
+ * reference: a copy would release the lock of the one it was made from, and
+ * `vmi_instance_t vmi = vmi_lock_guard(drakvuf);` would release it at the
+ * semicolon. Neither compiles.
+ */
 struct vmi_lock_guard
 {
     explicit vmi_lock_guard(drakvuf_t drakvuf) : drakvuf{drakvuf}, vmi{drakvuf_lock_and_get_vmi(drakvuf)}
     {
     }
 
-    operator vmi_instance_t() const
+    vmi_lock_guard(const vmi_lock_guard&) = delete;
+    vmi_lock_guard& operator=(const vmi_lock_guard&) = delete;
+
+    operator vmi_instance_t() const&
     {
         return vmi;
     }
+    operator vmi_instance_t() const&& = delete;
 
     ~vmi_lock_guard()
     {
@@ -136,10 +147,14 @@ struct vmi_reader_guard
     {
     }
 
-    operator vmi_instance_t() const
+    vmi_reader_guard(const vmi_reader_guard&) = delete;
+    vmi_reader_guard& operator=(const vmi_reader_guard&) = delete;
+
+    operator vmi_instance_t() const&
     {
         return vmi;
     }
+    operator vmi_instance_t() const&& = delete;
 
     ~vmi_reader_guard()
     {
@@ -150,3 +165,7 @@ private:
     drakvuf_t drakvuf;
     vmi_instance_t vmi;
 };
+
+static_assert(!std::is_copy_constructible_v<vmi_lock_guard> && !std::is_copy_constructible_v<vmi_reader_guard>);
+static_assert(!std::is_convertible_v<vmi_lock_guard, vmi_instance_t> && !std::is_convertible_v<vmi_reader_guard, vmi_instance_t>);
+static_assert(std::is_convertible_v<vmi_lock_guard&, vmi_instance_t> && std::is_convertible_v<vmi_reader_guard&, vmi_instance_t>);

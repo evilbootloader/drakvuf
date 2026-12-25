@@ -556,7 +556,7 @@ static proc_data_t* udp_get_process_data(drakvuf_t drakvuf, vmi_instance_t vmi, 
     return data;
 }
 
-static bool udp_get_local_info(vmi_lock_guard vmi, const udp_offsets_t& off, addr_t udp_info, uint16_t family, char** lip, uint16_t* lport)
+static bool udp_get_local_info(vmi_instance_t vmi, const udp_offsets_t& off, addr_t udp_info, uint16_t family, char** lip, uint16_t* lport)
 {
     if (VMI_FAILURE == vmi_read_16_va(vmi, udp_info + off.local_port, 0, lport))
     {
@@ -567,7 +567,7 @@ static bool udp_get_local_info(vmi_lock_guard vmi, const udp_offsets_t& off, add
     return true;
 }
 
-static bool udp_get_remote_info(vmi_lock_guard vmi, const udp_offsets_t& off, addr_t udp_info, addr_t message, uint16_t* family, char** rip, uint16_t* rport)
+static bool udp_get_remote_info(vmi_instance_t vmi, const udp_offsets_t& off, addr_t udp_info, addr_t message, uint16_t* family, char** rip, uint16_t* rport)
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,

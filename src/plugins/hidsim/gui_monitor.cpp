@@ -227,7 +227,7 @@ static bool register_NtUserShowWindow_trap( drakvuf_t drakvuf, json_object* prof
 
     addr_t ssdt_va = 0;
     {
-        vmi_instance_t vmi = vmi_lock_guard(drakvuf);
+        auto vmi = vmi_lock_guard(drakvuf);
 
         if (VMI_SUCCESS != vmi_pid_to_dtb(vmi, pid, &trap->breakpoint.dtb))
         {
@@ -272,13 +272,10 @@ bool check_platform_support(drakvuf_t drakvuf)
     win_build_info_t wbi;
 
     {
-        vmi_instance_t vmi = drakvuf_lock_and_get_vmi(drakvuf);
+        auto vmi = vmi_lock_guard(drakvuf);
 
         if (VMI_FAILURE == vmi_get_windows_build_info(vmi, &wbi))
-        {
-            drakvuf_release_vmi(drakvuf);
             return false;
-        }
     }
 
     if (wbi.version == VMI_OS_WINDOWS_7)
@@ -311,7 +308,7 @@ int gui_init_reconstruction(drakvuf_t drakvuf, const char* win32k_path, bool is_
     }
     {
         /* Populates the kernel offsets */
-        vmi_instance_t vmi = vmi_lock_guard(drakvuf);
+        auto vmi = vmi_lock_guard(drakvuf);
         kernel_profile = vmi_get_kernel_json(vmi);
 
         if (VMI_FAILURE == initialize_offsets(vmi, kernel_profile, win32k_json, is_x86))
@@ -354,10 +351,9 @@ int gui_monitor(drakvuf_t drakvuf, std::atomic<uint32_t>* coords,
     PRINT_DEBUG("[HIDSIM] [MONITOR] Started GUI reconstruction thread\n");
 
     int res = -1;
-    vmi_instance_t vmi;
     struct desktop d = {};
     {
-        vmi = vmi_lock_guard(drakvuf);
+        auto vmi = vmi_lock_guard(drakvuf);
         /*
          * The PID, provided by the desktop struct, is required for accessing the
          * desktop heap in user mode. Since explorer.exe, dwm.exe or other always
@@ -410,7 +406,7 @@ int gui_monitor(drakvuf_t drakvuf, std::atomic<uint32_t>* coords,
         {
             PRINT_DEBUG("[HIDSIM] [MONITOR] Detected GUI update\n");
             {
-                vmi = vmi_lock_guard(drakvuf);
+                auto vmi = vmi_lock_guard(drakvuf);
                 res = scan_for_clickable_button(vmi, &d, &btn);
             }
             has_gui_update.store(false);
