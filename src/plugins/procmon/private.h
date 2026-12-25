@@ -137,7 +137,8 @@ struct execve_data : PluginResult
     std::string thread_name;
     std::string image_path_name;
     std::string command_line;
-    std::map<std::string, std::string> envp;
+    // "NAME=value" of the filter's variables, in the order they were given
+    std::vector<std::string> envp;
     task_creds old_creds;
     task_creds new_creds;
 };

@@ -115,16 +115,15 @@ START_TEST(test_protection_attributes_stringify)
 }
 END_TEST
 
-START_TEST(test_environment_variable_parse)
+START_TEST(test_environment_variable_name)
 {
-    ck_assert(parse_environment_variable("PATH=/usr/local/bin:/usr/bin:/bin") == make_pair(std::string("PATH"), std::string("/usr/local/bin:/usr/bin:/bin")));
-    ck_assert(parse_environment_variable("empty=") == make_pair(std::string("empty"), std::string()));
-    ck_assert(parse_environment_variable("empty=    ") == make_pair(std::string("empty"), std::string()));
-    ck_assert(parse_environment_variable("spaces=    test") == make_pair(std::string("spaces"), std::string("test")));
-    ck_assert(parse_environment_variable("not variable") == make_pair(std::string(), std::string()));
-    ck_assert(parse_environment_variable("notvar") == make_pair(std::string(), std::string()));
-    ck_assert(parse_environment_variable("") == make_pair(std::string(), std::string()));
-    ck_assert(parse_environment_variable(nullptr) == make_pair(std::string(), std::string()));
+    ck_assert(environment_variable_name("PATH=/usr/local/bin:/usr/bin:/bin") == "PATH");
+    ck_assert(environment_variable_name("empty=") == "empty");
+    ck_assert(environment_variable_name("twice=a=b") == "twice");
+    ck_assert(environment_variable_name("=C:=x") == "");
+    ck_assert(environment_variable_name("not variable") == "");
+    ck_assert(environment_variable_name("") == "");
+    ck_assert(environment_variable_name(nullptr) == "");
 }
 END_TEST
 
@@ -154,7 +153,7 @@ Suite* environment_variables_suite(void)
     /* Core test case */
     tc_core = tcase_create("Core");
 
-    tcase_add_test(tc_core, test_environment_variable_parse);
+    tcase_add_test(tc_core, test_environment_variable_name);
     suite_add_tcase(s, tc_core);
 
     return s;

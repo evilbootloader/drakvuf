@@ -230,7 +230,7 @@ std::string linux_procmon::get_cwd(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     return result;
 }
 
-static std::pair<std::string, std::map<std::string, std::string>> parse_top_stack(drakvuf_t drakvuf, drakvuf_trap_info_t* info, std::unordered_set<std::string> filter, uint64_t p, uint32_t argc, uint32_t envc)
+static std::pair<std::string, std::vector<std::string>> parse_top_stack(drakvuf_t drakvuf, drakvuf_trap_info_t* info, std::unordered_set<std::string> filter, uint64_t p, uint32_t argc, uint32_t envc)
 {
     if (!p)
         return {};
@@ -258,8 +258,10 @@ static std::pair<std::string, std::map<std::string, std::string>> parse_top_stac
     if (!command_line.empty())
         command_line.pop_back();
 
-    // parse envp
-    std::map<std::string, std::string> envp_map;
+    // The variables of the filter, each whole and as it was given. One that is
+    // there twice is printed twice: which of them counts is for the program
+    // that reads it to say (ld.so takes the last LD_PRELOAD, getenv the first)
+    std::vector<std::string> envp;
     for (uint32_t i = 0; i < envc; i++)
     {
         auto env_string = vmi_read_str_va(vmi, stack, info->proc_data.pid);
@@ -267,31 +269,12 @@ static std::pair<std::string, std::map<std::string, std::string>> parse_top_stac
             break;
 
         stack += strnlen(env_string, MAX_ARG_STRLEN) + 1; // null byte
-        auto [key, value] = parse_environment_variable(env_string);
+        if (filter.count(environment_variable_name(env_string)))
+            envp.emplace_back(env_string);
         g_free(env_string);
-
-        if (key.empty() || filter.find(key) == filter.end())
-            continue;
-
-        envp_map.emplace(key, value);
     }
 
-    return make_pair(command_line, envp_map);
-}
-
-static std::string map_to_str(const std::map<std::string, std::string>& map, output_format_t format, const std::string& empty = "")
-{
-    std::string output;
-
-    for (const auto& el: map)
-        output += el.first + "=" + el.second + ",";
-
-    if (output.empty())
-        output = empty;
-    else
-        output.resize(output.size() - 1);
-
-    return output;
+    return make_pair(command_line, envp);
 }
 
 void linux_procmon::configure_filter(const procmon_config* cfg)
@@ -520,9 +503,14 @@ void linux_procmon::print_info(
 {
     auto params = libhook::GetTrapParams<execve_data>(info);
 
-    std::vector<std::pair<std::string, fmt::Estr<std::string>>> envp;
-    if (!params->envp.empty())
-        envp.emplace_back(keyval("Environment", fmt::Estr(map_to_str(params->envp, this->m_output_format))));
+    // A list: joined with commas, a value that has one could pass for two
+    // variables, and the sample chooses the values
+    std::vector<fmt::Estr<std::string>> variables;
+    for (const auto& variable : params->envp)
+        variables.push_back(fmt::Estr(variable));
+    std::vector<std::pair<std::string, std::vector<fmt::Estr<std::string>>>> envp;
+    if (!variables.empty())
+        envp.emplace_back(keyval("Environment", std::move(variables)));
 
     auto proc_data_backup = info->proc_data;
     // Fake caller process data to print correct data

@@ -104,29 +104,9 @@
 
 #include "linux_utils.h"
 
-std::pair<std::string, std::string> parse_environment_variable(const char* var)
+std::string environment_variable_name(const char* var)
 {
-    // based on: https://stackoverflow.com/questions/38812780/split-string-into-key-value-pairs-using-c
-    std::string key, value;
-    std::string::size_type key_pos = 0;
-    std::string::size_type key_end;
-    std::string::size_type val_pos;
-    std::string::size_type val_end;
-
-    std::string s(var ?: "");
-
-    key_end = s.find('=', key_pos);
-    if (key_end == std::string::npos)
-        goto out;
-
-    key = s.substr(key_pos, key_end - key_pos);
-
-    if ((val_pos = s.find_first_not_of("= ", key_end)) != std::string::npos)
-    {
-        val_end = s.find('\1', val_pos);
-        value = s.substr(val_pos, val_end - val_pos);
-    }
-
-out:
-    return make_pair(key, value);
+    const std::string s(var ?: "");
+    const auto end = s.find('=');
+    return end == std::string::npos ? std::string() : s.substr(0, end);
 }

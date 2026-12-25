@@ -106,15 +106,13 @@
 #define PROCMON_LINUX_UTILS_H
 
 #include <string>
-#include <utility>
 
 /**
- * Parses "variable=value" string and return pair of key and value strings.
- * Omit spaces after equal sign. Value may be an empty string.
+ * The name of a "NAME=value" string: what is before its first '='.
  *
  * @param var string to parse
- * @return pair of key and value strings or pair of empty strings in case of errors
+ * @return the name, empty when there is none
  */
-std::pair<std::string, std::string> parse_environment_variable(const char* var);
+std::string environment_variable_name(const char* var);
 
 #endif
