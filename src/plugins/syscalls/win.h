@@ -4293,7 +4293,16 @@ SYSCALL(NtContinueEx, NTSTATUS);
 SYSCALL(NtCreateCrossVmEvent, NTSTATUS);
 SYSCALL(NtCreateCrossVmMutant, NTSTATUS);
 SYSCALL(NtPssCaptureVaSpaceBulk, NTSTATUS);
-SYSCALL(NtLoadKey3, NTSTATUS);
+SYSCALL(NtLoadKey3, NTSTATUS,
+    "TargetKey", "", DIR_IN, POBJECT_ATTRIBUTES,
+    "SourceFile", "", DIR_IN, POBJECT_ATTRIBUTES,
+    "Flags", "", DIR_IN, ULONG,
+    "ExtendedParameters", "opt", DIR_IN, PVOID,
+    "ExtendedParameterCount", "", DIR_IN, ULONG,
+    "DesiredAccess", "opt", DIR_IN, ACCESS_MASK,
+    "RootHandle", "opt", DIR_OUT, PHANDLE,
+    "Reserved", "opt", DIR_IN, PVOID,
+);
 
 #pragma clang diagnostic pop
 

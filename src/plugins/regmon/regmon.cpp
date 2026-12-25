@@ -112,6 +112,7 @@
 #include "plugins/plugins.h"
 #include "plugins/output_format.h"
 #include "plugins/plugin_utils.h"
+#include "plugins/helpers/object_attributes.h"
 
 #include "regmon.h"
 
@@ -411,6 +412,34 @@ event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_t
     return log_reg_impl(drakvuf, info, key_handle, value_names.c_str(), nullptr);
 }
 
+// A key given another name (NtRenameKey), or its contents by a hive file
+// (NtRestoreKey, NtReplaceKey): none of its values passes NtSetValueKey.
+event_response_t regmon::log_reg_key_move( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
+    uint64_t key_handle, char const* new_name, char const* file_name )
+{
+    if (!key_handle) return 0;
+
+    gchar* key_path = drakvuf_reg_keyhandle_path( drakvuf, info, key_handle );
+    if (!key_path) return 0;
+
+    std::optional<fmt::Qstr<char const*>> new_name_opt;
+    std::optional<fmt::Qstr<char const*>> file_name_opt;
+    if (new_name)
+        new_name_opt = fmt::Qstr(new_name);
+    if (file_name)
+        file_name_opt = fmt::Qstr(file_name);
+
+    fmt::print(this->m_output_format, "regmon", drakvuf, info,
+        keyval("Key", fmt::Qstr(static_cast<char const*>(key_path))),
+        keyval("NewName", new_name_opt),
+        keyval("FileName", file_name_opt)
+    );
+
+    g_free( key_path );
+
+    return 0;
+}
+
 event_response_t regmon::delete_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
 {
     /*
@@ -632,6 +661,56 @@ event_response_t regmon::query_value_key_cb( drakvuf_t drakvuf, drakvuf_trap_inf
     return log_reg_key_value( drakvuf, info, key_handle, value_name_addr );
 }
 
+event_response_t regmon::rename_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
+{
+    /*
+    NTSYSAPI NTSTATUS ZwRenameKey(
+      HANDLE          KeyHandle,
+      PUNICODE_STRING NewName
+    );
+    */
+    uint64_t key_handle = drakvuf_get_function_argument(drakvuf, info, 1);
+    addr_t new_name_addr = drakvuf_get_function_argument(drakvuf, info, 2);
+    unicode_string_t* new_name_us = drakvuf_read_unicode(drakvuf, info, new_name_addr);
+    auto status = log_reg_key_move( drakvuf, info, key_handle,
+            new_name_us ? reinterpret_cast<char const*>(new_name_us->contents) : nullptr, nullptr );
+    if (new_name_us) vmi_free_unicode_str(new_name_us);
+    return status;
+}
+
+event_response_t regmon::replace_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
+{
+    /*
+    NTSYSAPI NTSTATUS ZwReplaceKey(
+      POBJECT_ATTRIBUTES NewFile,
+      HANDLE             TargetHandle,
+      POBJECT_ATTRIBUTES OldFile
+    );
+    */
+    addr_t new_file_addr = drakvuf_get_function_argument(drakvuf, info, 1);
+    uint64_t key_handle = drakvuf_get_function_argument(drakvuf, info, 2);
+    auto file = read_object_attributes(drakvuf, info, "NtReplaceKey", "NewFile", new_file_addr,
+            drakvuf_get_address_width(drakvuf) == 4);
+    return log_reg_key_move( drakvuf, info, key_handle, nullptr, file ? file->name.c_str() : nullptr );
+}
+
+event_response_t regmon::restore_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
+{
+    /*
+    NTSYSAPI NTSTATUS ZwRestoreKey(
+      HANDLE KeyHandle,
+      HANDLE FileHandle,
+      ULONG  Flags
+    );
+    */
+    uint64_t key_handle = drakvuf_get_function_argument(drakvuf, info, 1);
+    addr_t file_handle = drakvuf_get_function_argument(drakvuf, info, 2);
+    char* file = drakvuf_get_filename_from_handle(drakvuf, info, file_handle);
+    auto status = log_reg_key_move( drakvuf, info, key_handle, nullptr, file );
+    g_free(file);
+    return status;
+}
+
 regmon::regmon(drakvuf_t drakvuf, output_format_t output)
     : pluginex(drakvuf, output)
 {
@@ -654,4 +733,7 @@ regmon::regmon(drakvuf_t drakvuf, output_format_t output)
     query_key_hook = createSyscallHook("NtQueryKey", &regmon::query_key_cb);
     query_multiple_value_key_hook = createSyscallHook("NtQueryMultipleValueKey", &regmon::query_multiple_value_key_cb);
     query_value_key_hook = createSyscallHook("NtQueryValueKey", &regmon::query_value_key_cb);
+    rename_key_hook = createSyscallHook("NtRenameKey", &regmon::rename_key_cb);
+    replace_key_hook = createSyscallHook("NtReplaceKey", &regmon::replace_key_cb);
+    restore_key_hook = createSyscallHook("NtRestoreKey", &regmon::restore_key_cb);
 }

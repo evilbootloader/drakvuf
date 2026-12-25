@@ -128,6 +128,9 @@ public:
     std::unique_ptr<libhook::SyscallHook> query_key_hook;
     std::unique_ptr<libhook::SyscallHook> query_multiple_value_key_hook;
     std::unique_ptr<libhook::SyscallHook> query_value_key_hook;
+    std::unique_ptr<libhook::SyscallHook> rename_key_hook;
+    std::unique_ptr<libhook::SyscallHook> replace_key_hook;
+    std::unique_ptr<libhook::SyscallHook> restore_key_hook;
 
     /* Callbacks */
     event_response_t delete_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -144,12 +147,16 @@ public:
     event_response_t query_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t query_multiple_value_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t query_value_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t rename_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t replace_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t restore_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* Helper functions */
     void print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts);
     event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* value_name, char const* data);
     event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr, bool with_value_name, char const* data);
     event_response_t log_reg_key(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle);
+    event_response_t log_reg_key_move(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* new_name, char const* file_name);
     event_response_t log_reg_key_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr);
     event_response_t log_reg_objattr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr, uint32_t reg_opts);
     event_response_t log_reg_key_value_data(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr, uint32_t type, addr_t data_addr, size_t data_size);
