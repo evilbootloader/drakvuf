@@ -607,6 +607,9 @@ event_response_t linux_procmon::execve_ret_cb(drakvuf_t drakvuf, drakvuf_trap_in
     if (drakvuf_get_process_group_id(drakvuf, info->proc_data.base_addr, &pgid))
         extra_args.emplace_back(keyval("PGID", fmt::Nval(pgid)));
 
+    if (params->caller_tid != static_cast<uint32_t>(info->proc_data.pid))
+        extra_args.emplace_back(keyval("CallerTID", fmt::Nval(params->caller_tid)));
+
     uint8_t special_flags;
     ctx.addr = params->bprm + offsets[_LINUX_BINPRM_HAVE_EXECFD];
     if (VMI_SUCCESS == vmi_read_8(vmi, &ctx, &special_flags))
@@ -660,13 +663,23 @@ event_response_t linux_procmon::execve_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
 
     // We save information about the current process before replacement
     params->setResultCallParams(drakvuf, info);
+    // begin_new_exec makes the calling thread its process's first (de_thread),
+    // so one that was not returns under the process's number. Until 2026-12-27
+    // the return was matched by the number the thread came in with, and an
+    // exec from any other thread than the first left no record at all. The
+    // record says which thread it was (CallerTID): the first thread's do_exit
+    // just before it is not the end of the process
+    params->caller_tid = info->proc_data.tid;
+    params->target_tid = info->proc_data.pid;
     params->bprm = drakvuf_get_function_argument(drakvuf, info, 1);
     params->process_name = info->proc_data.name;
     char* thread_name = drakvuf_get_process_name(drakvuf, info->proc_data.base_addr, false);
     params->thread_name = thread_name ?: "";
     params->old_creds = get_current_credentials(drakvuf, info);
 
-    auto hookID = make_hook_id(info, params->target_rsp);
+    // As make_hook_id will have it at the return
+    uint64_t pid = info->proc_data.pid;
+    auto hookID = std::make_pair((pid << 32) | pid, params->target_rsp);
     this->ret_hooks[hookID] = std::move(hook);
 
     g_free(thread_name);

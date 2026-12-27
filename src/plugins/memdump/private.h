@@ -152,6 +152,8 @@ typedef enum
 {
     INVALID,
     WriteVirtualMemoryExtras,
+    // A thread of another process made to run (the two heuristics): whose it is
+    ControlTransferExtras,
     __MAX_EXTRAX__
 } extras_type_t;
 
@@ -166,6 +168,10 @@ typedef struct
             char* target_name;
             addr_t base_address;
         } write_virtual_memory_extras;
+        struct
+        {
+            vmi_pid_t target_pid;
+        } control_transfer_extras;
     };
 } extras_t;
 

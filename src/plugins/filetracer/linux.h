@@ -158,7 +158,7 @@ public:
     event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t compat_syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     // What both do with a file syscall: `nr` an x86-64 number, `args` in its order
-    void handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[4]);
+    void handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6]);
 
     // Legacy file operations callbacks
     event_response_t open_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);

@@ -1010,6 +1010,7 @@ enum linux_file_syscalls
     __NR_fstat = 5,
     __NR_lstat = 6,
     __NR_lseek = 8,
+    __NR_mmap = 9,
     __NR_pread64 = 17,
     __NR_pwrite64 = 18,
     __NR_access = 21,
@@ -1055,6 +1056,10 @@ enum linux_file_syscalls
     __NR_memfd_create = 319,
     __NR_openat2 = 437,
 };
+
+// mmap's PROT_EXEC and MAP_ANONYMOUS, the same on x86-64 and i386
+static const uint64_t MMAP_PROT_EXEC = 0x4;
+static const uint64_t MMAP_MAP_ANONYMOUS = 0x20;
 
 static const char* get_syscall_name(uint64_t nr)
 {
@@ -1154,6 +1159,8 @@ static const char* get_syscall_name(uint64_t nr)
             return "memfd_create";
         case __NR_openat2:
             return "openat2";
+        case __NR_mmap:
+            return "mmap";
         default:
             return nullptr;
     }
@@ -1361,9 +1368,21 @@ event_response_t linux_filetracer::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_in
         return VMI_EVENT_RESPONSE_NONE;
 
     // Read syscall arguments from pt_regs
-    uint64_t args[4] = {};
-    for (int i = 0; i < 4; i++)
-        read_pt_regs_arg(drakvuf, pt_regs_addr, i, &args[i]);
+    uint64_t args[6] = {};
+    if (nr == __NR_mmap)
+    {
+        // Every allocation of a process is an mmap. The one of interest maps a file to run
+        // from, and its protection says so before anything else is read.
+        if (!read_pt_regs_arg(drakvuf, pt_regs_addr, 2, &args[2]) || !(args[2] & MMAP_PROT_EXEC))
+            return VMI_EVENT_RESPONSE_NONE;
+        read_pt_regs_arg(drakvuf, pt_regs_addr, 3, &args[3]);
+        read_pt_regs_arg(drakvuf, pt_regs_addr, 4, &args[4]);
+    }
+    else
+    {
+        for (int i = 0; i < 4; i++)
+            read_pt_regs_arg(drakvuf, pt_regs_addr, i, &args[i]);
+    }
 
     handle_syscall(drakvuf, info, nr, get_syscall_name(nr), args);
     return VMI_EVENT_RESPONSE_NONE;
@@ -1403,7 +1422,7 @@ event_response_t linux_filetracer::compat_syscall_cb(drakvuf_t drakvuf, drakvuf_
     return VMI_EVENT_RESPONSE_NONE;
 }
 
-void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[4])
+void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6])
 {
     linux_data params;
     const uint64_t arg0 = args[0], arg1 = args[1], arg2 = args[2], arg3 = args[3];
@@ -1651,6 +1670,26 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
                 params.args["newpath"] = linkpath;
                 g_free(linkpath);
             }
+            break;
+        }
+
+        case __NR_mmap:
+        {
+            // void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+            // A file mapped to run from: how a shared object is loaded, by the dynamic linker
+            // and by dlopen. It is the only record that names the file a process outside the
+            // sample runs code of when it never exec'd it (a preloaded library, a module of
+            // PAM or NSS). Anonymous memory and a file mapped as data are not printed: they
+            // are every allocation and every read of a file.
+            const int fd = static_cast<int>(args[4]);
+            if (!(arg2 & MMAP_PROT_EXEC) || (arg3 & MMAP_MAP_ANONYMOUS) || fd < 0)
+                return;
+            params.filename = get_filename_from_fd(drakvuf, info, fd);
+            if (params.filename.empty())
+                return;
+            params.file_handle = fd;
+            params.args["prot"] = std::to_string(arg2);
+            params.args["flags"] = std::to_string(arg3);
             break;
         }
 

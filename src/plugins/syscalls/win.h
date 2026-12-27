@@ -229,6 +229,33 @@ public:
         const std::vector<uint64_t>& args, const syscall_origin& origin);
     std::string object_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle_va);
 
+    /*
+     * Whose the handle of a call is. The record has the handle, and its reader knows what a handle
+     * is open on only where it saw it opened: one that was duplicated, inherited or got from
+     * NtGetNextProcess or NtGetNextThread names nothing to it. So the calls that put something into
+     * another process, or make a thread of it run, say what their handle is open on: `TargetPID`,
+     * and `TargetTID` of a thread's. Read from the caller's handle table at the entry, where the
+     * kernel is about to; `null` where that could not be read, the object is no process or thread,
+     * or the handle is none the caller's table has an entry for (bit 31 or above set, which no
+     * caller in user mode has, or past the table's end). `null` is so an answer: the kernel will
+     * refuse the call. Neither field for the caller's own (the pseudo handles), a call from the
+     * kernel, or a guest whose structures for this are not in its profile.
+     * NtWriteVirtualMemory into another process says besides whether any page the bytes land in
+     * may run: `TargetExecutable` 1, 0 where every one of them is there and none may or there are
+     * no bytes, `null` where one is not there (never touched, as the memory just allocated for it
+     * is, or paged out), they are more than are looked at, or they run past the end of the address
+     * space.
+     */
+    addr_t thread_cid = 0;      // _ETHREAD.Cid
+    addr_t cid_process = 0;     // _CLIENT_ID.UniqueProcess
+    addr_t cid_thread = 0;      // _CLIENT_ID.UniqueThread
+    bool thread_cid_known = false;
+    addr_t process_object_table = 0;    // _EPROCESS.ObjectTable
+    addr_t handle_table_next = 0;       // _HANDLE_TABLE.NextHandleNeedingPool
+    bool handle_table_known = false;
+    void add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::syscall_t* sc,
+        const std::vector<uint64_t>& args, std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>>& out);
+
     // object_name: printed as the name of the object in place of the one in the caller's memory
     void print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int nr, const char* module, const syscalls_ns::syscall_t* sc, std::vector<uint64_t> args, const syscall_origin& origin,
         const std::string& object_name = {});
@@ -2019,6 +2046,17 @@ SYSCALL(NtQueueApcThreadEx, NTSTATUS,
 );
 SYSCALL(NtQueueApcThread, NTSTATUS,
     "ThreadHandle", "", DIR_IN, HANDLE,
+    "ApcRoutine", "", DIR_IN, PPS_APC_ROUTINE,
+    "ApcArgument1", "opt", DIR_IN, PVOID,
+    "ApcArgument2", "opt", DIR_IN, PVOID,
+    "ApcArgument3", "opt", DIR_IN, PVOID,
+);
+// Windows 10 2004 and later: what QueueUserAPC2 ends in. ApcFlags 1 is a special user APC, which
+// does not wait for the thread to be alertable.
+SYSCALL(NtQueueApcThreadEx2, NTSTATUS,
+    "ThreadHandle", "", DIR_IN, HANDLE,
+    "UserApcReserveHandle", "opt", DIR_IN, HANDLE,
+    "ApcFlags", "", DIR_IN, ULONG,
     "ApcRoutine", "", DIR_IN, PPS_APC_ROUTINE,
     "ApcArgument1", "opt", DIR_IN, PVOID,
     "ApcArgument2", "opt", DIR_IN, PVOID,
@@ -4586,6 +4624,7 @@ static const syscall_t* nt[] =
     &NtQueryVirtualMemory,
     &NtQueryVolumeInformationFile,
     &NtQueueApcThreadEx,
+    &NtQueueApcThreadEx2,
     &NtQueueApcThread,
     &NtRaiseException,
     &NtRaiseHardError,

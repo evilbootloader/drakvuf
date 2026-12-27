@@ -141,6 +141,9 @@ struct execve_data : PluginResult
     std::vector<std::string> envp;
     task_creds old_creds;
     task_creds new_creds;
+    // The number the calling thread came in with: the process's own for its
+    // first thread, and printed (CallerTID) for any other
+    uint32_t caller_tid = 0;
 };
 
 struct send_signal_data : PluginResult

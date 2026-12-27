@@ -468,8 +468,9 @@ static event_response_t create_remote_thread_hook_cb(drakvuf_t drakvuf, drakvuf_
     }
 
     addr_t start_routine = drakvuf_get_function_argument(drakvuf, info, 5);
+    extras_t extras = { .type = ControlTransferExtras, .control_transfer_extras = { .target_pid = target_process_pid } };
     auto vmi = vmi_lock_guard(drakvuf);
-    dump_if_points_to_executable_memory(drakvuf, info, vmi, target_process, start_routine, "CreateRemoteThread heuristic", nullptr);
+    dump_if_points_to_executable_memory(drakvuf, info, vmi, target_process, start_routine, "CreateRemoteThread heuristic", &extras);
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -531,8 +532,9 @@ static event_response_t set_information_thread_hook_cb(drakvuf_t drakvuf, drakvu
         return VMI_EVENT_RESPONSE_NONE;
     }
 
-    dump_if_points_to_executable_memory(drakvuf, info, vmi, resumed_eprocess, wow_eax, "SetThreadContext heuristic", nullptr);
-    dump_if_points_to_executable_memory(drakvuf, info, vmi, resumed_eprocess, wow_eip, "SetThreadContext heuristic", nullptr);
+    extras_t extras = { .type = ControlTransferExtras, .control_transfer_extras = { .target_pid = resumed_process_pid } };
+    dump_if_points_to_executable_memory(drakvuf, info, vmi, resumed_eprocess, wow_eax, "SetThreadContext heuristic", &extras);
+    dump_if_points_to_executable_memory(drakvuf, info, vmi, resumed_eprocess, wow_eip, "SetThreadContext heuristic", &extras);
 
     return VMI_EVENT_RESPONSE_NONE;
 }

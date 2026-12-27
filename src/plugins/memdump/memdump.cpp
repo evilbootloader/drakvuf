@@ -168,6 +168,10 @@ static void save_file_metadata(const proc_data_t* proc,
         json_object_object_add(jobj, "TargetProcessName", json_object_new_string(extras->write_virtual_memory_extras.target_name));
         json_object_object_add(jobj, "TargetBaseAddress", json_object_new_string_fmt("0x%" PRIx64, extras->write_virtual_memory_extras.base_address));
     }
+    else if (extras && extras->type == ControlTransferExtras)
+    {
+        json_object_object_add(jobj, "TargetPID", json_object_new_int(extras->control_transfer_extras.target_pid));
+    }
 
     json_object_object_add(jobj, "DataFileName", json_object_new_string(data_file_name));
     json_object_object_add(jobj, "SequenceNumber", json_object_new_int(sequence_number));
@@ -328,7 +332,14 @@ printout:
                 keyval("DumpFilename", fmt::Qstr(display_file)),
                 keyval("DumpsCount", fmt::Nval(sequence_number))
             );
-        if (print_extras)
+        if (print_extras && extras->type == ControlTransferExtras)
+        {
+            // DumpPID is the caller's: the process whose thread was made to run is this one
+            target_pid = fmt::Nval(extras->control_transfer_extras.target_pid);
+            fmt::print(plugin->m_output_format, "memdump", drakvuf, info, default_print,
+                std::make_tuple(keyval("TargetPID", target_pid)));
+        }
+        else if (print_extras)
         {
             target_pid = fmt::Nval(extras->write_virtual_memory_extras.target_pid);
             write_addr = fmt::Xval(extras->write_virtual_memory_extras.base_address, false);

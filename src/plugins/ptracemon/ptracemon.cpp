@@ -105,6 +105,9 @@
 #include <libdrakvuf/libdrakvuf.h>
 #include <libvmi/libvmi.h>
 
+#include <optional>
+#include <string>
+
 #include "plugins/helpers/hooks.h"
 #include "plugins/output_format.h"
 #include "ptracemon.h"
@@ -112,48 +115,91 @@
 
 using namespace ptracemon_ns;
 
-event_response_t ptracemon::ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+/*
+ * One ptrace call, as it enters. `pid` names a thread: where it is a process's first, that process
+ * is the target (TargetPID); another thread's is found by nobody here, and the record says which
+ * thread was named (TargetTID) for the reader of the trace to find whose it is. Until 2026-12-27
+ * such a call left no record at all. PTRACE_TRACEME names nobody.
+ */
+void ptracemon::report(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t request, int64_t pid, uint64_t addr, uint64_t data)
 {
-    auto vmi = vmi_lock_guard(drakvuf);
-    addr_t pt_regs = drakvuf_get_function_argument(drakvuf, info, 1);
-
-    uint64_t request;
-    if (VMI_FAILURE == vmi_read_64_va(vmi, pt_regs + this->offsets[PT_REGS_RDI], 0, &request))
-    {
-        PRINT_DEBUG("[PTRACEMON] Failed to get rdi from pt_regs\n");
-        return VMI_EVENT_RESPONSE_NONE;
-    }
     auto request_str = ptrace_request_to_str((ptrace_request_t)request);
 
-    uint64_t pid;
-    if (VMI_FAILURE == vmi_read_64_va(vmi, pt_regs + this->offsets[PT_REGS_RSI], 0, &pid))
+    std::optional<fmt::Nval<vmi_pid_t>> target_pid;
+    std::optional<fmt::Nval<int64_t>> target_tid;
+    std::optional<fmt::Estr<std::string>> target_name;
+    if (request != PTRACE_TRACEME)
     {
-        PRINT_DEBUG("[PTRACEMON] Failed to get rsi from pt_regs\n");
-        return VMI_EVENT_RESPONSE_NONE;
-    }
-
-    addr_t target_process_base, dtb;
-    if (!drakvuf_get_process_by_pid(drakvuf, (vmi_pid_t)pid, &target_process_base, &dtb))
-    {
-        PRINT_DEBUG("[PTRACEMON] Failed to get target process\n");
-        return VMI_EVENT_RESPONSE_NONE;
-    }
-
-    proc_data_t target_process_data;
-    if (!drakvuf_get_process_data(drakvuf, target_process_base, &target_process_data))
-    {
-        PRINT_DEBUG("[PTRACEMON] Probably process already died\n");
-        return VMI_EVENT_RESPONSE_NONE;
+        target_tid = fmt::Nval(pid);
+        addr_t target_process_base = 0, dtb = 0;
+        proc_data_t target_process_data = {};
+        auto vmi = vmi_lock_guard(drakvuf);
+        if (pid > 0 && drakvuf_get_process_by_pid(drakvuf, (vmi_pid_t)pid, &target_process_base, &dtb) &&
+            drakvuf_get_process_data(drakvuf, target_process_base, &target_process_data))
+        {
+            target_pid = fmt::Nval(target_process_data.pid);
+            target_name = fmt::Estr(std::string(target_process_data.name ?: ""));
+            g_free(const_cast<char*>(target_process_data.name));
+        }
     }
 
     fmt::print(this->m_output_format, "ptracemon", drakvuf, info,
         keyval("Type", fmt::Rstr(request_str)),
-        keyval("TargetPID", fmt::Nval(target_process_data.pid)),
-        keyval("TargetProcessName", fmt::Estr(target_process_data.name))
+        keyval("TargetPID", target_pid),
+        keyval("TargetTID", target_tid),
+        keyval("TargetProcessName", target_name),
+        keyval("Address", fmt::Xval(addr)),
+        keyval("Data", fmt::Xval(data))
     );
+}
 
-    g_free(const_cast<char*>(target_process_data.name));
+event_response_t ptracemon::ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    addr_t pt_regs = drakvuf_get_function_argument(drakvuf, info, 1);
 
+    // request, pid, addr, data
+    static const linux_pt_regs registers[] = { PT_REGS_RDI, PT_REGS_RSI, PT_REGS_RDX, PT_REGS_R10 };
+    uint64_t args[4] = {};
+    {
+        auto vmi = vmi_lock_guard(drakvuf);
+        for (size_t i = 0; i < 4; ++i)
+        {
+            if (VMI_FAILURE == vmi_read_64_va(vmi, pt_regs + this->offsets[registers[i]], 0, &args[i]))
+            {
+                PRINT_DEBUG("[PTRACEMON] Failed to get argument %zu from pt_regs\n", i);
+                return VMI_EVENT_RESPONSE_NONE;
+            }
+        }
+    }
+
+    // The kernel takes `pid` as a pid_t, the low 32 bits of the register: with more in the upper
+    // half the call is of the same thread, and a number of 64 bits named none
+    report(drakvuf, info, args[0], static_cast<int32_t>(args[1]), args[2], args[3]);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+// The call of a 32-bit process, or of a 64-bit one through int 0x80: the same arguments in the
+// registers of the i386 convention, each 32 bits wide
+event_response_t ptracemon::compat_ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    addr_t pt_regs = drakvuf_get_function_argument(drakvuf, info, 1);
+
+    static const linux_pt_regs registers[] = { PT_REGS_RBX, PT_REGS_RCX, PT_REGS_RDX, PT_REGS_RSI };
+    uint64_t args[4] = {};
+    {
+        auto vmi = vmi_lock_guard(drakvuf);
+        for (size_t i = 0; i < 4; ++i)
+        {
+            if (VMI_FAILURE == vmi_read_64_va(vmi, pt_regs + this->offsets[registers[i]], 0, &args[i]))
+            {
+                PRINT_DEBUG("[PTRACEMON] Failed to get argument %zu from pt_regs\n", i);
+                return VMI_EVENT_RESPONSE_NONE;
+            }
+            args[i] &= 0xffffffffULL;
+        }
+    }
+
+    report(drakvuf, info, args[0], static_cast<int32_t>(args[1]), args[2], args[3]);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
@@ -181,4 +227,11 @@ ptracemon::ptracemon(drakvuf_t drakvuf, output_format_t output) : pluginex(drakv
         return;
     }
     PRINT_DEBUG("[PTRACEMON] Hooked __x64_sys_ptrace\n");
+
+    // A kernel without 32-bit emulation has no such entry, and nothing can call it
+    compat_syshook = createSyscallHook("__ia32_compat_sys_ptrace", &ptracemon::compat_ptrace_cb, "ptrace");
+    if (nullptr == compat_syshook)
+        fprintf(stderr, "[PTRACEMON] Method __ia32_compat_sys_ptrace not found, the ptrace calls of 32-bit processes are not traced\n");
+    else
+        PRINT_DEBUG("[PTRACEMON] Hooked __ia32_compat_sys_ptrace\n");
 }

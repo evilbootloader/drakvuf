@@ -362,6 +362,7 @@ enum
     WRITE_OWNER = 0x00080000,
     SYNCHRONIZE = 0x00100000,
     ACCESS_SYSTEM_SECURITY = 0x01000000,
+    MAXIMUM_ALLOWED = 0x02000000,
     GENERIC_ALL = 0x10000000,
     GENERIC_EXECUTE = 0x20000000,
     GENERIC_WRITE = 0x40000000,
@@ -576,6 +577,9 @@ static const flags_str_t file_ar =
     REGISTER_FLAG(WRITE_OWNER),
     REGISTER_FLAG(SYNCHRONIZE),
     REGISTER_FLAG(ACCESS_SYSTEM_SECURITY),
+    // Whatever the file lets the caller do, writing included: an open that asked for this alone
+    // was printed as one that asked for nothing
+    REGISTER_FLAG(MAXIMUM_ALLOWED),
     REGISTER_FLAG(GENERIC_ALL),
     REGISTER_FLAG(GENERIC_EXECUTE),
     REGISTER_FLAG(GENERIC_WRITE),

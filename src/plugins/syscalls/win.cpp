@@ -1052,6 +1052,11 @@ win_syscalls::win_syscalls(drakvuf_t drakvuf, const syscalls_config* config, out
 {
     if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_OBJECT_HEADER", "Body", &this->object_body))
         this->object_body = 0;
+    this->thread_cid_known = drakvuf_get_kernel_struct_member_rva(drakvuf, "_ETHREAD", "Cid", &this->thread_cid) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "_CLIENT_ID", "UniqueProcess", &this->cid_process) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "_CLIENT_ID", "UniqueThread", &this->cid_thread);
+    this->handle_table_known = drakvuf_get_kernel_struct_member_rva(drakvuf, "_EPROCESS", "ObjectTable", &this->process_object_table) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "_HANDLE_TABLE", "NextHandleNeedingPool", &this->handle_table_next);
 
     auto vmi = vmi_lock_guard(drakvuf);
 
@@ -1332,6 +1337,207 @@ event_response_t win_syscalls::delete_process_cb(drakvuf_t drakvuf, drakvuf_trap
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+namespace
+{
+
+// (service, its argument with the handle, whether that is a thread's, its arguments with an address
+// in the target and how many bytes go there, where the protection of that memory is reported):
+// what puts something into a process, changes what its memory may do, or makes a thread of it run
+struct target_handle
+{
+    const char* service;
+    const char* argument;
+    bool thread;
+    const char* address = nullptr;
+    const char* length = nullptr;
+};
+
+const target_handle target_handles[] =
+{
+    { "NtCreateThreadEx", "ProcessHandle", false },
+    { "NtCreateThread", "ProcessHandle", false },
+    { "NtQueueApcThread", "ThreadHandle", true },
+    { "NtQueueApcThreadEx", "ThreadHandle", true },
+    { "NtQueueApcThreadEx2", "ThreadHandle", true },
+    { "NtSetContextThread", "ThreadHandle", true },
+    { "NtSetInformationThread", "ThreadHandle", true },
+    { "NtResumeThread", "ThreadHandle", true },
+    { "NtAlertResumeThread", "ThreadHandle", true },
+    { "NtSuspendThread", "ThreadHandle", true },
+    { "NtWriteVirtualMemory", "ProcessHandle", false, "BaseAddress", "BufferSize" },
+    { "NtAllocateVirtualMemory", "ProcessHandle", false },
+    { "NtAllocateVirtualMemoryEx", "ProcessHandle", false },
+    { "NtProtectVirtualMemory", "ProcessHandle", false },
+    { "NtMapViewOfSection", "ProcessHandle", false },
+    { "NtMapViewOfSectionEx", "ProcessHandle", false },
+    { "NtUnmapViewOfSection", "ProcessHandle", false },
+    { "NtUnmapViewOfSectionEx", "ProcessHandle", false },
+    { "NtSetInformationProcess", "ProcessHandle", false },
+};
+
+// The caller's own process (-1) and thread (-2), as a 64-bit and as a 32-bit caller has them
+bool is_pseudo_handle(addr_t handle)
+{
+    return handle == ~0ULL || handle == ~1ULL || handle == 0xffffffffULL || handle == 0xfffffffeULL;
+}
+
+// Whether the page at `address` of the address space `dtb` may be executed; nothing for one that
+// is not there (not committed yet, or paged out). The entry that maps it says so, at whatever size.
+std::optional<bool> executable_at(drakvuf_t drakvuf, addr_t dtb, addr_t address)
+{
+    page_info_t page = {};
+    vmi_reader_guard vmi(drakvuf);
+    if (VMI_SUCCESS != vmi_pagetable_lookup_extended(vmi, dtb, address, &page))
+        return {};
+
+    const uint64_t entry = page.size == VMI_PS_1GB ? page.x86_ia32e.pdpte_value :
+        page.size == VMI_PS_2MB ? page.x86_ia32e.pgd_value : page.x86_ia32e.pte_value;
+    if (!(entry & 1))
+        return {};
+    return !(entry & (1ULL << 63));
+}
+
+// Whether any page that `size` bytes at `address` in `process` land in may be executed; false where
+// every one of them is there and none may, and for no bytes at all; nothing where one is not
+// there, they are more than are looked at (the first of them and the last), or they run past the
+// end of the address space, which the kernel refuses. The page of `address` alone said "no" of a
+// write that begins in the last bytes of a data page and runs into code, and "yes" of a write of
+// nothing at an address in code.
+std::optional<bool> executable_in(drakvuf_t drakvuf, addr_t process, addr_t address, uint64_t size)
+{
+    constexpr uint64_t page = VMI_PS_4KB, most = 16;
+    if (!size)
+        return false;
+    if (address + (size - 1) < address)     // the guest's numbers
+        return {};
+    const addr_t first = address & ~(page - 1);
+    const addr_t last = (address + (size - 1)) & ~(page - 1);
+    const uint64_t pages = (last - first) / page + 1;
+
+    addr_t dtb = 0;
+    if (!drakvuf_get_process_dtb(drakvuf, process, &dtb))
+        return {};
+
+    bool known = pages <= most;
+    for (uint64_t i = 0; i < pages && i < most; ++i)
+    {
+        const addr_t at = (pages > most && i == most - 1) ? last : first + i * page;
+        const auto executable = executable_at(drakvuf, dtb, at);
+        if (executable && *executable)
+            return true;
+        known = known && executable.has_value();
+    }
+    if (!known)
+        return {};
+    return false;
+}
+
+// Whether the handle table of `process` has an entry for `handle`: one below the first handle
+// the table has no page for yet (_HANDLE_TABLE.NextHandleNeedingPool). drakvuf_get_obj_by_handle
+// does not ask, and reads an entry from whatever lies after the table for one that is past it.
+bool in_handle_table(drakvuf_t drakvuf, addr_t process, addr_t object_table, addr_t next_handle, addr_t handle)
+{
+    addr_t table = 0;
+    uint32_t next = 0;
+    vmi_reader_guard vmi(drakvuf);
+    return VMI_SUCCESS == vmi_read_addr_va(vmi, process + object_table, 0, &table) && table &&
+        VMI_SUCCESS == vmi_read_32_va(vmi, table + next_handle, 0, &next) &&
+        (handle & ~3ULL) < next;
+}
+
+} // namespace
+
+void win_syscalls::add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscall_t* sc,
+    const std::vector<uint64_t>& args, std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>>& out)
+{
+    const target_handle* wanted = nullptr;
+    for (const auto& candidate : target_handles)
+    {
+        if (!strcmp(sc->name, candidate.service))
+        {
+            wanted = &candidate;
+            break;
+        }
+    }
+    if (!wanted)
+        return;
+
+    for (size_t i = 0; i < args.size(); ++i)
+    {
+        if (sc->args[i].dir != DIR_IN || strcmp(sc->args[i].name, wanted->argument))
+            continue;
+
+        const addr_t handle = args[i];
+        if (!handle || is_pseudo_handle(handle))
+            return;
+        // A guest whose structures are not known has no field, as a record of an older engine has
+        // none: `null` is a handle that was looked up, and its reader takes it for the last word
+        if (!this->object_body || !this->handle_table_known || (wanted->thread && !this->thread_cid_known))
+            return;
+
+        // The object's body, and whether it is what the service takes: the dispatcher header a
+        // process and a thread begin with says which, on every Windows. A handle of another kind
+        // is refused by the kernel, and names nobody here. So is one with bit 31 or any above it
+        // set, from a caller in user mode, whose table has no such entry. drakvuf_get_obj_by_handle
+        // reads one with bit 31 set from the System process's table by its low 31 bits, as the
+        // kernel does for its own callers and for no other: the record named a process the caller
+        // has no handle to. Nor one past the end of the caller's table, which it reads from the
+        // memory after it.
+        const addr_t process = info->attached_proc_data.base_addr;
+        const bool in_own_table = !(handle >> 31) && process &&
+            in_handle_table(drakvuf, process, this->process_object_table, this->handle_table_next, handle);
+        const addr_t header = in_own_table ? drakvuf_get_obj_by_handle(drakvuf, process, handle) : 0;
+        const addr_t body = header ? header + this->object_body : 0;
+        bool found = false;
+        unsigned long pid = 0, tid = 0;
+        if (body && wanted->thread)
+        {
+            if (drakvuf_is_thread(drakvuf, info->regs->cr3, body))
+            {
+                addr_t unique_process = 0, unique_thread = 0;
+                vmi_reader_guard vmi(drakvuf);
+                found = VMI_SUCCESS == vmi_read_addr_va(vmi, body + this->thread_cid + this->cid_process, 0, &unique_process) &&
+                    VMI_SUCCESS == vmi_read_addr_va(vmi, body + this->thread_cid + this->cid_thread, 0, &unique_thread);
+                pid = static_cast<uint32_t>(unique_process);
+                tid = static_cast<uint32_t>(unique_thread);
+            }
+        }
+        else if (body && drakvuf_is_process(drakvuf, info->regs->cr3, body))
+        {
+            vmi_pid_t read = 0;
+            found = drakvuf_get_process_pid(drakvuf, body, &read);
+            pid = static_cast<uint32_t>(read);
+        }
+
+        // A number, or null where it could not be read: both unlike a record without the field
+        using number = std::optional<fmt::Nval<unsigned long>>;
+        out.emplace_back("TargetPID", found ? number(fmt::Nval(pid)) : number());
+
+        // A write into another process: whether what it lands in may run (1 or 0). Bytes put into
+        // memory that is executable already need no call that makes it so, and none follows.
+        if (found && wanted->address && pid != static_cast<unsigned long>(info->attached_proc_data.pid))
+        {
+            uint64_t length = 1;
+            for (size_t a = 0; wanted->length && a < args.size(); ++a)
+            {
+                if (!strcmp(sc->args[a].name, wanted->length))
+                    length = args[a];
+            }
+            for (size_t a = 0; a < args.size(); ++a)
+            {
+                if (strcmp(sc->args[a].name, wanted->address))
+                    continue;
+                const auto executable = executable_in(drakvuf, body, args[a], length);
+                out.emplace_back("TargetExecutable", executable ? number(fmt::Nval<unsigned long>(*executable ? 1 : 0)) : number());
+                break;
+            }
+        }
+        if (wanted->thread)
+            out.emplace_back("TargetTID", found ? number(fmt::Nval(tid)) : number());
+        return;
+    }
+}
+
 void win_syscalls::print_syscall(
     drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     int nr, const char* module, const syscall_t* sc,
@@ -1340,9 +1546,13 @@ void win_syscalls::print_syscall(
 {
     // The trap is already named after the syscall when it is known
     std::vector<std::pair<char const*, fmt::Aarg>> fmt_args;
+    // Whose the call's handle is (add_handle_target): numbers or null, which fmt::Aarg has no way to say
+    std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>> target;
 
     if (sc)
     {
+        if (origin.mode == USER_MODE)
+            this->add_handle_target(drakvuf, info, sc, args, target);
         for (size_t i = 0; i < args.size(); ++i)
         {
             uint64_t val = transform_value(drakvuf, info, sc->args[i], args[i]);
@@ -1425,6 +1635,7 @@ void win_syscalls::print_syscall(
         keyval("StubSyscall", stub_syscall),
         keyval("ParentCallTarget", address(origin.call_target.address)),
         keyval("ParentCallTargetModule", module_of(origin.call_target)),
+        std::move(target),
         std::move(fmt_args)
     );
 }
