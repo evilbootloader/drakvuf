@@ -102,6 +102,7 @@
  *                                                                         *
  ***************************************************************************/
 #include "unwind.h"
+#include "crypto.h"
 
 #include <cstdlib>
 #include <map>
@@ -149,6 +150,58 @@ static context at(uint32_t rva, uint64_t rsp)
     ctx.rip = BASE + rva;
     ctx.regs[GPR_RSP] = rsp;
     return ctx;
+}
+
+// A key handle as cryptsp.dll and rsaenh.dll lay it out in a process with
+// ptr_t's pointers, *phKey at 0x1000 and the key's bytes at 0x5000
+template <typename ptr_t>
+static memory key_memory(uint32_t alg, uint32_t size, ptr_t mask)
+{
+    memory m;
+    const ptr_t handle = 0x2000, key_data = 0x4000;
+    m.put(0x1000, &handle, sizeof(handle));
+
+    // Ten functions and the provider before the masked pointer
+    ptr_t key[12] = {};
+    key[11] = 0x3000 ^ mask;
+    m.put(handle, key, sizeof(key));
+    m.put(0x3000, &key_data, sizeof(key_data));
+
+    const ptr_t owner = 0x7777, bytes = 0x5000;
+    const uint32_t header[3] = { alg, 1, size };
+    const uint8_t blank[4 * sizeof(ptr_t)] = {};
+    m.put(key_data, blank, sizeof(blank));
+    m.put(key_data, &owner, sizeof(owner));
+    m.put(key_data + sizeof(ptr_t), header, sizeof(header));
+    m.put(key_data + 3 * sizeof(ptr_t) + (sizeof(ptr_t) == 4 ? 4 : 0), &bytes, sizeof(bytes));
+    for (uint32_t i = 0; i < 32; ++i)
+    {
+        const uint8_t byte = 0xa0 + i;
+        m.put(bytes + i, &byte, 1);
+    }
+    return m;
+}
+
+template <typename ptr_t>
+static void check_generated_key(ptr_t mask)
+{
+    const uint32_t CALG_AES_256 = 0x6610, CALG_RSA_KEYX = 0xa400, AT_KEYEXCHANGE = 1;
+
+    const auto aes = key_memory<ptr_t>(CALG_AES_256, 32, mask);
+    const auto key = read_generated_key<ptr_t>(aes.reader_fn(), 0x1000, CALG_AES_256);
+    ck_assert(key.size() == 32);
+    ck_assert(key.front() == 0xa0 && key.back() == 0xbf);
+
+    // A key pair is asked for by its use
+    const auto pair = key_memory<ptr_t>(CALG_RSA_KEYX, 20, mask);
+    ck_assert(read_generated_key<ptr_t>(pair.reader_fn(), 0x1000, AT_KEYEXCHANGE).size() == 20);
+
+    // Not the key that was asked for, a size no key has, bytes that are not there
+    ck_assert(read_generated_key<ptr_t>(pair.reader_fn(), 0x1000, CALG_AES_256).empty());
+    const auto huge = key_memory<ptr_t>(CALG_AES_256, 0xffffffff, mask);
+    ck_assert(read_generated_key<ptr_t>(huge.reader_fn(), 0x1000, CALG_AES_256).empty());
+    const auto cut = key_memory<ptr_t>(CALG_AES_256, 33, mask);
+    ck_assert(read_generated_key<ptr_t>(cut.reader_fn(), 0x1000, CALG_AES_256).empty());
 }
 
 START_TEST(test_lookup)
@@ -314,6 +367,24 @@ START_TEST(test_refused)
 }
 END_TEST
 
+START_TEST(test_generated_key)
+{
+    check_generated_key<uint64_t>(0xe35a172cd96214a0);
+    check_generated_key<uint32_t>(0xe35a172c);
+}
+END_TEST
+
+static Suite* crypto_suite(void)
+{
+    Suite* s = suite_create("apimon CryptGenKey");
+    TCase* tc_core = tcase_create("Core");
+
+    tcase_add_test(tc_core, test_generated_key);
+    suite_add_tcase(s, tc_core);
+
+    return s;
+}
+
 static Suite* unwind_suite(void)
 {
     Suite* s = suite_create("apimon x64 unwind");
@@ -334,6 +405,7 @@ static Suite* unwind_suite(void)
 int main(void)
 {
     SRunner* sr = srunner_create(unwind_suite());
+    srunner_add_suite(sr, crypto_suite());
 
     srunner_run_all(sr, CK_NORMAL);
     int number_failed = srunner_ntests_failed(sr);

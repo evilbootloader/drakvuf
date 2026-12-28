@@ -183,7 +183,6 @@ std::map<std::string, std::string> ThreadHandle_hook(
     if (!process)
         return ret;
 
-    // Resolve the thread handle to its ETHREAD body
     addr_t ethread = 0;
 
     if (!drakvuf_obj_ref_by_handle(
@@ -195,7 +194,6 @@ std::map<std::string, std::string> ThreadHandle_hook(
             &ethread) || !ethread)
         return ret;
 
-    // Resolve offsets from the Windows kernel profile
     addr_t cid_offset = 0;
     addr_t pid_offset = 0;
 
@@ -388,16 +386,6 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
     call_info.trap = &trap;
     drakvuf_trap_info_t* info = &call_info;
 
-
-    //const auto& api_name = target->target_name;
-
-    //std::map < std::string, std::string > extra_data;
-
-    //if (!strcmp(api_name, "CryptGenKey"))
-    //    extra_data = CryptGenKey_hook(drakvuf, info, args);
-
-    
-
     std::optional<fmt::Qstr<std::string>> clsid;
 
     if (!target->clsid.empty())
@@ -437,6 +425,13 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
                 ? print_argument(drakvuf, info, target->argument_printers, call.raw, *arg.index, return_value)
                 : arg.text));
 
+    // A BOOL: there is a key once the call has returned true
+    if (return_value && static_cast<uint32_t>(*return_value) && target->target_name == "CryptGenKey")
+    {
+        for (const auto& [key, value] : CryptGenKey_hook(drakvuf, info, call.raw))
+            fmt_args.push_back(fmt::Rstr(key + "=" + value));
+    }
+
     // capemon's caller: the first return address outside the system DLLs
     // (find_caller). FromModule stays the module of the return address
     // itself. No parentcaller, the next such address: no CAPE signature
@@ -447,8 +442,7 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
         keyval("Caller", fmt::Xval(call.caller)),
         keyval("ReturnValue", fmt::Xval(info->regs->rax)),
         keyval("FromModule", module_opt),
-        keyval("Arguments", fmt_args)//,
-        //keyval("Extra", fmt_extra)
+        keyval("Arguments", fmt_args)
     );
 }
 

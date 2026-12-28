@@ -110,6 +110,7 @@
 
 #include <inttypes.h>
 #include <assert.h>
+#include <functional>
 #include <vector>
 #include <map>
 #include <string>
@@ -117,40 +118,86 @@
 #include "plugins.h"
 
 // Magic value found in rsaenh.dll
-// some internal pointers are xored with this mask
-#define MAGIC_PTR_XOR_VALUE 0xE35A172C
+// some internal pointers are xored with this mask, in a 32-bit process with its upper half
+#define MAGIC_PTR_XOR_VALUE 0xE35A172CD96214A0
 
-std::map < std::string, std::string > CryptGenKey_hook(drakvuf_t drakvuf, drakvuf_trap_info* info, std::vector <uint64_t> arguments);
+std::map < std::string, std::string > CryptGenKey_hook(drakvuf_t drakvuf, drakvuf_trap_info* info, const std::vector<uint64_t>& arguments);
 
+// The structures behind a key handle, with the pointers of a 32 or a 64-bit process: cryptsp.dll's,
+// then rsaenh.dll's. The same in both DLLs of Windows 10 22H2 and Windows 11 22H2 to 25H2.
+template <typename ptr_t>
 struct HCRYPTKEY_s
 {
-    uint32_t CPGenKey;
-    uint32_t CPDeriveKey;
-    uint32_t CPDestroyKey;
-    uint32_t CPSetKeyParam;
-    uint32_t CPGetKeyParam;
-    uint32_t CPExportKey;
-    uint32_t CPImportKey;
-    uint32_t CPEncrypt;
-    uint32_t CPDecrypt;
-    uint32_t CPDuplicateKey;
-    uint32_t hCryptProv;
-    uint32_t magic;
+    ptr_t CPGenKey;
+    ptr_t CPDeriveKey;
+    ptr_t CPDestroyKey;
+    ptr_t CPSetKeyParam;
+    ptr_t CPGetKeyParam;
+    ptr_t CPExportKey;
+    ptr_t CPImportKey;
+    ptr_t CPEncrypt;
+    ptr_t CPDecrypt;
+    ptr_t CPDuplicateKey;
+    ptr_t hCryptProv;
+    ptr_t magic;
 };
 
+template <typename ptr_t>
 struct magic_s
 {
-    uint32_t key_data;
+    ptr_t key_data;
 };
 
+template <typename ptr_t>
 struct key_data_s
 {
-    uint32_t unknown;
+    ptr_t unknown;
     uint32_t alg;
     uint32_t flags;
     uint32_t key_size;
-    uint32_t key_bytes;
+    ptr_t key_bytes;
 };
+
+// Reads the calling process's memory, false when not all of it can be read
+using crypto_reader = std::function<bool(uint64_t addr, void* buf, size_t size)>;
+
+/*
+ * The bytes of the key CryptGenKey made for `algid` and returned in *phkey: a session key, or for
+ * a key pair its public key. Empty when the handle is another provider's or does not lead to a key
+ * of that algorithm: no key rather than a wrong one.
+ */
+template <typename ptr_t>
+std::vector<uint8_t> read_generated_key(const crypto_reader& read, uint64_t phkey, uint32_t algid)
+{
+    constexpr ptr_t MASK = MAGIC_PTR_XOR_VALUE >> (64 - 8 * sizeof(ptr_t));
+    // The size is the guest's. The largest there is, a 16384-bit RSA public key, takes about 2 KiB
+    constexpr uint32_t MAX_KEY_SIZE = 4096;
+
+    // AT_KEYEXCHANGE and AT_SIGNATURE stand for CALG_RSA_KEYX and CALG_RSA_SIGN
+    if (algid == 1)
+        algid = 0xa400;
+    else if (algid == 2)
+        algid = 0x2400;
+
+    ptr_t handle = 0;
+    HCRYPTKEY_s<ptr_t> key;
+    magic_s<ptr_t> magic;
+    key_data_s<ptr_t> key_data;
+
+    if (!read(phkey, &handle, sizeof(handle)) ||
+        !read(handle, &key, sizeof(key)) ||
+        !read(key.magic ^ MASK, &magic, sizeof(magic)) ||
+        !read(magic.key_data, &key_data, sizeof(key_data)))
+        return {};
+
+    if (key_data.alg != algid || key_data.key_size > MAX_KEY_SIZE)
+        return {};
+
+    std::vector<uint8_t> key_bytes(key_data.key_size);
+    if (!read(key_data.key_bytes, key_bytes.data(), key_bytes.size()))
+        return {};
+    return key_bytes;
+}
 
 // CryptGenKey
 #define EXTRA_GENERATED_KEY "generated_key"
