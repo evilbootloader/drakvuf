@@ -126,7 +126,7 @@
  * mt_safe.
  *
  * Kernel return addresses are few and stay mapped, their breakpoints stay
- * until the plugin is destroyed. User mode ones are many, and their pages can
+ * until the plugin is stopped. User mode ones are many, and their pages can
  * be unmapped and reused: a breakpoint is removed when no call returned
  * through it for a while. A return address in memory that is written, such as
  * JIT code, is tracked as transient instead: each write to a page with a
@@ -444,8 +444,10 @@ private:
 
     /*
      * User mode: collects the breakpoints that were idle long enough, and the
-     * longest idle ones above the limit. At most every 100 ms. Call with
-     * traps_mtx held, destroy the collected traps without it.
+     * longest idle ones above the limit. Runs when a breakpoint is added, at
+     * most every 100 ms while there are no more than max_user_traps; those with
+     * a call in progress stay, even above the limit. Call with traps_mtx held,
+     * destroy the collected traps without it.
      */
     void sweep(std::vector<drakvuf_trap_t*>& evicted)
     {

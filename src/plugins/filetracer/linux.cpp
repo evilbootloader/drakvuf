@@ -104,7 +104,6 @@
 
 #include <libvmi/libvmi.h>
 #include <fcntl.h>
-#include <atomic>
 #include <map>
 #include <string>
 #include <glib.h>
@@ -248,8 +247,6 @@ void linux_filetracer::print_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
         drakvuf,
         info,
         keyval("Permissions", fmt::Rstr(to_oct_str(params->permissions))),
-        // Estr: the name is prctl(PR_SET_NAME)'s, and Rstr escapes only quotes
-        // and backslashes, so a newline in it split the JSON line (review L-13)
         keyval("ThreadName", fmt::Estr(thread_name)),
         std::move(extra_args)
     );
@@ -1270,7 +1267,7 @@ std::string linux_filetracer::get_filename_from_fd(drakvuf_t drakvuf, drakvuf_tr
     uint32_t max_fds = 0;
     if (VMI_FAILURE == vmi_read_32_va(vmi, fdtable + this->offsets[_FDTABLE_MAX_FDS], 0, &max_fds))
         return "";
-    if (fd < 0 || static_cast<uint64_t>(fd) >= max_fds)
+    if (static_cast<uint64_t>(fd) >= max_fds)
         return "";
 
     // fdtable->fd (struct file **fd)
@@ -1654,9 +1651,7 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
 
         case __NR_symlinkat:
         {
-            // int symlinkat(const char *target, int newdirfd, const char *linkpath):
-            // not renameat's four arguments, as which it was read, an int
-            // taken for the target's address
+            // int symlinkat(const char *target, int newdirfd, const char *linkpath)
             char* target = read_user_string(drakvuf, info, arg0);
             if (target)
             {

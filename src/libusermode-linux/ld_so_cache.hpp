@@ -38,12 +38,10 @@ static constexpr uint64_t LD_SO_MAX_SPAN = 16ull << 20;
  * has to be settled before the offsets are used, not after.
  *
  * The ELF header settles it in one 64-byte read. It carries e_entry, e_phoff,
- * e_shoff and e_shnum, so two builds whose code differs at all differ here,
- * and two files that agree on all of it are the same build whatever their
- * paths say -- a stronger check than the path comparison the cold-page donor
- * search makes, and cheaper. It is also in a page ld.so touches early: it
- * reads its own e_phoff/e_phnum through __ehdr_start while setting up its link
- * map, well before any library is loaded.
+ * e_shoff and e_shnum, so two builds whose code differs almost always differ
+ * here. It is also in a page ld.so touches early: it reads its own
+ * e_phoff/e_phnum through __ehdr_start while setting up its link map, well
+ * before any library is loaded.
  *
  * Returns 0 for anything that is not an x86-64 ELF64 shared object, which
  * callers treat as "do not cache this and do not arm from it".

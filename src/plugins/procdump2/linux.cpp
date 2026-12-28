@@ -953,8 +953,7 @@ bool linux_procdump::stop_impl()
 
     // As the Windows side (start_dump_processes_on_stop): the injected
     // process, and with --procdump-new-processes-on-finish the processes
-    // started since the plugin was -- not every process of the guest, which
-    // is what this dumped. One that exited was dumped then, or is gone.
+    // started since the plugin was. One that exited was dumped then, or is gone.
     std::vector<vmi_pid_t> pids;
     if (dump_process_on_finish)
         pids.push_back(dump_process_on_finish);

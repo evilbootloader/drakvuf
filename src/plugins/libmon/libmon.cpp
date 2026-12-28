@@ -10,8 +10,8 @@
 #include "libusermode/printers/printers.hpp"
 
 // How many times to retry a hook whose page was cold before writing it off.
-// An attempt is just a failed trap insertion, so this can be generous; it
-// exists to bound the list rather than to ration anything expensive.
+// An attempt walks the VMA list and page tables, of other processes too: the
+// budgets below bound that per tick, this one per hook.
 static constexpr unsigned DEFERRED_MAX_ATTEMPTS = 1000;
 
 // Deferred hooks retried per CR3 tick and per hook hit. The tick is every
@@ -39,8 +39,8 @@ static constexpr addr_t FAULT_AROUND = 0x10000;
  * and the kernel moves pages. A translation cached by an earlier event can then
  * point at a frame the process no longer uses, and reading [rsp] or an argument
  * through it returns old data. Drop the process's translations before reading
- * its memory, in the vCPU's reader instance and in the main one, which the
- * argument printers read through.
+ * its memory, in the vCPU's reader instance, which the arguments are read
+ * through, and in the main one, which place_hook() translates through.
  */
 static void flush_translations(drakvuf_t drakvuf, addr_t dtb)
 {
@@ -62,9 +62,10 @@ libmon::libmon(drakvuf_t drakvuf, const libmon_config* c, output_format_t output
 },
 // On several vCPU threads at once, unlike the other callbacks of libmon,
 // which are serialized because they share its state (`libs`, the hooks). This
-// one reads the call's own payload and its hook's entry in `wanted_hooks`,
-// which nothing changes after the constructor: print_call must not go back to
-// resolve_module, or anything else that reads `libs`, while this is true.
+// one reads the call's own payload and its hook's entry, in `wanted_hooks` or
+// one of `added_hooks`, none of which changes once hooks point into it:
+// print_call must not go back to resolve_module, or anything else that reads
+// `libs`, while this is true.
 true)
     , no_retval(c->no_retval)
 {
@@ -317,16 +318,13 @@ void libmon::on_so_discovered(drakvuf_t drakvuf, drakvuf_trap_info_t* info, cons
     addr_t span = drakvuf_get_module_span(drakvuf, so.proc_base, so.base);
     std::string build_id = this->read_build_id(drakvuf, so.proc_base, so.base);
 
-    auto [proc_it, new_process] = this->libs.try_emplace(so.pid);
-    auto& proc = proc_it->second;
+    auto& proc = this->libs[so.pid];
     proc.proc_base = so.proc_base;
     proc.dtb = so.dtb;
 
     // The program headers sit right behind the ELF header, in the first page
-    // of the executable. Not only for a new process: one with hooks of its
-    // own in the executable is known from its exec, when no page of it could
-    // be read yet.
-    UNUSED(new_process);
+    // of the executable. Asked until they are read: at exec no page of it can
+    // be yet.
     if (!proc.exe_end)
     {
         addr_t phdr = drakvuf_get_auxv_value(drakvuf, so.proc_base, AUXV_AT_PHDR);
@@ -384,10 +382,9 @@ void libmon::on_so_discovered(drakvuf_t drakvuf, drakvuf_trap_info_t* info, cons
         if (this->place_hook(drakvuf, info, so.pid, so.dtb, entry, so.path, so.base, va))
             continue;
 
-        // A breakpoint can only be placed on a resident page, and this
-        // function has simply never been called, so nothing has faulted its
-        // page in. Defer it and fault the page in later, from a callback that
-        // actually runs in this process.
+        // A breakpoint needs the frame, and no page table has it yet: this
+        // function has never been called here. Retried from the tick, see
+        // flush_deferred().
         this->deferred[so.pid].push_back(
             deferred_hook{ &entry, so.path, so.base, so.proc_base, so.dtb, va, 0, build_id });
 
@@ -557,8 +554,6 @@ void libmon::place_cold(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t 
         auto& targets = it->second;
         targets.erase(std::remove_if(targets.begin(), targets.end(), [&](const deferred_hook& target)
         {
-            // Residency first: drakvuf_add_trap() logs two errors for an
-            // address it cannot translate
             bool resident = false;
             {
                 vmi_lock_guard vmi(drakvuf);
@@ -799,9 +794,6 @@ bool libmon::place_hook(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t 
     fmt::print(m_output_format, "libmon", drakvuf, nullptr,
         keyval("Event", fmt::Rstr("hook_placed")),
         keyval("PID", fmt::Nval(pid)),
-        // Estr, not Qstr: the path is link_map.l_name, which the process
-        // writes. Qstr escapes only quotes and backslashes, so a newline in it
-        // split the JSON line and hid the record from the parser (review L-13)
         keyval("Library", fmt::Estr(so_path)),
         keyval("Function", fmt::Qstr(entry.function_name)),
         keyval("Address", fmt::Xval(va))
@@ -935,10 +927,8 @@ void libmon::flush_deferred(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pi
 
         budget--;
 
-        // Check residency ourselves before asking for the trap. Handing
-        // drakvuf_add_trap() an address it cannot translate makes it log two
-        // errors per attempt, and this retries on every hook hit, so a couple
-        // of permanently cold pages otherwise bury the output.
+        // Resident: placed through the process's own page tables. Otherwise
+        // the frame is looked for elsewhere.
         bool resident = false;
         if (target->va)
         {
@@ -991,21 +981,9 @@ void libmon::flush_deferred(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pi
             continue;
         }
 
-        // No vmi_request_page_fault() here. It does fault the page in and the
-        // hook then places, but it kills the monitored process: removing it
-        // stopped the kills across several runs, restoring it brought them
-        // back immediately, with the target dying between the injection and
-        // its next event. Every call site is a breakpoint callback, and
-        // DRAKVUF resumes a breakpoint by switching altp2m view and
-        // single-stepping the original instruction, which an injected fault
-        // plausibly derails. libusermode carries injection-in-progress
-        // tracking and an exception-suppression hook for its own version of
-        // this; faulting pages in deliberately needs an equivalent here first.
-        //
-        // So just retry, having already tried to reach the page through
-        // another process above. What is left here is a library no other
-        // process has touched at this offset either, which usually means a
-        // dlopen()ed private .so rather than anything in libc.
+        // Not vmi_request_page_fault(): it kills the monitored process
+        // (a0cd6a16). What is left is a page that no process has and that the
+        // page cache does not, or cannot be asked for (Linux 6.1 on). Retried.
         ++target;
     }
 
@@ -1163,8 +1141,8 @@ event_response_t libmon::function_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
         info->proc_data.pid, info->regs->rip,
         info->trap && info->trap->name ? info->trap->name : "?");
 
-    // A hook firing is proof this process is on the vCPU, which is the one
-    // condition page-fault injection needs.
+    // The process is running, so its pages may have arrived: try its deferred
+    // hooks before the tick does.
     unsigned budget = DEFERRED_HIT_BUDGET;
     plugin->flush_deferred(drakvuf, info, info->proc_data.pid, budget);
 
@@ -1240,15 +1218,6 @@ void libmon::print_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     if (return_value)
         fmt_retval = fmt::Xval(*return_value);
 
-    // rip is the hooked function when reporting at entry, and the caller's
-    // return address when reporting at return -- so with return values on,
-    // FromModule names whoever made the call, as it does in apimon.
-    // Estr for the two paths: both are link_map.l_name, written by the process (review L-13)
-    // DISABLED SO WE CAN HAVE MT_SAFE = TRUE
-    //std::optional<fmt::Estr<std::string>> fmt_module;
-    //if (auto module = this->resolve_module(call_info.proc_data.pid, call_info.regs->rip))
-    //    fmt_module = fmt::Estr(*module);
-
     // No Function field: the output formatters already emit the trap's name
     // as Method. Caller: where the call returns to -- not rip, the hooked
     // function itself when reporting at entry. Not capemon's caller (the
@@ -1257,6 +1226,7 @@ void libmon::print_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     // No ParentCaller: no CAPE signature reads it (community, 2026-11-11).
     fmt::print(m_output_format, "libmon", drakvuf, &call_info,
         keyval("Event", fmt::Rstr("api_called")),
+        // Estr: link_map.l_name, written by the process
         keyval("Library", fmt::Estr(so_path)),
         keyval("Caller", fmt::Xval(ret_addr)),
         keyval("ReturnValue", fmt_retval),

@@ -312,9 +312,9 @@ struct drakvuf_trap
     // run concurrently on several vCPU threads. All other callbacks are
     // serialized. Must be set before the trap is added.
     bool mt_safe;
-    // Set atomically when the trap is removed. With parallel event processing
-    // removed traps stay listed until all vCPU threads are idle and are
-    // skipped meanwhile. Owned by libdrakvuf.
+    // Set atomically when the trap is removed while events are processed in
+    // parallel, 0 otherwise: it stays listed until all vCPU threads are idle
+    // and is skipped meanwhile. Owned by libdrakvuf.
     gint removed;
 
     // Trap statistics of debug builds: the plugin that added the trap and its
@@ -687,7 +687,8 @@ addr_t drakvuf_exportsym_to_va(drakvuf_t drakvuf, addr_t process_addr,
 
 addr_t drakvuf_export_lib_address(drakvuf_t drakvuf, addr_t process_addr, const char* lib) NOEXCEPT;
 
-/* Linux only; return 0 on Windows or on failure.
+/* Linux only; return 0 on Windows or on failure, but for
+ * drakvuf_exportsym_to_va_at_base, which returns (addr_t)-1 on failure.
  *
  * drakvuf_exportsym_to_va_at_base resolves a symbol in a module whose load
  * address the caller already knows, avoiding the VMA search that

@@ -476,8 +476,8 @@ SYSCALL(getsockopt, linux_int,
 );
 // We can ignore these syscalls because there is a better interpretation going on in the procmon plugin
 // procmon
-// The arguments of the kernel's prototypes, as for the ones below that had none: a failed exec
-// leaves no other trace of what was tried, procmon's hook being past the binary format's check.
+// The arguments of the kernel's prototypes: a failed exec leaves no other trace of what was
+// tried, procmon's hook being past the binary format's check.
 // x86_64's order; i386's clone has tls before child_tidptr (ia32_clone).
 SYSCALL(clone, linux_void,
     "clone_flags",   "", DIR_IN, linux_unsigned_long,
@@ -2157,6 +2157,8 @@ static const syscall_t* linux_syscalls_table_x64[] =
  * - clone (120), whose last two arguments are the other way around
  * - the sys_ia32_* ones and fanotify_mark, which pass each 64-bit argument in
  *   two registers, low half first
+ * - the ones newer than the x86_64 table above (io_pgetevents, rseq, 424 and
+ *   up), whose arguments are the same on both
  */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wmissing-braces"

@@ -179,7 +179,8 @@ static inline void reader_exit(void)
 /*
  * Callbacks other than breakpoints hold the VMI lock throughout. With
  * parallel events they are also serialized against the callbacks of traps
- * that aren't mt_safe on other vCPU threads.
+ * that aren't mt_safe on other vCPU threads. The singlestep callback,
+ * vmi_reset_trap, takes neither lock: it only reads.
  */
 static inline void serial_callback_enter(drakvuf_t drakvuf, vmi_event_t* event)
 {
@@ -993,7 +994,7 @@ static event_response_t _int3_cb(drakvuf_t drakvuf, vmi_event_t* event)
         {
             trap_info.trap = snapshot.traps[i];
 
-            // Removed since by a callback on this or another vCPU
+            // With parallel events: removed since by a callback on this or another vCPU
             if ( trap_is_removed(trap_info.trap) )
                 continue;
 
@@ -2235,8 +2236,6 @@ static status_t drain_ring(drakvuf_t drakvuf)
  * Ask the toolstack whether the guest is still there, the same way xl learns about a guest-initiated reboot or
  * power off. Returns true when it is not: the loop is interrupted with the matching exit reason and guest memory
  * is not touched any more (the traps cannot be removed from a domain that no longer exists).
- * Upstream 3ce4088c, ported 2026-11-03: without it a sample that rebooted or shut the guest down left the run
- * going until its timeout, then one "Critical error in removing int3" per trap and `interrupted = -1`.
  */
 static bool check_domain_gone(drakvuf_t drakvuf)
 {
@@ -2305,7 +2304,7 @@ void drakvuf_vmi_event_callback (int fd, void* data)
          * cleared they'd find no handler and fail the next listen. So do the
          * same here.
          */
-        // A domain that is gone cannot be paused, and has no ring left to drain
+        // A domain that is gone cannot be paused; close_vmi drains what is left on its ring
         bool paused = clears_events && !drakvuf->domain_gone && drakvuf_pause(drakvuf);
         if (clears_events && !paused && !drakvuf->domain_gone)
             fprintf(stderr, "Failed to pause the VM to clear events of removed traps\n");
@@ -2370,7 +2369,6 @@ bool create_reader_vmis(drakvuf_t drakvuf)
  */
 bool stop_parallel_events(drakvuf_t drakvuf)
 {
-    // Also stops LibVMI workers started with LIBVMI_VCPU_BATCH
     bool ret = VMI_SUCCESS == vmi_events_set_parallel(drakvuf->vmi, false);
     if (!ret)
         fprintf(stderr, "Failed to stop parallel event processing\n");
@@ -2665,7 +2663,7 @@ static void drop_vmi_of_gone_domain(drakvuf_t drakvuf)
 {
     if (drakvuf->vmi && drakvuf->domain_gone)
     {
-        // The fork's per-vCPU readers and worker threads first, as close_vmi
+        // The per-vCPU readers and worker threads first, as close_vmi
         // does for a live domain: the caller holds the VMI lock, so what is
         // left of the callbacks runs on this thread.
         stop_parallel_events(drakvuf);

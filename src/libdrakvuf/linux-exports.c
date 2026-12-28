@@ -142,12 +142,9 @@
 #define VM_EXEC		        0x00000004
 #define VM_SHARED	        0x00000008
 #define R_X86_64_GLOB_DAT	0x00000006
-// Bounds on walks over guest-authored chains (2026-11-03, reviews M-4 and
-// M-7). The VMA list and a module's dynamic section are guest memory; a
-// sample that controls them -- libmon resolves symbols in whatever its
-// link_map names -- used to cost this process an unbounded loop per attempt.
-// Both are far above anything real: a process has hundreds of VMAs, a
-// dynamic section a few dozen entries.
+// The VMA list and a module's dynamic section are guest memory, so walks over
+// them are bounded. Both are far above anything real: a process has hundreds of
+// VMAs, a dynamic section a few dozen entries.
 #define VMA_WALK_MAX            65536
 #define DYNAMIC_ENTRIES_MAX     1024
 
@@ -421,10 +418,7 @@ bool linux_module_syms2va(drakvuf_t drakvuf, addr_t eprocess_base, addr_t module
     unsigned entries = 0;
     do
     {
-        // The section is guest memory the sample may have written: a fake
-        // library whose "dynamic section" is a gigabyte of non-zero words
-        // cost 2^27 reads per attempt here, repeated by libmon's deferred
-        // retries. A real one ends within a few dozen entries.
+        // Guest memory, see DYNAMIC_ENTRIES_MAX
         if (++entries > DYNAMIC_ENTRIES_MAX)
             return false;
         if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &word))

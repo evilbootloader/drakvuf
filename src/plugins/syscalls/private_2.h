@@ -105,11 +105,7 @@
 #ifndef SYSCALLS_PRIVATE_2_H
 #define SYSCALLS_PRIVATE_2_H
 
-#include <mutex>
-#include <optional>
-#include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 #include "plugins/plugin_utils.h"
 #include "plugins/plugins_ex.h"
@@ -161,11 +157,6 @@ public:
         return NULL;
     }
 
-    /*
-     * Sysret mode kernel: every syscall is caught where the hooked function
-     * returns to its caller in the kernel, through a return breakpoint that
-     * stays in place, see return_tracker.
-     */
     struct pending_syscall
     {
         uint16_t num;

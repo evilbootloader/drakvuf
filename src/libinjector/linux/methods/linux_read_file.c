@@ -207,7 +207,6 @@ event_response_t handle_read_file(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
                 return cleanup(drakvuf, info, true);
 
             // buffer.len is 0 here (set in file init), request a full chunk
-
             if (!setup_read_syscall(injector, info->regs, injector->fd,
                     injector->virtual_memory_addr, FILE_BUF_SIZE))
                 return cleanup(drakvuf, info, true);

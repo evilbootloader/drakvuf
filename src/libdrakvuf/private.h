@@ -286,10 +286,11 @@ struct drakvuf
 
     /*
      * Parallel event processing: LibVMI runs the events of each vCPU on its
-     * own thread. Breakpoint callbacks of mt_safe traps run concurrently,
-     * all other callbacks hold serial_cb_lock. Lock order is serial_cb_lock,
-     * then vmi_lock. Traps removed meanwhile are freed by the thread running
-     * drakvuf_loop once vmi_events_listen returned and no callback runs.
+     * own thread. Breakpoint callbacks of mt_safe traps and vmi_reset_trap run
+     * concurrently, all other callbacks hold serial_cb_lock. Lock order is
+     * serial_cb_lock, then vmi_lock. Traps removed meanwhile are freed by the
+     * thread running drakvuf_loop once vmi_events_listen returned and no
+     * callback runs.
      */
     bool parallel_events;
     gint listening; // vmi_events_listen is running, callbacks may run on other threads

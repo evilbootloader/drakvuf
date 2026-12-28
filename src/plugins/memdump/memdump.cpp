@@ -121,11 +121,9 @@
 // or VMA the sample laid out -- so without a ceiling a sample that asks
 // mprotect for a terabyte has this root process allocate a pointer per page,
 // 2^28 of them, and write a zero page to the dump directory for every page
-// that does not map, before the kernel has even refused the call. 64 MiB:
-// sandboxd's postprocessing drops any single dump above 32 MiB
-// (plugin_base.MemdumpConfigSection), so nothing the pipeline keeps is lost,
-// and the record still carries the size that was asked for, which is itself
-// a finding about the sample.
+// that does not map, before the kernel has even refused the call. A larger
+// region is lost but for its record, which carries the size that was asked for:
+// itself a finding about the sample.
 #define DUMP_MAX_BYTES (64ULL << 20)
 #define DUMP_NAME_REFUSED "(not dumped: size above ceiling)"
 

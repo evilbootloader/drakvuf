@@ -668,8 +668,6 @@ static void check_and_replace_query_string(drakvuf_t drakvuf, drakvuf_trap_info_
             {
                 fmt::print(plugin->format, "hidevm", drakvuf, info,
                     keyval("Reason", fmt::Qstr("WMI query spoofed")),
-                    // Estr for what the guest wrote: Qstr leaves a newline in
-                    // it to split the JSON line (review L-13)
                     keyval("strQuery", fmt::Estr(query))
                 );
             }

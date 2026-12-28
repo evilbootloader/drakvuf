@@ -901,9 +901,10 @@ static bool find_main_image_mmvad_visitor(drakvuf_t drakvuf, mmvad_info_t* mmvad
 /*
  * The process's own image. Nothing maps it with a system call this plugin
  * sees -- the kernel does when it creates the process -- so it is looked for,
- * once per process, after ntdll: one image is hooked at a time. Hook-list
- * entries can only name a function of an EXE by offset, which is what a list
- * written for one sample does (the functions located in it before the run).
+ * until found and again when a list has grown, after ntdll: one image is hooked
+ * at a time. Hook-list entries can only name a function of an EXE by offset,
+ * which is what a list written for one sample does (the functions located in it
+ * before the run).
  */
 static void try_hook_main_image(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhook* plugin)
 {
@@ -943,9 +944,9 @@ static void try_hook_main_image(drakvuf_t drakvuf, drakvuf_trap_info_t* info, us
  * The "when:" targets of the calling process whose code has arrived since
  * they were last looked at. Called where the process is seen changing its
  * memory -- a view mapped, a protection changed, both of which a packer's
- * stub does between unpacking and running what it unpacked -- and costs one
- * lookup in a set for a process with nothing waiting. A target whose code
- * never comes, or comes on a page that is not executable yet, waits on.
+ * stub does between unpacking and running what it unpacked -- and costs a look
+ * at each hooked DLL of the process. A target whose code never comes, or comes
+ * on a page that is not executable yet, waits on.
  */
 static void place_waiting_targets(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhook* plugin)
 {

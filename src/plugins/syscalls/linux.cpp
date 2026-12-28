@@ -104,7 +104,6 @@
 
 #include <inttypes.h>
 #include <assert.h>
-#include <atomic>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -466,7 +465,7 @@ void linux_syscalls::print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* entry
     std::string thread_name = tmp ?: "";
     g_free(tmp);
 
-    // Where it was made from (get_origin): left out when unknown, the module "" for memory no
+    // Where it was made from (get_origin): empty when unknown, the module "" for memory no
     // file backs (exact_str)
     std::optional<fmt::Xval<addr_t>> caller;
     if (origin.caller)
@@ -744,9 +743,8 @@ bool linux_syscalls::trap_syscall_table_entries(drakvuf_t drakvuf)
      * from the user stack first. Kernels before the 2024 branch history injection
      * fix don't have it and call through ia32_sys_call_table; do_int80_syscall_32
      * is the fallback there, and sees int $0x80 only. A kernel whose int $0x80
-     * goes to int80_emulation has no do_int80_syscall_32 at all, so its hook was
-     * never placed: the Ubuntu (5.15) and Android (6.6) guests' among them.
-     * A 32-bit kernel keeps the do_int80_syscall_32 hook it had.
+     * goes to int80_emulation (Ubuntu 5.15, Android 6.6) has no
+     * do_int80_syscall_32; a 32-bit kernel has only that one.
      */
     std::vector<const char*> dispatchers32 = { "do_int80_syscall_32" };
     if (!this->is32bit)
@@ -774,7 +772,6 @@ bool linux_syscalls::trap_syscall_table_entries(drakvuf_t drakvuf)
         break;
     }
 
-    // Only a debug message until now, which hid that no 32-bit syscall was traced
     if (!hooked32)
         fprintf(stderr, "[SYSCALLS] No 32-bit syscall dispatcher found, syscalls of 32-bit processes are not traced\n");
 

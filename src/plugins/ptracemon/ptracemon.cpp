@@ -118,8 +118,8 @@ using namespace ptracemon_ns;
 /*
  * One ptrace call, as it enters. `pid` names a thread: where it is a process's first, that process
  * is the target (TargetPID); another thread's is found by nobody here, and the record says which
- * thread was named (TargetTID) for the reader of the trace to find whose it is. Until 2026-12-27
- * such a call left no record at all. PTRACE_TRACEME names nobody.
+ * thread was named (TargetTID) for the reader of the trace to find whose it is. PTRACE_TRACEME
+ * names nobody.
  */
 void ptracemon::report(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t request, int64_t pid, uint64_t addr, uint64_t data)
 {
@@ -131,10 +131,10 @@ void ptracemon::report(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t re
     if (request != PTRACE_TRACEME)
     {
         target_tid = fmt::Nval(pid);
-        addr_t target_process_base = 0, dtb = 0;
+        addr_t target_process_base = 0;
         proc_data_t target_process_data = {};
         auto vmi = vmi_lock_guard(drakvuf);
-        if (pid > 0 && drakvuf_get_process_by_pid(drakvuf, (vmi_pid_t)pid, &target_process_base, &dtb) &&
+        if (pid > 0 && drakvuf_get_process_by_pid(drakvuf, (vmi_pid_t)pid, &target_process_base, nullptr) &&
             drakvuf_get_process_data(drakvuf, target_process_base, &target_process_data))
         {
             target_pid = fmt::Nval(target_process_data.pid);

@@ -104,7 +104,6 @@
 
 #include <glib.h>
 #include <inttypes.h>
-#include <algorithm>
 #include <cstring>
 #include <libvmi/libvmi.h>
 #include <assert.h>

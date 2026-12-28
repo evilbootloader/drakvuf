@@ -112,8 +112,8 @@
  * Trap statistics of debug builds (DRAKVUF_DEBUG, meson --buildtype=debug or
  * debugoptimized), printed when DRAKVUF closes: hits and callback time per
  * trap, attributed to the plugin that added the trap, time spent waiting for
- * the locks that serialize callbacks, trap adds and removes, and VM pauses.
- * Release builds compile all of it away.
+ * the locks that serialize callbacks, trap adds, removes (of breakpoints only)
+ * and VM pauses. Release builds compile all of it away.
  */
 #ifdef DRAKVUF_DEBUG
 

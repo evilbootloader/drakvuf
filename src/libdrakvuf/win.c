@@ -813,7 +813,7 @@ bool set_os_windows(drakvuf_t drakvuf)
     }
 
     // Where an object's path ends (win_get_filename_from_handle). Not required:
-    // without it a file's name is printed without its device, as it was.
+    // without it a file's name is printed without its device.
     if (VMI_FAILURE == vmi_read_addr_ksym(drakvuf_vmi(drakvuf), "ObpRootDirectoryObject", &drakvuf->ob_root_directory))
         drakvuf->ob_root_directory = 0;
 

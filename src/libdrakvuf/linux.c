@@ -156,12 +156,9 @@ addr_t linux_get_function_argument(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
 addr_t linux_get_function_return_address(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     /*
-     * Translate through the current page tables rather than the kernel's.
-     * Passing pid 0 to vmi_read_addr_va() resolves against the kernel address
-     * space, which is right for a hook on a kernel function -- every existing
-     * Linux caller -- but fails outright for one on a userspace function,
-     * whose rsp points into a user stack. CR3 covers both: in kernel context
-     * it maps the kernel stack, in user context the user stack.
+     * Through the current page tables: CR3 maps the kernel stack in kernel
+     * context and the user stack in user context, while pid 0 would only
+     * resolve kernel addresses.
      */
     addr_t ret_addr;
 
@@ -231,12 +228,8 @@ char* linux_get_filepath_from_dentry(drakvuf_t drakvuf, addr_t dentry_addr)
     GString* b = g_string_new(NULL);
 
     ctx.addr = dentry_addr + drakvuf->offsets[DENTRY_D_PARENT];
-    /* Bounded (2026-11-03, review M-4): the chain is guest memory, and a
-     * struct file* a sample steered here used to walk a planted two-entry
-     * cycle for ever, growing the string each step, on that vCPU thread.
-     * No real path has anywhere near this many components; past the bound
-     * the partial path is returned, which records the walk rather than
-     * hanging it. */
+    /* Bounded: the chain is guest memory and may be a cycle. Past the bound
+     * the partial path is returned. */
     unsigned depth = 0;
     while (depth++ < DENTRY_WALK_MAX && VMI_SUCCESS == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &parent) && parent != dentry_addr)
     {

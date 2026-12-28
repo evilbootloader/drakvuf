@@ -127,13 +127,12 @@
  * The problem is that drakvuf doesn't immediately remove those traps, but waits for entire drakvuf loop
  * to pass. This means that drakvuf might call hook, which has been already free'd.
  *
- * libdrakvuf flags a removed trap and never dispatches it again (trap->removed, checked before every
- * callback), and frees it only once no vCPU thread is in a callback. What a callback in flight may still
+ * With parallel events libdrakvuf flags a removed trap and never dispatches it again (trap->removed, checked
+ * before every callback); without them a trap that a callback removes can still be dispatched for the same
+ * event. Either way it is freed only once no vCPU thread is in a callback. What a callback in flight may still
  * read has to live that long too: the trap's cb reaches the std::function through trap->data (the params),
  * never through the hook object, and the dctor hands its reference on the params to the deferred free
- * routine (call_result.hpp, detach_trap_params / release_trap_params). Until 2026-11-03 the dctor
- * overwrote trap->cb with a null stub instead, unsynchronized, and freed the params and the hook object
- * at once: an mt_safe callback on another vCPU then ran on freed memory.
+ * routine (call_result.hpp, detach_trap_params / release_trap_params).
  *
  *
  * 2) Well. this was quite easy, libhook introduces factory functions for that :)

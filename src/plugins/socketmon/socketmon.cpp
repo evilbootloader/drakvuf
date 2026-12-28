@@ -851,7 +851,7 @@ static event_response_t trap_DnsQueryEx_cb(drakvuf_t drakvuf, drakvuf_trap_info_
 #define IOCTL_AFD_START_LISTEN  0x1200B
 #define IOCTL_AFD_SEND          0x1201F
 
-// A send's bytes printed at most, as unixsocketmon's print_max_size default
+// A send's bytes printed at most
 #define AFD_SEND_MAX            4096
 // Buffers of one send summed into its size at most
 #define AFD_SEND_MAX_BUFFERS    64

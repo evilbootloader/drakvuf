@@ -53,8 +53,8 @@ private:
     // One process's hook on a function
     struct hooked_function
     {
-        // Points into wanted_hooks, which is populated once at construction
-        // and only read afterwards, so the entry never moves.
+        // Points into wanted_hooks or one of added_hooks, none of which
+        // changes once hooks point into it, so the entry never moves.
         const plugin_target_config_entry_t* config;
         std::string so_path;
         // The library's load address, not the hook's. Identifies which
@@ -131,10 +131,11 @@ private:
     void on_executable(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid,
         addr_t proc_base, addr_t dtb, const std::string& path);
 
-    // Place what can be placed of a process's executable hooks, the ones
-    // whose page the process has. No budget and no giving up, unlike the
-    // deferred library hooks: a program's own function may first run minutes
-    // in, and this runs on the few faults in the executable, not on a tick.
+    // Place what can be placed of a process's executable hooks: on pages it
+    // has or the page cache holds, and for "when:" entries once the code is
+    // there. No budget and no giving up, unlike the deferred library hooks: a
+    // program's own function may first run minutes in, and this runs on the
+    // process's page faults, not on a tick.
     void place_cold(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid);
 
     // handle_mm_fault of a process with cold executable hooks, and its return,
@@ -178,8 +179,7 @@ private:
     // Returns false if the page is not resident, in which case the caller
     // should defer the hook rather than treat it as failed. Pass a physical
     // address to breakpoint that frame directly, for a page the target itself
-    // has not faulted in; the VA is still recorded, being where the target
-    // will execute it and what the callback compares against.
+    // has not faulted in.
     bool place_hook(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid, addr_t dtb,
         const plugin_target_config_entry_t& entry, const std::string& so_path,
         addr_t so_base, addr_t va, std::optional<addr_t> pa = std::nullopt);
@@ -189,8 +189,8 @@ private:
     // so any process mapping the same file maps the same frames, even though
     // each faults them in separately. The same file: the same build ID.
     //
-    // Returns nothing if no other process has that page, which is the case a
-    // hook on a genuinely untouched library still cannot be placed in.
+    // Returns nothing if no other process has that page; the page cache is
+    // asked next.
     std::optional<addr_t> find_shared_pa(drakvuf_t drakvuf, vmi_pid_t pid,
         const deferred_hook& target) const;
 
@@ -267,10 +267,11 @@ private:
 
     std::map<vmi_pid_t, std::vector<deferred_hook>> deferred;
 
-    // Hooks in executables whose page the process has not touched yet. Apart
-    // from `deferred`: nothing else maps a sample's file, so there is no other
-    // process to reach the frame through, and the page arrives when the
-    // program first runs something on it -- which the fault hook waits for.
+    // Hooks in executables that could not be placed yet: the page is neither
+    // the process's nor in the page cache, or a "when:" entry's code is not
+    // there. Apart from `deferred`: nothing else maps a sample's file, so there
+    // is no other process to reach the frame through, and the page arrives when
+    // the program first runs something on it -- which the fault hook waits for.
     std::map<vmi_pid_t, std::vector<deferred_hook>> cold;
     // Held only while something is cold: it fires on every page fault of the guest
     std::unique_ptr<libhook::SyscallHook> fault_hook;

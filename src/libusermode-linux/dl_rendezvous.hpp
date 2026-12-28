@@ -30,8 +30,8 @@ struct so_view_t
     bool in_context;
 };
 
-// Consumers are called with the trap info of the _dl_debug_state hit that
-// observed the change, so they can read guest memory in the right context.
+// The trap info is that of whatever event the change was seen on, of any
+// process, and null at startup: read the process through so_view_t's dtb.
 using so_event_cb = std::function<void(drakvuf_t, drakvuf_trap_info_t*, const so_view_t&)>;
 using proc_reset_cb = std::function<void(vmi_pid_t)>;
 
@@ -62,7 +62,7 @@ struct arming_stats
 {
     uint64_t execs = 0;         // processes taken up at exec
     uint64_t adopted = 0;       // ... and processes already running at startup
-    uint64_t armed = 0;         // ... of which reached r_debug
+    uint64_t armed = 0;         // ... of which got the rendezvous breakpoint
     uint64_t fast_armed = 0;    // ... of which from an already-known ld.so layout
     uint64_t gave_up = 0;       // ... of which never did
     uint64_t ticks = 0;         // tick callbacks taken, i.e. VM exits caused
@@ -153,8 +153,8 @@ public:
     // set present at process startup and anything later dlopen()ed.
     void set_callbacks(so_event_cb on_discovered, so_event_cb on_removed);
 
-    // Notified when a tracked process's address space goes away, by exit or
-    // by a further exec() (which keeps the pid). Consumers must drop any
+    // Notified of every exit and every exec() (which keeps the pid) in the
+    // guest, of processes tracked here or not. Consumers must drop any
     // per-process state keyed off that pid: addresses resolved in the old
     // address space are meaningless afterwards.
     void set_process_reset_callback(proc_reset_cb on_reset);
@@ -245,7 +245,7 @@ private:
         unsigned refs = 0;
     };
 
-    // Stage two: a tick, not a real event. At finalize_exec the process has
+    // A tick, not a real event. At finalize_exec the process has
     // not run yet, so nothing of it is paged in -- not even the ELF header
     // that says which ld.so this is. Retry until that one page arrives; ld.so
     // reads it itself while setting up its own link map, which is early.
@@ -308,11 +308,8 @@ private:
     bool attach_trap(drakvuf_trap_info_t* info, process_state& state, addr_t pa);
     void release_trap(process_state& state);
 
-    // Stage three: fires at r_debug.r_brk, on every dlopen()/dlclose().
-    // Registered via the legacy register_trap() API (no RAII helper exists
-    // for "breakpoint at an arbitrary already-known VA scoped to one pid"),
-    // so it must be a plain-function-pointer-compatible static, and recovers
-    // `this` via get_trap_plugin() instead of being bound directly.
+    // Fires at r_debug.r_brk, on every dlopen()/dlclose(). register_trap()
+    // takes a plain function, so `this` comes from get_trap_plugin().
     static event_response_t rendezvous_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     // Snapshot the link_map and report what changed since last time.

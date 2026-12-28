@@ -200,7 +200,6 @@ hidsim::hidsim(drakvuf_t drakvuf, const hidsim_config* config) :
          */
         if (!this->is_monitor)
         {
-            this->is_gui_support = false;
             if (screen_monitor_available())
                 this->is_screen_monitor = true;
             else

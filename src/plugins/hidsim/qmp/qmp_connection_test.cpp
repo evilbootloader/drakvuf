@@ -49,7 +49,7 @@
 * particularly including the GPL Section 3 requirements of providing      *
 * source code and allowing free redistribution of the work as a whole.    *
 *                                                                         *
-* Any redistribution ofQMP_EXEC_CAPABILITIEScluding aQMP_EXEC_CAPABILITIES*
+* Any redistribution of Covered Software, including any derived works,    *
 * must obey and carry forward all of the terms of this license, including *
 * obeying all GPL rules and restrictions.  For example, source code of    *
 * the whole work must be provided and free redistribution must be         *

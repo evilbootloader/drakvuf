@@ -106,7 +106,8 @@
 /*
  * What an OBJECT_ATTRIBUTES argument names, and the name CAPE's monitor
  * (capemon) logs it under: shared by apimon, which reads it in the calling
- * process, and the syscalls plugin, which reads it at the kernel's entry.
+ * process, and the syscalls plugin and regmon, which read it at the kernel's
+ * entry.
  *
  * The object is a file only for the file services. For a key the root is a
  * key handle, for a mutant, event or section usually the \BaseNamedObjects

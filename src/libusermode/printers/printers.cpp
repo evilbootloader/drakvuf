@@ -378,8 +378,6 @@ uint64_t PointerToPointerPrinter::value(drakvuf_t drakvuf, drakvuf_trap_info* in
     return value;
 }
 
-// -- buffers and the structures signatures read through -----------------------
-
 BufferPrinter::BufferPrinter(std::string arg_name, std::string length_name, bool output, PrinterConfig config) :
     ArgumentPrinter(std::move(arg_name), config), length_name(std::move(length_name)), output(output)
 {

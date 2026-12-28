@@ -8,15 +8,16 @@
 # matches a versioned libssl.so.3. Matching is case-sensitive, unlike the
 # Windows DLL equivalent. A pattern containing '/' matches a path suffix.
 #
-# Each <arg> is [Name:]type. Only a few types change formatting (lpcstr reads
-# a NUL-terminated string, pulong/pulonglong dereference a pointer); any other
-# type name just documents the signature and prints the raw value.
+# Each <arg> is [Name:]type. A type the printers know is decoded (lpcstr reads
+# a NUL-terminated string, pulong/pulonglong dereference a pointer, int prints
+# 32 bits); any other name just documents the signature and prints the raw value.
 #
 # no-retval skips the return hook for one function, which is worth doing for
-# anything hot if --libmon-retval is in use.
+# anything hot, unless --libmon-no-retval is given for all.
 #
-# A hook whose page is not resident is deferred and retried, so a function the
-# process never calls may simply never appear. That is normal.
+# A hook whose page is not resident, and not in the page cache either, is
+# deferred and retried, so a function the process never calls may simply never
+# appear. That is normal.
 
 # process and library loading
 libc.so.6,execve,log,Path:lpcstr,argv:lpvoid,envp:lpvoid
@@ -43,6 +44,6 @@ libc.so.6,memfd_create,log,Name:lpcstr,Flags:int
 
 # TLS payloads, for a target that actually uses OpenSSL. Commented out because
 # most processes never load libssl, and an entry that matches a library the
-# process does load but a function it never calls just sits deferred.
+# process does load but a function it never calls may just sit deferred.
 #libssl.so,SSL_write,log,Ssl:lpvoid,Buf:lpcstr,Num:int
 #libssl.so,SSL_read,log,Ssl:lpvoid,Buf:lpvoid,Num:int

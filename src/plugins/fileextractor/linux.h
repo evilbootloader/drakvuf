@@ -209,16 +209,10 @@ private:
 
     std::map<std::pair<uint64_t, int>, file_info_t> tracked_files;
 
-    /* Caps in bytes (2026-11-03, review M-3). A guest write used to grow the
-     * dump by its length whatever its offset, with no bound per file or per
-     * trace: a loop of 16 MiB pwrites at offset 0 filled Dom0's disk while
-     * the guest file stayed 16 MiB. The per-file cap equals sandboxd's
-     * postprocessing limit for one extracted file
-     * (plugin_base.ExtractedConfigSection.max_single_extracted_size), which
-     * drops anything larger anyway. The per-trace cap is the operator's
-     * number: it bounds what a trace may write to Dom0's disk, and it is
-     * above postprocessing's max_total_extracted_size (512 MiB), which
-     * decides how much of it is packed and uploaded. */
+    /* Caps in bytes. A guest can go on writing for ever, so what a file and a
+     * trace may take of Dom0's disk are both bounded. The per-trace cap is the
+     * operator's number, above what postprocessing packs and uploads
+     * (plugin_base.ExtractedConfigSection.max_total_extracted_size). */
     static constexpr uint64_t MAX_FILE_BYTES = 128ULL << 20;
     static constexpr uint64_t MAX_TOTAL_BYTES = 4096ULL << 20;
     uint64_t extracted_total{0};

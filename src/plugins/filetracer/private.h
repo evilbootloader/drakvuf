@@ -577,8 +577,7 @@ static const flags_str_t file_ar =
     REGISTER_FLAG(WRITE_OWNER),
     REGISTER_FLAG(SYNCHRONIZE),
     REGISTER_FLAG(ACCESS_SYSTEM_SECURITY),
-    // Whatever the file lets the caller do, writing included: an open that asked for this alone
-    // was printed as one that asked for nothing
+    // Whatever the file lets the caller do, writing included
     REGISTER_FLAG(MAXIMUM_ALLOWED),
     REGISTER_FLAG(GENERIC_ALL),
     REGISTER_FLAG(GENERIC_EXECUTE),

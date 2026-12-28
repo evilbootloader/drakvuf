@@ -10,8 +10,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <map>
 #include <thread>
 #include <utility>
 
@@ -25,9 +23,10 @@
 #pragma pop_macro("HAVE_CONFIG_H")
 
 /*
- * vmi_win_gui_filter_definitions.h's BTN_TEXTS, in the order they are wanted
- * when a screen shows several: what moves an installer on before what merely
- * agrees. Compared whole, never as a prefix: "ok" is not "okay then".
+ * vmi_win_gui_filter_definitions.h's BTN_TEXTS and three more (i agree, open,
+ * finish), in the order they are wanted when a screen shows several: what moves
+ * an installer on before what merely agrees. Compared whole, never as a prefix:
+ * "ok" is not "okay then".
  */
 const char* const SCREEN_BUTTON_TEXTS[] =
 {
@@ -50,7 +49,7 @@ const size_t SCREEN_BUTTON_TEXTS_COUNT =
 /* What tesseract must make of a word (0 to 100) for it to count as read */
 #define WORD_MIN_CONFIDENCE 60.0f
 /*
- * A label read this many times on one screen is text, not buttons: a
+ * A label read more often than this on one screen is text, not buttons: a
  * console's "... OK" at the end of every line (sandbox job 831d5f4c). A
  * click there starts a selection, which stops the program writing to it.
  */
@@ -84,7 +83,7 @@ static int gap_after(const screen_word& a, const screen_word& b)
 }
 
 /*
- * Whether another word stands next to [left, right) on its line: a word
+ * Whether another word stands next to box on its line: a word
  * closer than its line is tall and a half is the same sentence's.
  */
 static bool has_neighbour(const std::vector<screen_word>& words, size_t first,

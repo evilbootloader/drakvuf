@@ -2,7 +2,6 @@
 
 #include <libdrakvuf/libdrakvuf.h>
 #include "plugins/plugins_ex.h"
-#include "plugins/helpers/hooks.h"
 
 #include "dl_rendezvous.hpp"
 #include "dl_rendezvous_abi.hpp"
@@ -43,8 +42,7 @@ dl_rendezvous::dl_rendezvous(drakvuf_t drakvuf)
         throw -1;
     }
 
-    // Not fatal: without it a forked child goes unseen until it execs, as
-    // every one did before this hook existed.
+    // Not fatal: without it a forked child goes unseen until it execs
     fork_hook = createSyscallHook("wake_up_new_task", &dl_rendezvous::wake_up_new_task_cb);
     if (!fork_hook)
         PRINT_DEBUG("[DL_RENDEZVOUS] wake_up_new_task not hookable: forked children are not monitored until they exec\n");
@@ -371,8 +369,7 @@ event_response_t dl_rendezvous::finalize_exec_cb(drakvuf_t drakvuf, drakvuf_trap
     // trap and snapshot instead of leaking it and leaving a stale breakpoint
     // behind, and tell consumers to do the same with anything they resolved
     // back then -- before they hear of the new executable, and whether or
-    // not the new one has an interpreter (a dynamic program that exec'd a
-    // static one used to keep its trap and its libraries).
+    // not the new one has an interpreter.
     auto previous = this->procs.find(pid);
     if (previous != this->procs.end())
     {
@@ -386,11 +383,10 @@ event_response_t dl_rendezvous::finalize_exec_cb(drakvuf_t drakvuf, drakvuf_trap
         this->exe_cb(drakvuf, info, pid, eprocess_base, info->regs->cr3,
             info->proc_data.name ? info->proc_data.name : "");
 
-    // AT_BASE is the interpreter's load address and AT_ENTRY the main
-    // executable's entry point. Reading them from the aux vector avoids
-    // searching the VMA list, whose mm_struct.mmap / vm_area_struct.vm_next
-    // layout Linux 6.1 replaced with a maple tree -- a name-based lookup
-    // silently finds nothing on any newer kernel.
+    // AT_BASE is the interpreter's load address. Reading it from the aux
+    // vector avoids searching the VMA list, whose mm_struct.mmap /
+    // vm_area_struct.vm_next layout Linux 6.1 replaced with a maple tree -- a
+    // name-based lookup silently finds nothing on any newer kernel.
     addr_t ld_base = drakvuf_get_auxv_value(drakvuf, eprocess_base, AT_BASE_TYPE);
     if (!ld_base)
     {
@@ -723,7 +719,7 @@ void dl_rendezvous::release_trap(process_state& state)
 bool dl_rendezvous::try_arm(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid, process_state& state)
 {
     // ld.so start-up is quick, so a process that never gets there is stuck
-    // or not what we assumed. Give up rather than hold the CR3 hook open.
+    // or not what we assumed. Give up rather than hold the tick open.
     if (++state.attempts > ARM_MAX_ATTEMPTS)
     {
         this->abandon(pid, state, state.ld_key
@@ -769,7 +765,7 @@ bool dl_rendezvous::try_arm(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pi
 
         layout = this->layouts.find(state.ld_key);
         if (!layout)
-            return false;       // implausible offsets; wait and read again
+            return false;       // the header read differently the second time; start over on the next tick
     }
 
     state.r_debug_va = state.ld_base + layout->r_debug_off;
@@ -894,9 +890,8 @@ void dl_rendezvous::diff_link_map(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
         auto vmi = vmi_lock_guard(drakvuf);
         ACCESS_CONTEXT(ctx,
             .translate_mechanism = VMI_TM_PROCESS_DTB,
-            // Not info->regs->cr3: diff_link_map() is also called from the
-            // CR3 retry tick, where the running process is whoever we just
-            // switched to, not the one being armed.
+            // Not info->regs->cr3: the running process is often another one,
+            // on the retry tick and at adoption
             .dtb = state.dtb,
             .addr = state.r_debug_va + R_DEBUG_MAP
         );

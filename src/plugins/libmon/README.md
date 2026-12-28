@@ -22,16 +22,17 @@ The `<so name>` matches a prefix of the basename of the mapped path, so
 matches a versioned `libssl.so.3`. Matching is case-sensitive, unlike the
 Windows equivalent. A pattern containing `/` matches a path suffix instead.
 
-Each `<arg>` is `[Name:]type`. Only some types change formatting — `lpcstr`
-reads a NUL-terminated string, `pulong`/`pulonglong` dereference a pointer —
-and any other name simply documents the signature while the raw value is
-printed. The printers are shared with apimon.
+Each `<arg>` is `[Name:]type`. A type the printers know is decoded — `lpcstr`
+reads a NUL-terminated string, `pulong`/`pulonglong` dereference a pointer,
+`int` prints 32 bits — and any other name simply documents the signature while
+the raw value is printed. The printers are shared with apimon:
+`make_arg_printer()` in `libusermode/utils.cpp` has the list.
 
 ## Options
 
 | Option | Effect |
 | --- | --- |
-| `--so-hooks-list <file>` | the hook list; without it the plugin does nothing |
+| `--so-hooks-list <file>` | the hook list; without a usable one DRAKVUF does not start |
 | `--libmon-no-retval` | skip return hooks: no `ReturnValue`, and calls are reported when made rather than when they return |
 | `--userhook-no-addr` | suppress raw pointer values in string arguments |
 
@@ -40,11 +41,12 @@ for anything hot when return values are otherwise enabled.
 
 ## Events
 
-`api_called` carries `Library`, `CalledFrom`, `ReturnValue`, `FromModule` and
+`api_called` carries `Library`, `Caller` (the return address), `ReturnValue` and
 `Arguments`, alongside the fields every plugin emits — including `Method`,
-which is the function name. `hook_placed` reports each breakpoint as it goes
-in, and `not_tracked` says why a process was given up on, which is the only
-signal available in a release build where `PRINT_DEBUG` is compiled out.
+which is the function name. `hook_placed` reports each function hooked in a
+process, `executable` each program seen and `hooks_added` the lines the list
+gained while running. `not_tracked` says why a process was given up on, which is
+the only signal available in a release build where `PRINT_DEBUG` is compiled out.
 
 ## How it works
 
@@ -64,8 +66,8 @@ ld.so's load address for a given ld.so build, since ASLR moves the base and not
 the layout. So they are read once per build rather than once per process: at
 startup from a process already running, and otherwise from the first process
 seen running a build. A build is identified by hashing the 64-byte ELF header at
-its load address, which is what makes applying one build's offsets to another
-impossible — see `ld_so_cache.hpp`, since getting that wrong would put a
+its load address, which keeps one build's offsets from being applied to another
+(see Limitations) — see `ld_so_cache.hpp`, since getting that wrong would put a
 breakpoint at a wrong offset in a page the whole guest executes.
 
 Processes already running when libmon starts are taken up at startup rather than
@@ -85,18 +87,20 @@ glibc's `dl_main` is itself observed, so the initial library set arrives through
 the ordinary rendezvous path rather than from a snapshot taken at whatever
 moment retrying happened to succeed.
 
-A library's extent comes from its `PT_LOAD` headers, which is what `FromModule`
-is matched against — `link_map` reports where each library starts but not where
-it ends. When a library is unloaded its breakpoints come out with it, since a
+A library's extent comes from its `PT_LOAD` headers, which is what decides whether
+an address lies in it — `link_map` reports where each library starts but not
+where it ends. When a library is unloaded its breakpoints come out with it, since a
 later `dlopen` may map something else over the same addresses.
 
 Several points are less obvious than they look:
 
 - `load_elf_binary` cannot be hooked. It is static in `fs/binfmt_elf.c` and
   the address a profile gives for it is not where the kernel executes.
-- The VMA list cannot be walked. Linux 6.1 replaced `mm_struct.mmap` and
+- The VMA list cannot be relied on. Linux 6.1 replaced `mm_struct.mmap` and
   `vm_area_struct.vm_next` with a maple tree, so anything that looks up a
-  library by name silently finds nothing on a newer kernel.
+  library by name silently finds nothing on a newer kernel. Where the list
+  exists it is used to check that a hook lies in its library's file and to find
+  pages in the page cache.
 - `_dl_debug_state` cannot be resolved. glibc marks it `rtld_hidden`, so it is
   absent from ld.so's `.dynsym`; `r_brk` is the supported way to find it.
 - A breakpoint needs its page resident. At exec nothing is, and a function the
@@ -120,15 +124,12 @@ Several points are less obvious than they look:
 
 - glibc and x86-64 only. musl's linker is not handled, and 32-bit `r_debug`
   and `link_map` layouts differ.
-- Statically linked binaries are invisible: no interpreter, so no `link_map`
-  to observe.
-- Hooks land a few milliseconds after `exec`. A process that does its work and
-  exits inside that window is missed.
+- Statically linked binaries have no interpreter, so no `link_map` to observe:
+  only offset hooks in the program itself work there.
 - Every dynamic process on the guest is tracked, not just the sample, because
   there is nothing to filter on — `link_map` gives paths, not provenance. A
   breakpoint is one per physical frame however many processes share it, so this
-  costs no extra VM exits, but each hit dispatches one callback per process
-  hooked at that address, which all but one of them discard by pid.
+  costs no extra VM exits.
 - The first process of each ld.so build still waits out ld.so, since there is
   nothing to copy offsets from. On an ordinary guest that is once per run, and
   only if startup found no process already running that build.
@@ -138,8 +139,10 @@ Several points are less obvious than they look:
   breakpoint has been placed by then, so the check reports the collision rather
   than preventing it. `e_entry` and `e_shoff` make it implausible, not
   impossible.
-- A hook on a function whose page no *monitored* process has touched is not
-  placed until one does; it then lands in all of them at once. Faulting the
+- A hook on a function whose page no *monitored* process has touched, and that
+  the page cache does not hold, is not placed until one does; it then lands in
+  all of them at once. On Linux 6.1 and later the page cache cannot be asked.
+  Faulting the
   page in deliberately would work, but kills the monitored process: the
   injection derails DRAKVUF's breakpoint resume.
 - When a name has several versions, the default one is chosen via

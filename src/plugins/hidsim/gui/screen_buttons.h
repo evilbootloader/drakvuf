@@ -2,8 +2,8 @@
  * Buttons read off the screen: what --hid-monitor-gui does on a guest whose
  * window manager cannot be walked (every one but Windows 7).
  *
- * The injector dumps the guest's frame through QMP every few seconds; the
- * monitor reads the frame, has the words on it recognised (tesseract, when
+ * The injector dumps the guest's frame through QMP (SCREEN_FRAME_INTERVAL_MS);
+ * the monitor reads the frame, has the words on it recognised (tesseract, when
  * DRAKVUF was built with it) and picks one that reads as a button: a text
  * from a short list, standing alone, the size of a button. Its centre goes
  * to the injector, which moves the pointer there and clicks.
@@ -78,7 +78,7 @@ bool frame_changed(const std::vector<uint32_t>& before, const std::vector<uint32
  * A recogniser trained on print does not read a screen: a label inside a
  * button's border is taken for a figure and skipped, light text on a dark
  * theme is missed, 11 pixel letters are too small. So: a pixel is ink where
- * it differs from the mean of the square around it, light or dark; connected
+ * it is darker than a light surrounding or lighter than a dark one; connected
  * ink larger than a letter (borders, frames, pictures) is erased; and what is
  * left is enlarged.
  */

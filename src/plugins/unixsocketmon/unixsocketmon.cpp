@@ -176,8 +176,7 @@ std::vector<uint8_t> unixsocketmon::get_socket_message(drakvuf_t drakvuf, drakvu
     iter_snapshot iter = snapshot_message(drakvuf, info, drakvuf_get_function_argument(drakvuf, info, 2));
     if (!iter.valid)
         return {};
-    if (ret_size)
-        *ret_size = iter.count;
+    *ret_size = iter.count;
     return read_message(drakvuf, info, iter, std::min(iter.count, this->print_max_size));
 }
 

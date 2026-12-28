@@ -749,7 +749,7 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
         return VMI_EVENT_RESPONSE_NONE;
     }
 
-    //Save the address of the target thread, address of the rsp (this was the rip-address, which we used for construction) and the value of the CR3 register to the params.
+    //The user stack pointer the return is matched by, for a call from user mode
     addr_t user_rsp = 0;
     bool has_user_rsp = origin.mode == USER_MODE && drakvuf_get_user_rsp(drakvuf, info, &user_rsp);
 
@@ -764,7 +764,6 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
         else
             wr->set_result_call_params(info);
 
-        //enrich the params of the new/next trap. This information is used later.
         wr->num = w->num;
         wr->type = w->type;
         wr->sc = w->sc;
@@ -1014,7 +1013,6 @@ bool win_syscalls::trap_syscall_table_entries(drakvuf_t drakvuf, vmi_instance_t 
             continue;
         }
 
-        //wrapper extends from call_result_t which extends from plugin_params
         //The params are filled in before the trap is added, the win32k table may be trapped while other vCPUs run.
         breakpoint_by_dtb_searcher bp;
         auto trap = this->register_prepared_trap<wrapper_t>(
@@ -1024,12 +1022,12 @@ bool win_syscalls::trap_syscall_table_entries(drakvuf_t drakvuf, vmi_instance_t 
                 symbol_name,
                 [&](drakvuf_trap_t* entry_trap, wrapper_t* w)
         {
-            //enrich the params of the new/next trap. This information is used later.
             w->num = syscall_num;
             w->type = ntos ? "nt" : "win32k";
             w->sc = definition;
 
-            //syscall_cb only shares the plugin's module cache and output, which are locked
+            //What syscall_cb shares is locked: the module cache, the system DLLs' bases, the services map,
+            //the return tracker, the plugin's traps and the output
             entry_trap->mt_safe = true;
         });
 
@@ -1591,10 +1589,10 @@ void win_syscalls::print_syscall(
         priv_mode_opt = fmt::Rstr(origin.mode == USER_MODE ? "User" : "Kernel");
 
     // Each frame (get_origin) as an address, its module and, for a second mapping of a system DLL,
-    // that mapping's base (`...Copy`). An address is left out when unknown (0); a module when it
-    // could not be looked up, and "" for memory no file backs (exact_str): the analysis tells
-    // the two apart.
-    // StubSyscall, the call target and the copies are printed only when there is one.
+    // that mapping's base (`...Copy`). Null in JSON, left out in the other formats: an unknown
+    // address (0), a module that could not be looked up, and StubSyscall, the call target and the
+    // copies when there is none. A module is "" for memory no file backs (exact_str): the
+    // analysis tells the two apart.
     auto address = [](addr_t value)
     {
         std::optional<fmt::Xval<addr_t>> out;
@@ -1613,7 +1611,7 @@ void win_syscalls::print_syscall(
     if (origin.stub_syscall)
         stub_syscall = fmt::Xval(*origin.stub_syscall);
     // A WoW64 process's: 32 when the frames are the 32-bit call's, 64 when they are 64-bit code's.
-    // Left out for a 64-bit process.
+    // Empty for a 64-bit process.
     std::optional<fmt::Nval<int>> bitness;
     if (origin.bitness)
         bitness = fmt::Nval(origin.bitness);

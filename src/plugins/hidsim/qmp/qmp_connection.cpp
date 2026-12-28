@@ -165,7 +165,6 @@ int qmp_init_conn(qmp_connection* qc,  const char* path)
     g_snprintf(qc->sa.sun_path, sizeof(qc->sa.sun_path), "%s", path);
     qc->pending_len = 0;
     qc->last_id = 0;
-    qc->is_connected = false;
 
     /* Initializes connection */
     ret = connect(qc->fd, (struct sockaddr*) &qc->sa, sizeof(qc->sa));

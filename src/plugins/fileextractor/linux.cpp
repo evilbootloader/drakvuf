@@ -335,7 +335,7 @@ addr_t linux_fileextractor::get_file_from_fd(drakvuf_t drakvuf, drakvuf_trap_inf
     uint32_t max_fds = 0;
     if (VMI_FAILURE == vmi_read_32_va(vmi, fdtable + this->offsets[FE_LINUX_FDTABLE_MAX_FDS], 0, &max_fds))
         return 0;
-    if (fd < 0 || static_cast<uint64_t>(fd) >= max_fds)
+    if (static_cast<uint64_t>(fd) >= max_fds)
         return 0;
 
     /* fdt->fd (array of struct file*) */
@@ -458,9 +458,8 @@ bool linux_fileextractor::save_file_chunk(const std::string& dump_path, const st
 
     /* A positioned write (pwrite64) lands where the guest put it, so the dump
      * keeps the guest file's layout and a rewrite of one offset grows nothing
-     * on Dom0 (2026-11-03). Until then the offset was read and ignored and
-     * every pwrite was appended. The file is created first when it is new;
-     * `in | out` on its own refuses to create. */
+     * on Dom0. The file is created first when it is new; `in | out` on its own
+     * refuses to create. */
     std::fstream file(dump_path, std::ios::binary | std::ios::in | std::ios::out);
     if (!file.is_open())
     {
@@ -489,8 +488,6 @@ void linux_fileextractor::print_extraction_info(drakvuf_t drakvuf, drakvuf_trap_
         keyval("FileName", fmt::Estr(filename)),
         keyval("Size", fmt::Nval(size)),
         keyval("DumpFile", fmt::Estr(dump_path)),
-        // Estr: the name is prctl(PR_SET_NAME)'s, and Rstr escapes only quotes
-        // and backslashes, so a newline in it split the JSON line (review L-13)
         keyval("ProcessName", fmt::Estr(process_name))
     );
 
