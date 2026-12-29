@@ -474,7 +474,12 @@ void linux_procdump::read_vma_info(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t
 
     convert_flags(info, flags);
 
-    if (!info.segment_flags || !limits.take_mapping())
+    if (!info.segment_flags)
+    {
+        limits.no_access.emplace_back(info.vm_start, info.vm_end);
+        return;
+    }
+    if (!limits.take_mapping())
         return;
 
     ctx.addr = vm_area + this->offsets[VM_AREA_STRUCT_VM_FILE];
@@ -690,13 +695,8 @@ std::vector<vm_area_info> linux_procdump::get_vmas_from_list(drakvuf_t drakvuf, 
  * True if something is left out that the program has used: Go and Java programs reserve hundreds of
  * megabytes they never touch, and leaving those out is no gap.
  */
-static bool limit_size(vmi_instance_t vmi, addr_t dtb, std::vector<vm_area_info>& vma_list)
+static bool limit_size(used_pages& pages, std::vector<vm_area_info>& vma_list)
 {
-    used_pages pages([&](addr_t addr, page_info_t* page)
-    {
-        return VMI_SUCCESS == vmi_pagetable_lookup_extended(vmi, dtb, addr, page);
-    });
-
     uint64_t left = MAX_DUMP_BYTES;
     bool cut = false;
     for (const bool code_or_file : { true, false })
@@ -751,10 +751,17 @@ void linux_procdump::dump_process(drakvuf_t drakvuf, std::shared_ptr<linux_procd
     else
         vma_list = get_vmas_from_list(drakvuf, vmi, task->process_data, task->mm, limits);
 
-    if (limit_size(vmi, task->dtb, vma_list))
+    used_pages pages([&](addr_t addr, page_info_t* page)
+    {
+        return VMI_SUCCESS == vmi_pagetable_lookup_extended(vmi, task->dtb, addr, page);
+    });
+    if (limit_size(pages, vma_list))
         task->missing = "the process has more memory than the limit for one mapping (256 MiB) or one dump (2 GiB)";
     else if (limits.cut)
         task->missing = "the process has more mappings, or longer names of the files in them, than a dump lists";
+    // A guard page was never used. A payload was, before its pages were made unreadable.
+    else if (std::any_of(limits.no_access.begin(), limits.no_access.end(), [&](const auto& range) { return pages.next(range.first, range.second) != range.second; }))
+        task->missing = "the process has memory in use that nobody may read (PROT_NONE)";
     calculate_offset(vma_list, &task->note_offset);
 
     if (vma_list.empty())

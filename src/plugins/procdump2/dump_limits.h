@@ -43,6 +43,9 @@ struct mapping_limits
     size_t visited = 0;
     unsigned depth = 0;     // in the maple tree
     bool cut = false;       // something was left out
+    // From where to where the program may not even read (PROT_NONE): guard pages and what it has
+    // reserved. Not dumped, as nothing can be read there.
+    std::vector<std::pair<addr_t, addr_t>> no_access;
 
     bool take_mapping()
     {
