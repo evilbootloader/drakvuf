@@ -106,7 +106,9 @@
 #define PRIVILEGE_H
 
 #include <inttypes.h>
+#include <algorithm>
 #include <string>
+#include <vector>
 
 enum privilege_attributes
 {
@@ -161,11 +163,23 @@ struct LUID_AND_ATTRIBUTES
     uint32_t attributes;
 } __attribute__((packed));
 
-struct TOKEN_PRIVILEGES
+// How many of a call's privileges are read. Windows has 35 of them, and the count in front of the
+// list is the caller's word: the kernel has not looked at it yet.
+static constexpr uint32_t MAX_PRIVILEGES = 64;
+
+/*
+ * The list of a TOKEN_PRIVILEGES, with the number that is in front of it.
+ * `read(offset, to, size)` reads that much of it. False when it could not, or when there are none.
+ */
+template<typename Read>
+bool read_privileges(Read&& read, uint32_t* count, std::vector<LUID_AND_ATTRIBUTES>* privileges)
 {
-    uint32_t privilege_count;
-    struct LUID_AND_ATTRIBUTES privileges[];
-} __attribute__((packed));
+    if (!read(0, count, sizeof(*count)) || !*count)
+        return false;
+
+    privileges->resize(std::min(*count, MAX_PRIVILEGES));
+    return read(sizeof(*count), privileges->data(), privileges->size() * sizeof(LUID_AND_ATTRIBUTES));
+}
 
 std::pair<std::string, fmt::Aarg> stringify_privilege(struct LUID_AND_ATTRIBUTES& privilege);
 

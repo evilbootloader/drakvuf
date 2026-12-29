@@ -102,9 +102,15 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
 #include <check.h>
 
+#include "plugins/output_format.h"
 #include "linux_utils.h"
+#include "privileges.h"
 #include "winnt.h"
 
 START_TEST(test_protection_attributes_stringify)
@@ -127,6 +133,40 @@ START_TEST(test_environment_variable_name)
 }
 END_TEST
 
+START_TEST(test_privileges)
+{
+    // Readable memory without end, with this number in front of the list
+    uint32_t in_front = 2;
+    size_t largest = 0;
+    auto read = [&](size_t offset, void* to, size_t size)
+    {
+        largest = std::max(largest, size);
+        memset(to, 0, size);
+        if (!offset)
+            memcpy(to, &in_front, sizeof(in_front));
+        return true;
+    };
+
+    uint32_t count = 0;
+    std::vector<LUID_AND_ATTRIBUTES> privileges;
+    ck_assert(read_privileges(read, &count, &privileges));
+    ck_assert(count == 2 && privileges.size() == 2);
+
+    // 4 billion of 12 bytes each
+    in_front = 0xffffffff;
+    ck_assert(read_privileges(read, &count, &privileges));
+    ck_assert(count == 0xffffffff && privileges.size() == MAX_PRIVILEGES);
+    ck_assert(largest <= MAX_PRIVILEGES * sizeof(LUID_AND_ATTRIBUTES));
+
+    in_front = 0;
+    ck_assert(!read_privileges(read, &count, &privileges));
+    ck_assert(!read_privileges([](size_t, void*, size_t)
+    {
+        return false;
+    }, &count, &privileges));
+}
+END_TEST
+
 Suite* protection_attributes_suite(void)
 {
     Suite* s;
@@ -138,6 +178,7 @@ Suite* protection_attributes_suite(void)
     tc_core = tcase_create("Core");
 
     tcase_add_test(tc_core, test_protection_attributes_stringify);
+    tcase_add_test(tc_core, test_privileges);
     suite_add_tcase(s, tc_core);
 
     return s;

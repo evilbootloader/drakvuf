@@ -960,7 +960,8 @@ static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvu
 static event_response_t adjust_privileges_token_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     std::vector<std::pair<std::string, fmt::Aarg>> privileges;
-    struct TOKEN_PRIVILEGES* newstate = nullptr;
+    // Only when it is more than are printed
+    std::optional<fmt::Nval<uint32_t>> privilege_count;
     // HANDLE TokenHandle
     uint32_t token_handle = drakvuf_get_function_argument(drakvuf, info, 1);
     bool disable_all = drakvuf_get_function_argument(drakvuf, info, 2);
@@ -976,39 +977,32 @@ static event_response_t adjust_privileges_token_cb(drakvuf_t drakvuf, drakvuf_tr
 
         ACCESS_CONTEXT(ctx,
             .translate_mechanism = VMI_TM_PROCESS_DTB,
-            .dtb = info->regs->cr3,
-            .addr = newstate_va
+            .dtb = info->regs->cr3
         );
 
-        newstate = (struct TOKEN_PRIVILEGES*)g_malloc0(sizeof(struct TOKEN_PRIVILEGES));
-        if (!newstate ||
-            VMI_SUCCESS != vmi_read(vmi, &ctx, sizeof(struct TOKEN_PRIVILEGES), newstate, nullptr) ||
-            !newstate->privilege_count)
-            goto done;
+        uint32_t count = 0;
+        std::vector<LUID_AND_ATTRIBUTES> newstate;
+        auto read = [&](size_t offset, void* to, size_t size)
+        {
+            ctx.addr = newstate_va + offset;
+            return VMI_SUCCESS == vmi_read(vmi, &ctx, size, to, nullptr);
+        };
+        if (!read_privileges(read, &count, &newstate))
+            return VMI_EVENT_RESPONSE_NONE;
 
-        auto count = newstate->privilege_count;
-        auto size = sizeof(struct TOKEN_PRIVILEGES) + sizeof(struct LUID_AND_ATTRIBUTES) * count;
-        g_free(newstate);
-        newstate = (struct TOKEN_PRIVILEGES*)g_malloc0(size);
+        if (count > newstate.size())
+            privilege_count = fmt::Nval(count);
 
-        if (!newstate || VMI_SUCCESS != vmi_read(vmi, &ctx, size, newstate, nullptr) )
-            goto done;
-
-        if ( count != newstate->privilege_count )
-            fprintf(stderr, "[PROCMON] TOCTOU detected with TOKEN_PRIVILEGES privilege count!\n");
-
-        for (size_t i = 0; i < count; ++i)
-            privileges.push_back(stringify_privilege(newstate->privileges[i]));
+        for (auto& privilege : newstate)
+            privileges.push_back(stringify_privilege(privilege));
     }
 
     fmt::print(plugin->m_output_format, "procmon", drakvuf, info,
         keyval("ProcessHandle", fmt::Nval(token_handle)),
-        keyval("NewState", privileges)
+        keyval("NewState", privileges),
+        keyval("PrivilegeCount", privilege_count)
     );
 
-done:
-    if (newstate)
-        g_free(newstate);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
