@@ -753,13 +753,116 @@ event_response_t unixsocketmon::recvmsg_cb(drakvuf_t drakvuf, drakvuf_trap_info_
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+/*
+ * ssize_t generic_splice_sendpage(struct pipe_inode_info *pipe, struct file *out, loff_t *ppos, size_t len, unsigned int flags)
+ * ssize_t sock_splice_read(struct file *in, loff_t *ppos, struct pipe_inode_info *pipe, size_t len, unsigned int flags)
+ *
+ * What sendfile() and splice() move to and from a socket: pages, handed to the
+ * protocol without a message. Until 6.5 that passes none of the functions
+ * above; from then on a send does, and generic_splice_sendpage is gone. Both
+ * run once for a pipe's fill, 64 KiB, where the protocol's sendpage runs for
+ * every page. The record has the bytes moved, from the return, and not which.
+ */
+event_response_t unixsocketmon::splice_send_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    const addr_t sock = socket_of_file(drakvuf, info, drakvuf_get_function_argument(drakvuf, info, 2));
+    if (sock && sends_pages(drakvuf, info, sock))
+        record_splice(drakvuf, info, sock, "sock_sendmsg");
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+event_response_t unixsocketmon::splice_receive_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    const addr_t sock = socket_of_file(drakvuf, info, drakvuf_get_function_argument(drakvuf, info, 1));
+    // Without a function of its own the socket is read like any file, with a message
+    if (sock && protocol_function(drakvuf, info, sock, this->proto_ops_splice_read))
+        record_splice(drakvuf, info, sock, "sock_recvmsg");
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+addr_t unixsocketmon::socket_of_file(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t file)
+{
+    auto vmi = vmi_lock_guard(drakvuf);
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3,
+        .addr = file + this->file_private_data
+    );
+    addr_t sock = 0, back = 0;
+    if (!file || VMI_FAILURE == vmi_read_addr(vmi, &ctx, &sock) || !sock)
+        return 0;
+    ctx.addr = sock + this->socket_file;
+    return VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &back) && back == file ? sock : 0;
+}
+
+// A member of the socket's proto_ops, 0 where the protocol has none
+addr_t unixsocketmon::protocol_function(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sock, addr_t member)
+{
+    auto vmi = vmi_lock_guard(drakvuf);
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3,
+        .addr = sock + this->socket_ops
+    );
+    addr_t ops = 0, function = 0;
+    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &ops))
+        return 0;
+    ctx.addr = ops + member;
+    vmi_read_addr(vmi, &ctx, &function);
+    return function;
+}
+
+// Whether the protocol takes pages. The kernel makes a message of each one for those that do not, and it is recorded as such
+bool unixsocketmon::sends_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sock)
+{
+    const addr_t function = protocol_function(drakvuf, info, sock, this->proto_ops_sendpage);
+    if (!function || function == this->sock_no_sendpage)
+        return false;
+    if (function != this->inet_sendpage)
+        return true;
+
+    // TCP and UDP have one, raw sockets and MPTCP do not
+    auto vmi = vmi_lock_guard(drakvuf);
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3,
+        .addr = sock + this->socket_sk
+    );
+    addr_t sk = 0, proto = 0, own = 0;
+    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &sk) || !sk)
+        return false;
+    ctx.addr = sk + this->skc_prot;
+    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &proto) || !proto)
+        return false;
+    ctx.addr = proto + this->proto_sendpage;
+    return VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &own) && own;
+}
+
+void unixsocketmon::record_splice(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sock, const char* method)
+{
+    uint32_t family_type;
+    if (!get_socket_family_type(drakvuf, info, sock, &family_type))
+        return;
+    if (family_type != AF_INET && family_type != AF_INET6 && family_type != AF_LOCAL)
+        return;
+
+    auto hook = this->createReturnHook<recvmsg_result>(info, &unixsocketmon::recvmsg_ret_cb, method);
+    if (!hook)
+        return;
+    auto params = libhook::GetTrapParams<recvmsg_result>(hook->trap_);
+    params->family = family_type;
+    params->ep = read_endpoints(drakvuf, info, sock, family_type);
+    const size_t dropped = this->ret_hooks.add(make_hook_id(info, params->target_rsp), std::move(hook));
+    print_calls_dropped(this->m_output_format, "unixsocketmon", drakvuf, dropped);
+}
+
 event_response_t unixsocketmon::recvmsg_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto params = libhook::GetTrapParams<recvmsg_result>(info);
     if (!params->verifyResultCallParams(drakvuf, info))
         return VMI_EVENT_RESPONSE_NONE;
 
-    // An int: the bytes received, or -errno
+    // The bytes moved, or -errno: an int, as a splice's are too (MAX_RW_COUNT)
     const int received = (int)info->regs->rax;
     if (received > 0)
     {
@@ -879,6 +982,32 @@ std::vector<std::unique_ptr<libhook::SyscallHook>> unixsocketmon::hook_protocol_
     return hooks;
 }
 
+void unixsocketmon::hook_splices(drakvuf_t drakvuf)
+{
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "file", "private_data", &file_private_data)
+        || !drakvuf_get_kernel_struct_member_rva(drakvuf, "socket", "file", &socket_file))
+    {
+        fprintf(stderr, "[UNIXSOCKETMON] The kernel profile lacks file.private_data or socket.file, what sendfile and splice move is not recorded\n");
+        return;
+    }
+
+    // Gone in 6.5, with proto_ops.sendpage
+    if (drakvuf_get_kernel_struct_member_rva(drakvuf, "proto_ops", "sendpage", &proto_ops_sendpage))
+    {
+        if (drakvuf_get_kernel_symbol_va(drakvuf, "sock_no_sendpage", &sock_no_sendpage)
+            && drakvuf_get_kernel_symbol_va(drakvuf, "inet_sendpage", &inet_sendpage)
+            && drakvuf_get_kernel_struct_member_rva(drakvuf, "sock_common", "skc_prot", &skc_prot)
+            && drakvuf_get_kernel_struct_member_rva(drakvuf, "proto", "sendpage", &proto_sendpage))
+            splicesendhook = createSyscallHook("generic_splice_sendpage", &unixsocketmon::splice_send_cb, "sock_sendmsg");
+        if (!splicesendhook)
+            fprintf(stderr, "[UNIXSOCKETMON] Failed to hook generic_splice_sendpage, what sendfile and splice send is not recorded\n");
+    }
+    if (drakvuf_get_kernel_struct_member_rva(drakvuf, "proto_ops", "splice_read", &proto_ops_splice_read))
+        splicereceivehook = createSyscallHook("sock_splice_read", &unixsocketmon::splice_receive_cb, "sock_recvmsg");
+    if (!splicereceivehook)
+        fprintf(stderr, "[UNIXSOCKETMON] Failed to hook sock_splice_read, what splice receives is not recorded\n");
+}
+
 /*
  * The family is required: without it there is nothing to print. The message
  * is not: a profile this cannot read the iterator from still gets one record
@@ -927,6 +1056,8 @@ unixsocketmon::unixsocketmon(drakvuf_t drakvuf, const unixsocketmon_config* conf
     inet6_sendhooks = hook_protocol_sends({ "inet6_sendmsg" });
     // unix_seqpacket_sendmsg is a check before unix_dgram_sendmsg
     unix_sendhooks = hook_protocol_sends({ "unix_stream_sendmsg", "unix_dgram_sendmsg" });
+
+    hook_splices(drakvuf);
 
     // The rest of a socket's life, for what the syscall plugin would have:
     // where it is bound and listens, what it accepts, what it receives.

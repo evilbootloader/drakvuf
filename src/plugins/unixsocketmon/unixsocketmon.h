@@ -157,7 +157,7 @@ struct iter_snapshot
     bool valid = false;
 };
 
-// A receive in progress, printed at its return
+// A receive or a splice in progress, printed at its return
 struct recvmsg_result : PluginResult
 {
     uint32_t family = 0;
@@ -202,6 +202,16 @@ public:
     addr_t msghdr_msg_name = 0;
     addr_t msghdr_msg_namelen = 0;
 
+    // For what is moved without a message (hook_splices)
+    addr_t file_private_data = 0;
+    addr_t socket_file = 0;
+    addr_t proto_ops_sendpage = 0;
+    addr_t proto_ops_splice_read = 0;
+    addr_t proto_sendpage = 0;
+    addr_t skc_prot = 0;
+    addr_t sock_no_sendpage = 0;
+    addr_t inet_sendpage = 0;
+
     std::unique_ptr<libhook::SyscallHook> sockethook;
     std::vector<std::unique_ptr<libhook::SyscallHook>> inet_sendhooks, inet6_sendhooks, unix_sendhooks;
     std::unique_ptr<libhook::SyscallHook> connecthook;
@@ -209,7 +219,9 @@ public:
     std::unique_ptr<libhook::SyscallHook> listenhook;
     std::unique_ptr<libhook::SyscallHook> accepthook;
     std::vector<std::unique_ptr<libhook::SyscallHook>> recvhooks;
-    // Receives in progress
+    std::unique_ptr<libhook::SyscallHook> splicesendhook;
+    std::unique_ptr<libhook::SyscallHook> splicereceivehook;
+    // Receives and splices in progress
     return_hooks<> ret_hooks;
 
     unixsocketmon(drakvuf_t drakvuf, const unixsocketmon_config* config, output_format_t output);
@@ -220,6 +232,8 @@ public:
     event_response_t listen_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t graft_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t recvmsg_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t splice_send_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t splice_receive_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t recvmsg_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     std::vector<uint8_t> get_socket_message(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t* size);
     iter_snapshot snapshot_message(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t msghdr);
@@ -232,6 +246,11 @@ public:
     // Of the socket that is the hooked function's first argument, or of another
     bool get_socket_family_type(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t* family_type);
     bool get_socket_family_type(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sock, uint32_t* family_type);
+    void hook_splices(drakvuf_t drakvuf);
+    addr_t socket_of_file(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t file);
+    addr_t protocol_function(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sock, addr_t member);
+    bool sends_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sock);
+    void record_splice(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sock, const char* method);
     bool find_iov_iter_layout(drakvuf_t drakvuf);
     void find_endpoint_layout(drakvuf_t drakvuf);
 
