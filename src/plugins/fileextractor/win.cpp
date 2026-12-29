@@ -1465,7 +1465,7 @@ void win_fileextractor::check_stack_marker(
 // The file object a handle is open on now, 0 when there is none
 addr_t win_fileextractor::get_file_object(drakvuf_trap_info_t* info, handle_t handle)
 {
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf,
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info,
             info->attached_proc_data.base_addr,
             handle);
     return obj ? obj + this->offsets[OBJECT_HEADER_BODY] : 0;
@@ -1536,7 +1536,7 @@ bool win_fileextractor::get_file_device_type(vmi_instance_t vmi,
     handle_t handle,
     uint32_t* device_type)
 {
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf,
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info,
             info->attached_proc_data.base_addr,
             handle);
     if (!obj)
@@ -1563,7 +1563,7 @@ bool win_fileextractor::get_file_object_flags(drakvuf_trap_info_t* info,
     handle_t handle,
     uint64_t* flags)
 {
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf,
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info,
             info->attached_proc_data.base_addr,
             handle);
     if (!obj)
@@ -1590,7 +1590,7 @@ std::string win_fileextractor::get_file_name(vmi_instance_t vmi,
     addr_t* out_filetype)
 {
     std::string unknown{UNKNOWN_NAME};
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf,
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info,
             info->attached_proc_data.base_addr,
             handle);
 

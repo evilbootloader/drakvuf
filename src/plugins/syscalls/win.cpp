@@ -1489,7 +1489,7 @@ std::optional<bool> executable_in(drakvuf_t drakvuf, addr_t process, addr_t addr
 
 // Whether the handle table of `process` has an entry for `handle`: one below the first handle
 // the table has no page for yet (_HANDLE_TABLE.NextHandleNeedingPool). drakvuf_get_obj_by_handle
-// does not ask, and reads an entry from whatever lies after the table for one that is past it.
+// asks the same where the kernel's profile has that member.
 bool in_handle_table(drakvuf_t drakvuf, addr_t process, addr_t object_table, addr_t next_handle, addr_t handle)
 {
     addr_t table = 0;

@@ -182,7 +182,7 @@ static bool get_file_object_handle_count(drakvuf_t drakvuf, drakvuf_trap_info_t*
     if (!handle_count)
         return false;
 
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf, info->attached_proc_data.base_addr, handle);
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info, info->attached_proc_data.base_addr, handle);
     if (!obj)
         return false; // Break operatioin to not crash VM
 
@@ -203,7 +203,7 @@ static bool get_file_object_handle_count(drakvuf_t drakvuf, drakvuf_trap_info_t*
 
 static bool get_file_object_flags(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_instance_t vmi, filedelete* f, handle_t handle, uint64_t* flags)
 {
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf, info->attached_proc_data.base_addr, handle);
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info, info->attached_proc_data.base_addr, handle);
     if (!obj)
         return false; // Break operatioin to not crash VM
 
@@ -231,7 +231,7 @@ static std::string get_file_name(filedelete* f, drakvuf_t drakvuf, vmi_instance_
     if (!info->attached_proc_data.base_addr)
         return {};
 
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf, info->attached_proc_data.base_addr, handle);
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info, info->attached_proc_data.base_addr, handle);
 
     if (!obj)
         return {};
