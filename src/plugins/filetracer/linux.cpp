@@ -1014,6 +1014,8 @@ enum linux_file_syscalls
     __NR_mmap = 9,
     __NR_pread64 = 17,
     __NR_pwrite64 = 18,
+    __NR_readv = 19,
+    __NR_writev = 20,
     __NR_access = 21,
     __NR_dup = 32,
     __NR_dup2 = 33,
@@ -1053,8 +1055,15 @@ enum linux_file_syscalls
     __NR_readlinkat = 267,
     __NR_fchmodat = 268,
     __NR_faccessat = 269,
+    __NR_splice = 275,
+    __NR_fallocate = 285,
+    __NR_preadv = 295,
+    __NR_pwritev = 296,
     __NR_renameat2 = 316,
     __NR_memfd_create = 319,
+    __NR_copy_file_range = 326,
+    __NR_preadv2 = 327,
+    __NR_pwritev2 = 328,
     __NR_openat2 = 437,
 };
 
@@ -1086,6 +1095,10 @@ static const char* get_syscall_name(uint64_t nr)
             return "pread64";
         case __NR_pwrite64:
             return "pwrite64";
+        case __NR_readv:
+            return "readv";
+        case __NR_writev:
+            return "writev";
         case __NR_access:
             return "access";
         case __NR_dup:
@@ -1154,10 +1167,24 @@ static const char* get_syscall_name(uint64_t nr)
             return "fchmodat";
         case __NR_faccessat:
             return "faccessat";
+        case __NR_splice:
+            return "splice";
+        case __NR_fallocate:
+            return "fallocate";
+        case __NR_preadv:
+            return "preadv";
+        case __NR_pwritev:
+            return "pwritev";
         case __NR_renameat2:
             return "renameat2";
         case __NR_memfd_create:
             return "memfd_create";
+        case __NR_copy_file_range:
+            return "copy_file_range";
+        case __NR_preadv2:
+            return "preadv2";
+        case __NR_pwritev2:
+            return "pwritev2";
         case __NR_openat2:
             return "openat2";
         case __NR_mmap:
@@ -1384,7 +1411,8 @@ event_response_t linux_filetracer::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_in
     }
     else
     {
-        for (int i = 0; i < 4; i++)
+        const int nargs = nr == __NR_splice || nr == __NR_copy_file_range ? 5 : 4;
+        for (int i = 0; i < nargs; i++)
             read_pt_regs_arg(drakvuf, pt_regs_addr, i, &args[i]);
     }
 
@@ -1479,6 +1507,50 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             params.args["count"] = std::to_string(arg2);
             params.args["offset"] = std::to_string(arg3);
             params.filename = get_filename_from_fd(drakvuf, info, fd);
+            break;
+        }
+
+        case __NR_readv:
+        case __NR_writev:
+        case __NR_preadv:
+        case __NR_pwritev:
+        case __NR_preadv2:
+        case __NR_pwritev2:
+        {
+            // ssize_t readv/writev(int fd, const struct iovec *iov, int iovcnt), preadv/pwritev(..., off_t offset)
+            int fd = (int)arg0;
+            params.file_handle = fd;
+            params.args["iovcnt"] = std::to_string(arg2);
+            if (nr != __NR_readv && nr != __NR_writev)
+                params.args["offset"] = std::to_string((int64_t)arg3);
+            params.filename = get_filename_from_fd(drakvuf, info, fd);
+            break;
+        }
+
+        case __NR_fallocate:
+        {
+            // int fallocate(int fd, int mode, off_t offset, off_t len)
+            int fd = (int)arg0;
+            params.file_handle = fd;
+            params.args["mode"] = std::to_string(arg1);
+            params.args["offset"] = std::to_string((int64_t)arg2);
+            params.args["length"] = std::to_string((int64_t)arg3);
+            params.filename = get_filename_from_fd(drakvuf, info, fd);
+            break;
+        }
+
+        case __NR_splice:
+        case __NR_copy_file_range:
+        {
+            // ssize_t splice/copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off_out, size_t len, unsigned flags)
+            // The record's file is the one written, `in_path` the one it is filled from
+            params.args["fd_in"] = std::to_string((int)arg0);
+            params.args["fd_out"] = std::to_string((int)arg2);
+            params.args["len"] = std::to_string(args[4]);
+            params.file_handle = (int)arg2;
+            params.filename = get_filename_from_fd(drakvuf, info, (int)arg2);
+            if (std::string in = get_filename_from_fd(drakvuf, info, (int)arg0); !in.empty())
+                params.args["in_path"] = in;
             break;
         }
 
@@ -1716,6 +1788,8 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             params.file_handle = (int)arg1;
             params.args["count"] = std::to_string(arg3);
             params.filename = get_filename_from_fd(drakvuf, info, (int)arg1);
+            if (std::string out = get_filename_from_fd(drakvuf, info, (int)arg0); !out.empty())
+                params.args["out_path"] = out;
             break;
         }
 
