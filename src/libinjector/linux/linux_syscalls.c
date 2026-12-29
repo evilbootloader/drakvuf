@@ -105,6 +105,7 @@
  ***************************************************************************/
 
 
+#include "linux_private.h"
 #include "linux_syscalls.h"
 #include <sys/mman.h>
 
@@ -372,6 +373,15 @@ bool call_read_syscall_cb(linux_injector_t injector, x86_registers_t* regs)
 {
     if (is_syscall_error(regs->rax, "Could not read chunk from guest"))
         return false;
+
+    // The guest wrote this, and it becomes the length of the copy into
+    // buffer.data. No read of at most FILE_BUF_SIZE bytes returns more.
+    if (regs->rax > FILE_BUF_SIZE)
+    {
+        fprintf(stderr, "The guest's read() returned %" PRIu64 " bytes for a buffer of %lu\n",
+            (uint64_t)regs->rax, FILE_BUF_SIZE);
+        return false;
+    }
 
     injector->buffer.len = regs->rax;
     PRINT_DEBUG("Chunk read successful (%ld)\n", injector->buffer.len);

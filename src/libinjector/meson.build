@@ -31,3 +31,14 @@ libinjector = static_library('injector',
     include_directories : libinjector_h,
     link_with : libdrakvuf
 )
+
+if check.found()
+    linux_injector_check = executable('linux_injector_check',
+        sources : 'linux/check.c',
+        include_directories : libinjector_h,
+        dependencies : [deps, check],
+        link_with : [libinjector, libdrakvuf],
+        install : false
+    )
+    test('linux_injector_check', linux_injector_check)
+endif

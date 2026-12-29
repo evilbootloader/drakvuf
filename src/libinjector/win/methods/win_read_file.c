@@ -305,9 +305,10 @@ static bool process_read_file(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint
 
     *num_bytes = *(uint32_t*)buf;
 
-    if (*num_bytes > FILE_BUF_SIZE)
+    // The data begins behind the count, in the same buffer
+    if (*num_bytes > FILE_BUF_SIZE - FILE_BUF_RESERVED)
     {
-        *num_bytes = FILE_BUF_SIZE;
+        *num_bytes = FILE_BUF_SIZE - FILE_BUF_RESERVED;
         PRINT_DEBUG("Number of bytes read by ReadFile is greater than the buffer size, truncating.\n");
     }
 
