@@ -111,6 +111,7 @@
 #include "plugins/plugins.h"
 #include "plugins/output_format.h"
 #include "plugins/plugin_utils.h"
+#include "plugins/helpers/hooks.h"
 #include "plugins/helpers/object_attributes.h"
 
 #include "regmon.h"
@@ -154,27 +155,25 @@ static const flags_str_t reg_options =
     REGISTER_FLAG(REG_OPTION_DONT_VIRTUALIZE)
 };
 
-void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts, const std::string& after_nul)
+void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts, const rare_t& rare)
 {
-    std::optional<fmt::Qstr<decltype(value_name)>> value_name_opt;
-    std::optional<fmt::Qstr<decltype(value)>> value_opt;
+    auto optional = [](char const* text)
+    {
+        return text ? std::optional(fmt::Qstr(text)) : std::nullopt;
+    };
     std::string flags;
-
-    if (value_name)
-        value_name_opt = fmt::Qstr(value_name);
-    if (value)
-        value_opt = fmt::Qstr(value);
     if (reg_opts)
         flags = parse_flags(reg_opts, reg_options, this->m_output_format);
 
     // In a record of its own form: there are a hundred thousand of the other in a trace
-    if (!after_nul.empty())
+    if (rare.after_nul || rare.unread)
     {
         fmt::print(this->m_output_format, "regmon", drakvuf, info,
             keyval("Key", fmt::Qstr(key_name)),
-            keyval("ValueName", value_name_opt),
-            keyval("Value", value_opt),
-            keyval("ValueAfterNul", fmt::Qstr(after_nul)),
+            keyval("ValueName", optional(value_name)),
+            keyval("Value", optional(value)),
+            keyval("ValueAfterNul", optional(rare.after_nul)),
+            keyval("Unread", optional(rare.unread)),
             flagsval("RegOptions", flags)
         );
         return;
@@ -182,69 +181,130 @@ void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* in
 
     fmt::print(this->m_output_format, "regmon", drakvuf, info,
         keyval("Key", fmt::Qstr(key_name)),
-        keyval("ValueName", value_name_opt),
-        keyval("Value", value_opt),
+        keyval("ValueName", optional(value_name)),
+        keyval("Value", optional(value)),
         flagsval("RegOptions", flags)
     );
+}
+
+/*
+ * A program can have a name or data in a page that nobody has touched yet. At the entry of the call
+ * it can't be read then. At the return it can: the kernel has brought the page in, to read it itself.
+ *
+ * `attempt(info, last)` prints the record. False if something can't be read, and nothing is printed,
+ * unless it is the `last` one.
+ */
+event_response_t regmon::now_or_at_return(drakvuf_trap_info_t* info, std::function<bool(drakvuf_trap_info_t*, bool)> attempt)
+{
+    if (attempt(info, false))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    auto at_return = [attempt](drakvuf_trap_info_t* now)
+    {
+        attempt(now, true);
+    };
+    if (!follow(info, at_return))
+        attempt(info, true);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+bool regmon::follow(drakvuf_trap_info_t* info, std::function<void(drakvuf_trap_info_t*)> at_return)
+{
+    if (this->followed.size() >= MAX_FOLLOWED_CALLS)
+        return false;
+
+    auto hook = createReturnHook<followed_call_t>(info, &regmon::return_cb, info->trap->name);
+    if (!hook)
+        return false;
+
+    auto call = libhook::GetTrapParams<followed_call_t>(hook->trap_);
+    call->at_return = std::move(at_return);
+    auto& place = this->followed[make_hook_id(info, call->target_rsp)];
+    // The thread left an earlier call without returning from it
+    if (place)
+        this->never_returned++;
+    place = std::move(hook);
+    return true;
+}
+
+event_response_t regmon::return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto call = libhook::GetTrapParams<followed_call_t>(info);
+    const auto id = make_hook_id(info, call->target_rsp);
+    call->at_return(info);
+    this->followed.erase(id);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+bool regmon::stop_impl()
+{
+    this->never_returned += this->followed.size();
+    this->followed.clear();
+    if (this->never_returned)
+        fmt::print(this->m_output_format, "regmon", drakvuf, nullptr,
+            keyval("Event", fmt::Rstr("not_tracked")),
+            keyval("Reason", fmt::Qstr(std::to_string(this->never_returned) + " registry calls whose names or data could not be read at first have not returned: they are in no record"))
+        );
+    return pluginex::stop_impl();
 }
 
 event_response_t regmon::log_reg_impl( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     uint64_t key_handle,
     char const* value_name,
-    char const* data, const std::string& after_nul )
+    char const* data, const rare_t& rare )
 {
     if (!key_handle) return 0;
 
     gchar* key_path = drakvuf_reg_keyhandle_path( drakvuf, info, key_handle );
 
     if ( key_path )
-        print_registry_call_info(drakvuf, info, key_path, value_name, data, 0, after_nul);
+        print_registry_call_info(drakvuf, info, key_path, value_name, data, 0, rare);
 
     g_free( key_path );
 
     return 0;
 }
 
-static char const* get_value_name(unicode_string_t* us)
+// None if it can't be read. "(Default)" is the value without a name, and nothing else.
+std::optional<std::string> regmon::get_value_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t value_name_addr)
 {
-    return (us && us->length > 0) ? reinterpret_cast<char const*>(us->contents) : "(Default)";
-}
+    if (!value_name_addr)
+        return "(Default)";
 
-event_response_t regmon::log_reg_impl( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
-    uint64_t key_handle,
-    addr_t value_name_addr, bool with_value_name,
-    char const* data, const std::string& after_nul )
-{
-    unicode_string_t* value_name_us = nullptr;
-    char const* value_name = nullptr;
-    if (with_value_name)
-    {
-        value_name_us = drakvuf_read_unicode(drakvuf, info, value_name_addr);
-        value_name = get_value_name(value_name_us);
-    }
-
-    auto status = log_reg_impl(drakvuf, info, key_handle, value_name, data, after_nul);
-
-    if (value_name_us) vmi_free_unicode_str(value_name_us);
-
-    return status;
+    unicode_string_t* us = drakvuf_read_unicode(drakvuf, info, value_name_addr);
+    if (!us)
+        return {};
+    std::string name = us->length > 0 ? reinterpret_cast<char const*>(us->contents) : "(Default)";
+    vmi_free_unicode_str(us);
+    return name;
 }
 
 event_response_t regmon::log_reg_key( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     uint64_t key_handle)
 {
-    return log_reg_impl(drakvuf, info, key_handle, 0L, false, nullptr);
+    return log_reg_impl(drakvuf, info, key_handle, nullptr, nullptr);
 }
 
 event_response_t regmon::log_reg_key_value( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     uint64_t key_handle, addr_t value_name_addr )
 {
-    return log_reg_impl(drakvuf, info, key_handle, value_name_addr, true, nullptr);
+    return now_or_at_return(info, [=](drakvuf_trap_info_t* now, bool last)
+    {
+        auto name = get_value_name(drakvuf, now, value_name_addr);
+        if (!name && !last)
+            return false;
+        rare_t rare;
+        rare.unread = name ? nullptr : "ValueName";
+        log_reg_impl(drakvuf, now, key_handle, name ? name->c_str() : nullptr, nullptr, rare);
+        return true;
+    });
 }
 
-char* regmon::get_key_path_from_attr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr)
+// False if something of it can't be read. No path if the call names no key, which is no call the kernel takes.
+bool regmon::get_key_path_from_attr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr, char** key_path)
 {
-    if (!attr) return nullptr;
+    *key_path = nullptr;
+    if (!attr) return true;
 
     auto vmi = vmi_lock_guard(drakvuf);
 
@@ -256,41 +316,51 @@ char* regmon::get_key_path_from_attr(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
     addr_t key_handle;
     ctx.addr = attr + this->objattr_root;
     if ( VMI_FAILURE == vmi_read_addr(vmi, &ctx, &key_handle) )
-        return nullptr;
+        return false;
 
     addr_t key_name_addr;
     ctx.addr = attr + this->objattr_name;
     if ( VMI_FAILURE == vmi_read_addr(vmi, &ctx, &key_name_addr) )
-        return nullptr;
+        return false;
+    if (!key_name_addr)
+        return true;
 
-    gchar* key_root_p = drakvuf_reg_keyhandle_path( drakvuf, info, key_handle );
     unicode_string_t* us = drakvuf_read_unicode( drakvuf, info, key_name_addr );
     if ( !us )
-    {
-        g_free(key_root_p);
-        return nullptr;
-    }
+        return false;
 
-    char* key_path = g_strdup_printf("%s%s%s",
+    gchar* key_root_p = drakvuf_reg_keyhandle_path( drakvuf, info, key_handle );
+    *key_path = g_strdup_printf("%s%s%s",
             key_root_p ?: "",
             key_root_p ? "\\" : "",
             (const char*)us->contents ?: "");
     g_free(key_root_p);
     vmi_free_unicode_str(us);
 
-    return key_path;
+    return true;
 }
 
 event_response_t regmon::log_reg_objattr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr, uint32_t reg_opts)
 {
-    char* key_path = get_key_path_from_attr(drakvuf, info, attr);
+    return now_or_at_return(info, [=](drakvuf_trap_info_t* now, bool last)
+    {
+        char* key_path;
+        rare_t rare;
+        if (!get_key_path_from_attr(drakvuf, now, attr, &key_path))
+        {
+            if (!last)
+                return false;
+            // A text all the same: `Key` is what this plugin's records are read by
+            rare.unread = "Key";
+            key_path = g_strdup("");
+        }
 
-    if (key_path)
-        print_registry_call_info(drakvuf, info, key_path, nullptr, nullptr, reg_opts);
+        if (key_path)
+            print_registry_call_info(drakvuf, now, key_path, nullptr, nullptr, reg_opts, rare);
 
-    g_free(key_path);
-
-    return 0;
+        g_free(key_path);
+        return true;
+    });
 }
 
 bool regmon::get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
@@ -328,15 +398,51 @@ bool regmon::get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     return true;
 }
 
-event_response_t regmon::log_reg_key_value_data( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
-    uint64_t key_handle, addr_t value_name_addr,
-    uint32_t type, addr_t data_addr, size_t data_size )
+// Reads what `value` has not yet. False if something of it can't be read.
+bool regmon::read_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t value_name_addr, const std::optional<data_argument_t>& data, registry_value_t* value)
 {
-    std::string data, after_nul;
-    if ( !get_data_as_string(drakvuf, info, type, data_addr, data_size, &data, &after_nul) )
-        return 0;
+    if (!value->name)
+        value->name = get_value_name(drakvuf, info, value_name_addr);
+    if (data && !value->data)
+    {
+        std::string text;
+        if (get_data_as_string(drakvuf, info, data->type, data->addr, data->size, &text, &value->after_nul))
+            value->data = std::move(text);
+    }
+    return value->name && (value->data || !data);
+}
 
-    return log_reg_impl( drakvuf, info, key_handle, value_name_addr, true, data.c_str(), after_nul );
+void regmon::print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& key, const registry_value_t& value, bool with_data)
+{
+    rare_t rare;
+    if (!value.after_nul.empty())
+        rare.after_nul = value.after_nul.c_str();
+    const bool no_data = with_data && !value.data;
+    if (!value.name || no_data)
+        rare.unread = value.name ? "Value" : no_data ? "ValueName,Value" : "ValueName";
+    print_registry_call_info(drakvuf, info, key.c_str(), value.name ? value.name->c_str() : nullptr,
+        value.data ? value.data->c_str() : nullptr, 0, rare);
+}
+
+// A value written, with its data, or deleted
+event_response_t regmon::log_reg_value_change( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
+    uint64_t key_handle, addr_t value_name_addr, const std::optional<data_argument_t>& data )
+{
+    if (!key_handle) return 0;
+
+    gchar* key_path = drakvuf_reg_keyhandle_path( drakvuf, info, key_handle );
+    if (!key_path) return 0;
+    const std::string key = key_path;
+    g_free(key_path);
+
+    registry_value_t value;
+    return now_or_at_return(info, [=](drakvuf_trap_info_t* now, bool last) mutable
+    {
+        if (!read_value(drakvuf, now, value_name_addr, data, &value) && !last)
+            return false;
+        print_value(drakvuf, now, key, value, data.has_value());
+        return true;
+    });
 }
 
 event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
@@ -354,6 +460,7 @@ event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_t
     bool is32bit = (drakvuf_get_page_mode(drakvuf) != VMI_PM_IA32E);
     size_t KEY_VALUE_ENTRY_sizeof = drakvuf_get_address_width(drakvuf) + 3 * sizeof(uint32_t) + (is32bit ? 0 : 4 /*padding*/);
 
+    bool unread = false;
     std::string value_names = join_names(value_entries_count, [&](uint32_t i, std::string* name)
     {
         auto vmi = vmi_lock_guard(drakvuf);
@@ -368,19 +475,21 @@ event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_t
         if ( VMI_FAILURE == vmi_read_addr(vmi, &ctx, &value_name_addr) )
             return false;
 
-        unicode_string_t* value_name_us = drakvuf_read_unicode(drakvuf, info, value_name_addr);
-        *name = get_value_name(value_name_us);
-        if (value_name_us) vmi_free_unicode_str(value_name_us);
+        auto value_name = get_value_name(drakvuf, info, value_name_addr);
+        unread = unread || !value_name;
+        *name = value_name.value_or("(unread)");
         return true;
     });
 
-    return log_reg_impl(drakvuf, info, key_handle, value_names.c_str(), nullptr);
+    rare_t rare;
+    rare.unread = unread ? "ValueName" : nullptr;
+    return log_reg_impl(drakvuf, info, key_handle, value_names.c_str(), nullptr, rare);
 }
 
 // A key given another name (NtRenameKey), or its contents by a hive file
 // (NtRestoreKey, NtReplaceKey): none of its values passes NtSetValueKey.
 event_response_t regmon::log_reg_key_move( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
-    uint64_t key_handle, char const* new_name, char const* file_name )
+    uint64_t key_handle, char const* new_name, char const* file_name, char const* unread )
 {
     if (!key_handle) return 0;
 
@@ -394,11 +503,19 @@ event_response_t regmon::log_reg_key_move( drakvuf_t drakvuf, drakvuf_trap_info_
     if (file_name)
         file_name_opt = fmt::Qstr(file_name);
 
-    fmt::print(this->m_output_format, "regmon", drakvuf, info,
-        keyval("Key", fmt::Qstr(static_cast<char const*>(key_path))),
-        keyval("NewName", new_name_opt),
-        keyval("FileName", file_name_opt)
-    );
+    if (unread)
+        fmt::print(this->m_output_format, "regmon", drakvuf, info,
+            keyval("Key", fmt::Qstr(static_cast<char const*>(key_path))),
+            keyval("NewName", new_name_opt),
+            keyval("FileName", file_name_opt),
+            keyval("Unread", fmt::Qstr(unread))
+        );
+    else
+        fmt::print(this->m_output_format, "regmon", drakvuf, info,
+            keyval("Key", fmt::Qstr(static_cast<char const*>(key_path))),
+            keyval("NewName", new_name_opt),
+            keyval("FileName", file_name_opt)
+        );
 
     g_free( key_path );
 
@@ -433,7 +550,7 @@ event_response_t regmon::set_value_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_
     uint32_t type = drakvuf_get_function_argument(drakvuf, info, 4);
     addr_t data_addr = drakvuf_get_function_argument(drakvuf, info, 5);
     uint32_t data_size = drakvuf_get_function_argument(drakvuf, info, 6);
-    return log_reg_key_value_data( drakvuf, info, key_handle, value_name_addr, type, data_addr, data_size );
+    return log_reg_value_change( drakvuf, info, key_handle, value_name_addr, data_argument_t{ type, data_addr, data_size } );
 }
 
 event_response_t regmon::delete_value_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
@@ -446,7 +563,7 @@ event_response_t regmon::delete_value_key_cb( drakvuf_t drakvuf, drakvuf_trap_in
     */
     uint64_t key_handle = drakvuf_get_function_argument(drakvuf, info, 1);
     addr_t value_name_addr = drakvuf_get_function_argument(drakvuf, info, 2);
-    return log_reg_key_value( drakvuf, info, key_handle, value_name_addr );
+    return log_reg_value_change( drakvuf, info, key_handle, value_name_addr, {} );
 }
 
 event_response_t regmon::create_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
@@ -637,11 +754,17 @@ event_response_t regmon::rename_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* 
     */
     uint64_t key_handle = drakvuf_get_function_argument(drakvuf, info, 1);
     addr_t new_name_addr = drakvuf_get_function_argument(drakvuf, info, 2);
-    unicode_string_t* new_name_us = drakvuf_read_unicode(drakvuf, info, new_name_addr);
-    auto status = log_reg_key_move( drakvuf, info, key_handle,
-            new_name_us ? reinterpret_cast<char const*>(new_name_us->contents) : nullptr, nullptr );
-    if (new_name_us) vmi_free_unicode_str(new_name_us);
-    return status;
+    return now_or_at_return(info, [=](drakvuf_trap_info_t* now, bool last)
+    {
+        unicode_string_t* new_name_us = drakvuf_read_unicode(drakvuf, now, new_name_addr);
+        if (!new_name_us && !last)
+            return false;
+        log_reg_key_move( drakvuf, now, key_handle,
+            new_name_us ? reinterpret_cast<char const*>(new_name_us->contents) : nullptr, nullptr,
+            new_name_us ? nullptr : "NewName" );
+        if (new_name_us) vmi_free_unicode_str(new_name_us);
+        return true;
+    });
 }
 
 event_response_t regmon::replace_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )

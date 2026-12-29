@@ -105,7 +105,35 @@
 #ifndef REGMON_H
 #define REGMON_H
 
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+
 #include "plugins/plugins_ex.h"
+
+// What few records have. None of it: a record as all the others.
+struct rare_t
+{
+    char const* after_nul = nullptr;    // what a string has behind its first NUL
+    char const* unread = nullptr;       // the fields that could not be read
+};
+// The data of NtSetValueKey as the call gives it
+struct data_argument_t
+{
+    uint32_t type;
+    addr_t addr;
+    size_t size;
+};
+// What could be read of a value that is written or deleted
+struct registry_value_t
+{
+    std::optional<std::string> name;
+    std::optional<std::string> data;
+    std::string after_nul;
+};
 
 class regmon: public pluginex
 {
@@ -151,21 +179,37 @@ public:
     event_response_t replace_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t restore_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
+    /* Calls that are followed to their return */
+    // Ordinary programs have some two hundred in a trace, one at a time. More at once are calls that do not return.
+    static constexpr size_t MAX_FOLLOWED_CALLS = 1024;
+    struct followed_call_t : public PluginResult
+    {
+        std::function<void(drakvuf_trap_info_t*)> at_return;
+    };
+    std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> followed;
+    size_t never_returned = 0;
+    event_response_t now_or_at_return(drakvuf_trap_info_t* info, std::function<bool(drakvuf_trap_info_t*, bool)> attempt);
+    bool follow(drakvuf_trap_info_t* info, std::function<void(drakvuf_trap_info_t*)> at_return);
+    event_response_t return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    virtual bool stop_impl() override;
+
     /* Helper functions */
-    void print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts, const std::string& after_nul = {});
-    event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* value_name, char const* data, const std::string& after_nul = {});
-    event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr, bool with_value_name, char const* data, const std::string& after_nul = {});
+    void print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts, const rare_t& rare);
+    void print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& key, const registry_value_t& value, bool with_data);
+    event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* value_name, char const* data, const rare_t& rare = {});
     event_response_t log_reg_key(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle);
-    event_response_t log_reg_key_move(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* new_name, char const* file_name);
+    event_response_t log_reg_key_move(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* new_name, char const* file_name, char const* unread = nullptr);
     event_response_t log_reg_key_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr);
+    event_response_t log_reg_value_change(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr, const std::optional<data_argument_t>& data);
     event_response_t log_reg_objattr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr, uint32_t reg_opts);
-    event_response_t log_reg_key_value_data(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr, uint32_t type, addr_t data_addr, size_t data_size);
     event_response_t log_reg_key_value_entries(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_entries_addr, uint32_t value_entries_count);
 
     /* Registry info parsing */
-    char* get_key_path_from_attr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr);
+    std::optional<std::string> get_value_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t value_name_addr);
+    bool get_key_path_from_attr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr, char** key_path);
     // False if the data can't be read. `after_nul`: what a string has behind its first NUL.
     bool get_data_as_string(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t type, addr_t data_addr, size_t data_size, std::string* data, std::string* after_nul);
+    bool read_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t value_name_addr, const std::optional<data_argument_t>& data, registry_value_t* value);
 
     regmon(drakvuf_t drakvuf, output_format_t output);
     ~regmon() = default;
