@@ -997,6 +997,22 @@ static const afd_address* afd_find(const std::map<std::pair<vmi_pid_t, uint64_t>
     return it != known.end() && it->second.socket == socket ? &it->second : nullptr;
 }
 
+/*
+ * A connect of a socket that does not block (after FIONBIO, as curl does) is
+ * a request on a helper of mswsock's, one for all sockets of the process,
+ * and names the socket in its third field. AFD reads that field on
+ * a helper only; on a socket it is whatever the program left there. Opened
+ * under another name a helper is not known as one: the sends then have no
+ * address, not a wrong one.
+ */
+static bool is_afd_connect_helper(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle)
+{
+    char* filename = drakvuf_get_filename_from_handle(drakvuf, info, handle);
+    const bool helper = filename && !g_ascii_strcasecmp(filename, "\\Device\\Afd\\AsyncConnectHlp");
+    g_free(filename);
+    return helper;
+}
+
 // No key where the address is the kernel's word
 static std::vector<std::pair<std::string, fmt::Nval<int>>> unconfirmed(const afd_address* address)
 {
@@ -1016,9 +1032,11 @@ static std::vector<std::pair<std::string, fmt::Nval<int>>> unconfirmed(const afd
  *
  * The structures are AFD's and undocumented; their layouts are the ones
  * public AFD clients use (Windows 10 x64), pointer-sized fields 4 bytes in
- * a 32-bit process, whose buffers AFD takes as they are. KNOWN GAP: not
- * yet validated against a trace; an accept's peer and a receive's bytes
- * exist only at the return and are not read.
+ * a 32-bit process, whose buffers AFD takes as they are. Those of a 64-bit
+ * process are right on Windows 11 23H2 (curl's bind, listen, connects and
+ * sends, 2026-12-29). KNOWN GAP: a 32-bit process's were not compared with
+ * a trace; an accept's peer and a receive's bytes exist only at the return
+ * and are not read.
  */
 static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
@@ -1116,18 +1134,29 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
             );
             break;
         case IOCTL_AFD_CONNECT:
-            // { BOOLEAN UseSAN; HANDLE Root; ULONG_PTR Unknown; SOCKADDR
+        {
+            // { BOOLEAN UseSAN; HANDLE Root; HANDLE Socket; SOCKADDR
             // RemoteAddress; }, each field pointer-aligned
             if (!read_sockaddr(3 * ptr_size))
                 break;
             lock.unlock();
-            afd_wait(s, info, key, { socket, ip, port }, false);
+            auto connected = key;
+            bool known = true;
+            if (is_afd_connect_helper(drakvuf, info, handle))
+            {
+                addr_t named = 0;
+                known = read_ptr(input + 2 * ptr_size, named) && named && is_afd_socket(s, drakvuf, info, named, &socket);
+                connected.second = (uint64_t)named & ~3ULL;
+            }
+            if (known)
+                afd_wait(s, info, connected, { socket, ip, port }, false);
             trap.name = "AfdConnect";
             fmt::print(s->format, "socketmon", drakvuf, &call_info,
                 keyval("RemoteIp", fmt::Estr(ip)),
                 keyval("RemotePort", fmt::Nval(port))
             );
             break;
+        }
         case IOCTL_AFD_START_LISTEN:
         {
             // { BOOLEAN UseSAN; ULONG Backlog; BOOLEAN UseDelayedAcceptance; }
