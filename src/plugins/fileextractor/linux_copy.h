@@ -105,6 +105,9 @@
 #ifndef FILEEXTRACTOR_LINUX_COPY_H
 #define FILEEXTRACTOR_LINUX_COPY_H
 
+#include <algorithm>
+#include <cstdint>
+
 #include "private.h"
 
 /*

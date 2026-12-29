@@ -107,10 +107,12 @@
 
 #include "plugins/plugins_ex.h"
 #include "helpers/exclude_matcher.h"
+#include "helpers/return_tracker.h"
 #include "private.h"
 #include "linux_copy.h"
 
 #include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <string>
@@ -191,6 +193,16 @@ private:
     addr_t inode_i_generation{0};
     bool has_inode_generation{false};
 
+    /* Where a write goes: file.f_pos and f_flags, inode.i_size */
+    addr_t file_f_pos{0};
+    addr_t file_f_flags{0};
+    addr_t inode_i_size{0};
+    bool has_positions{false};
+
+    /* task_struct.ioac.wchar: the bytes the thread has written with system
+     * calls, as the kernel counts them */
+    addr_t task_written{0};
+
     /* What a descriptor is open on. Its number does not say: dup2, close_range
      * and an exec leave it to another file without a close. Nor do the two
      * addresses, which the kernel gives out again: a new inode has another
@@ -211,20 +223,19 @@ private:
     struct file_info_t
     {
         open_file_t opened;
+        bool regular{false};
         std::string filename;
         std::string dump_path;
-        uint64_t total_bytes{0};
-        /* The dump's extent: the furthest byte any write reached. Not
-         * total_bytes, which counts bytes written and grows with every
-         * rewrite of the same offset. */
+        /* Where in the file the copy begins, and how far from there the
+         * furthest byte any write reached */
+        uint64_t base{0};
         uint64_t size{0};
         int sequence_num{0};
         bool is_new{true};
-        /* A write went past MAX_FILE_BYTES, or was past MAX_HOLE_BYTES: said once */
-        bool capped{false};
-        bool hole_refused{false};
         /* Named by the exclude list: its writes are dropped. */
         bool excluded{false};
+        /* What was said of it, each once: SAID_* */
+        unsigned said{0};
 
         size_t name_bytes() const
         {
@@ -232,8 +243,57 @@ private:
         }
     };
 
-    std::map<std::pair<uint64_t, int>, file_info_t> tracked_files;
+    enum
+    {
+        SAID_FILE_LIMIT = 1,
+        SAID_HOLE = 2,
+        SAID_REWRITTEN = 4,
+        SAID_MISSING = 8,
+        SAID_MOVED = 16,
+        SAID_NOT_STORED = 32,
+        SAID_NOT_RETURNED = 64,
+    };
+
+    std::map<std::pair<uint64_t, int>, std::shared_ptr<file_info_t>> tracked_files;
     followed_files followed;    /* what they are, against the limits */
+
+    /* A write from its call to its return: what it did is known there. It
+     * keeps its file, whose descriptor another thread can close meanwhile. */
+    struct pending_write_t
+    {
+        std::shared_ptr<file_info_t> file;
+        addr_t buffer{0};
+        uint64_t count{0};              /* as asked for */
+        std::vector<uint8_t> data;      /* its beginning, as far as it was there at the call */
+        uint64_t at{0};                 /* where in the file, as far as the call says */
+        bool positioned{false};         /* the call says where (pwrite64) */
+        bool appends{false};            /* at the file's end, whatever the call says (O_APPEND) */
+        uint64_t size_before{0};        /* of the file */
+        uint64_t written_before{0};     /* by the thread (task_written) */
+        /* Of the call, for the records */
+        const char* method{nullptr};
+        uint64_t event_uid{0};
+        proc_data_t process{};          /* without its name */
+        std::string process_name;
+    };
+    using thread_t = std::pair<uint64_t, uint64_t>;     /* pid, tid */
+    std::map<thread_t, pending_write_t> in_flight;      /* a thread makes one call at a time */
+    followed_files in_flight_files;
+    uint64_t in_flight_bytes{0};
+
+    /* The return itself, by a breakpoint the calls share with sysret. Empty
+     * where nothing else has one there (--disable-sysret), or where the
+     * profile lacks the count: a write is then taken to do what it asks for. */
+    struct write_return_t
+    {
+        size_t heap_bytes() const
+        {
+            return 0;
+        }
+    };
+    std::unique_ptr<return_tracker<write_return_t>> returns;
+    bool stopped{false};
+    bool ending{false};     /* in stop_impl: there is no thread to ask anything of */
 
     copy_budget budget;
     bool total_capped{false};
@@ -259,6 +319,15 @@ private:
     /* What both do with a close or a write: `nr` an x86-64 number, `args` in its order */
     void handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const uint64_t args[4]);
 
+    /* All with write_mtx held */
+    std::shared_ptr<file_info_t> follow_descriptor(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int fd);
+    void begin_copy(file_info_t& file);
+    bool begin_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t&& write);
+    void end_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    void store_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t& write, uint64_t made);
+    bool store_bytes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_write_t& write,
+        uint64_t at, uint64_t count, uint64_t size_before, unsigned* found);
+
     /* Syscall argument extraction */
     bool get_pt_regs_and_nr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t* pt_regs_addr, uint64_t* nr);
     bool read_pt_regs_arg(drakvuf_t drakvuf, addr_t pt_regs_addr, int arg_index, uint64_t* value);
@@ -268,16 +337,16 @@ private:
     open_file_t get_open_file(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int fd);
     std::string get_filename(drakvuf_t drakvuf, addr_t file_struct);
     bool get_file_mode(drakvuf_t drakvuf, addr_t file_struct, uint16_t* mode);
-    bool read_user_buffer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr, size_t size, std::vector<uint8_t>& buffer);
+    bool read_position(drakvuf_t drakvuf, const open_file_t& opened, uint64_t* position, uint32_t* flags, uint64_t* size);
+    bool read_written(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t* written);
+    size_t read_user_buffer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr, size_t size, uint8_t* buffer);
     std::string sanitize_filename(const std::string& filename);
     std::string make_dump_filename(const std::string& original_name, int seq_num);
-    /* `at` >= 0 writes at that offset (pwrite64); -1 appends or truncates */
-    bool save_file_chunk(const std::string& dump_path, const std::vector<uint8_t>& data, bool append, int64_t at = -1);
 
     /* Output */
     void print_extraction_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
         const std::string& filename, uint64_t size,
-        const std::string& dump_path, const char* reason);
+        const std::string& dump_path, const char* reason, uint64_t base = 0);
     void print_extraction_failure(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename, const char* message);
     void print_extraction_exclusion(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename);
 };

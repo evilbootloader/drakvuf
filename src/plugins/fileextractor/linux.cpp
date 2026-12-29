@@ -102,12 +102,14 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <fcntl.h>
 #include <inttypes.h>
 #include <sys/stat.h>
 #include <algorithm>
 #include <climits>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <fstream>
 
 #include <libvmi/libvmi.h>
@@ -219,6 +221,27 @@ linux_fileextractor::linux_fileextractor(drakvuf_t drakvuf, const fileextractor_
         fprintf(stderr, "[FILEEXTRACTOR-LINUX] Warning: the kernel profile lacks file.f_inode or inode.i_mode: writes to sockets and pipes are not told from writes to files\n");
     this->has_inode_generation =
         drakvuf_get_kernel_struct_member_rva(drakvuf, "inode", "i_generation", &this->inode_i_generation);
+    this->has_positions = this->has_inode_mode &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "file", "f_pos", &this->file_f_pos) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "file", "f_flags", &this->file_f_flags) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "inode", "i_size", &this->inode_i_size);
+    if (!this->has_positions)
+        fprintf(stderr, "[FILEEXTRACTOR-LINUX] Warning: the kernel profile lacks file.f_pos, file.f_flags or inode.i_size: what is written after a seek is put at the end of the copy\n");
+
+    addr_t ioac = 0, wchar = 0;
+    const bool has_written =
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "task_struct", "ioac", &ioac) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "task_io_accounting", "wchar", &wchar);
+    this->task_written = ioac + wchar;
+    if (!has_written)
+        fprintf(stderr, "[FILEEXTRACTOR-LINUX] Warning: the kernel profile lacks task_struct.ioac.wchar: a write is taken to have been made whole\n");
+    else if (!config->disable_sysret)
+        this->returns = std::make_unique<return_tracker<write_return_t>>(*this, "fileextractor", return_tracker_mode::kernel, "write return",
+                [this](drakvuf_t drakvuf_, drakvuf_trap_info_t* info, write_return_t&)
+    {
+        std::lock_guard<std::mutex> lock(this->write_mtx);
+        end_write(drakvuf_, info);
+    });
 
     /* Register syscall hook - try do_syscall_64 first (reliable on FRED kernels
      * where x64_sys_call may be called via static_call, bypassing INT3 at entry) */
@@ -263,6 +286,33 @@ linux_fileextractor::linux_fileextractor(drakvuf_t drakvuf, const fileextractor_
 bool linux_fileextractor::stop_impl()
 {
     PRINT_DEBUG("[FILEEXTRACTOR-LINUX] Stopping, extracted %d files\n", sequence_number);
+
+    /* A thread can be held in a write that was made, stopped before it returns.
+     * There is nothing left to ask, so what was read at the call is taken. */
+    std::lock_guard<std::mutex> lock(this->write_mtx);
+    this->stopped = this->ending = true;
+    for (auto& [thread, write] : this->in_flight)
+    {
+        drakvuf_trap_t trap{};
+        trap.name = write.method;
+        x86_registers_t none{};
+        drakvuf_trap_info_t info{};
+        info.trap = &trap;
+        info.regs = &none;
+        info.timestamp = g_get_real_time();
+        info.event_uid = write.event_uid;
+        info.proc_data = write.process;
+        info.proc_data.name = write.process_name.c_str();
+        store_write(this->drakvuf, &info, write, write.count);
+        if (!(write.file->said & SAID_NOT_RETURNED))
+            print_extraction_failure(this->drakvuf, &info, write.file->filename,
+                "The trace ended before a write returned: the copy is of what it was to write");
+        write.file->said |= SAID_NOT_RETURNED;
+    }
+    this->in_flight.clear();
+    this->in_flight_files = {};
+    this->in_flight_bytes = 0;
+    this->ending = false;
     return true;
 }
 
@@ -400,12 +450,41 @@ bool linux_fileextractor::get_file_mode(drakvuf_t drakvuf, addr_t file_struct, u
     return VMI_SUCCESS == vmi_read_16_va(vmi, inode + this->inode_i_mode, 0, mode);
 }
 
-bool linux_fileextractor::read_user_buffer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr, size_t size, std::vector<uint8_t>& buffer)
+/* Where the descriptor's file is written next, its O_* flags and its size.
+ * False when the profile or the memory does not say, or when the struct file
+ * is not that file any more: another thread can close it during a write. */
+bool linux_fileextractor::read_position(drakvuf_t drakvuf, const open_file_t& opened, uint64_t* position, uint32_t* flags, uint64_t* size)
 {
-    if (size == 0 || size > 64 * 1024 * 1024)  /* Limit to 64MB per read */
+    if (!this->has_positions || !opened.inode)
         return false;
 
-    buffer.resize(size);
+    vmi_reader_guard vmi(drakvuf);
+    addr_t inode = 0;
+    return VMI_SUCCESS == vmi_read_64_va(vmi, opened.file + this->file_f_pos, 0, position) &&
+        VMI_SUCCESS == vmi_read_32_va(vmi, opened.file + this->file_f_flags, 0, flags) &&
+        VMI_SUCCESS == vmi_read_64_va(vmi, opened.inode + this->inode_i_size, 0, size) &&
+        VMI_SUCCESS == vmi_read_addr_va(vmi, opened.file + this->file_f_inode, 0, &inode) &&
+        inode == opened.inode;
+}
+
+/* The kernel's count of what the calling thread has written. The result of a
+ * call would not do: a signal's handler entered from it has it replaced by 0,
+ * and a tracer writes what it likes there. */
+bool linux_fileextractor::read_written(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t* written)
+{
+    const addr_t task = drakvuf_get_current_process(drakvuf, info);
+    if (!task)
+        return false;
+
+    vmi_reader_guard vmi(drakvuf);
+    return VMI_SUCCESS == vmi_read_64_va(vmi, task + this->task_written, 0, written);
+}
+
+/* How much could be read: up to the first page that is not in memory */
+size_t linux_fileextractor::read_user_buffer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr, size_t size, uint8_t* buffer)
+{
+    if (this->ending)
+        return 0;
 
     vmi_reader_guard vmi(drakvuf);
     ACCESS_CONTEXT(ctx,
@@ -415,16 +494,8 @@ bool linux_fileextractor::read_user_buffer(drakvuf_t drakvuf, drakvuf_trap_info_
     );
 
     size_t bytes_read = 0;
-    if (VMI_FAILURE == vmi_read(vmi, &ctx, size, buffer.data(), &bytes_read))
-    {
-        buffer.clear();
-        return false;
-    }
-
-    if (bytes_read < size)
-        buffer.resize(bytes_read);
-
-    return bytes_read > 0;
+    vmi_read(vmi, &ctx, size, buffer, &bytes_read);
+    return bytes_read;
 }
 
 std::string linux_fileextractor::sanitize_filename(const std::string& filename)
@@ -457,56 +528,25 @@ std::string linux_fileextractor::make_dump_filename(const std::string& original_
     return std::string(buf);
 }
 
-bool linux_fileextractor::save_file_chunk(const std::string& dump_path, const std::vector<uint8_t>& data, bool append, int64_t at)
-{
-    if (at < 0)
-    {
-        std::ios_base::openmode mode = std::ios::binary;
-        if (append)
-            mode |= std::ios::app;
-        else
-            mode |= std::ios::trunc;
-
-        std::ofstream file(dump_path, mode);
-        if (!file.is_open())
-            return false;
-
-        file.write(reinterpret_cast<const char*>(data.data()), data.size());
-        return file.good();
-    }
-
-    /* A positioned write (pwrite64) lands where the guest put it, so the dump
-     * keeps the guest file's layout and a rewrite of one offset grows nothing
-     * on Dom0. The file is created first when it is new; `in | out` on its own
-     * refuses to create. */
-    std::fstream file(dump_path, std::ios::binary | std::ios::in | std::ios::out);
-    if (!file.is_open())
-    {
-        std::ofstream create(dump_path, std::ios::binary | std::ios::trunc);
-        if (!create.is_open())
-            return false;
-        create.close();
-        file.open(dump_path, std::ios::binary | std::ios::in | std::ios::out);
-        if (!file.is_open())
-            return false;
-    }
-    file.seekp(static_cast<std::streamoff>(at));
-    file.write(reinterpret_cast<const char*>(data.data()), data.size());
-    return file.good();
-}
-
 void linux_fileextractor::print_extraction_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     const std::string& filename, uint64_t size,
-    const std::string& dump_path, const char* reason)
+    const std::string& dump_path, const char* reason, uint64_t base)
 {
-    addr_t current_process = drakvuf_get_current_process(drakvuf, info);
-    const char* process_name = drakvuf_get_process_name(drakvuf, current_process, false);
+    /* Where in the file the copy begins, when that is not its beginning */
+    std::optional<fmt::Nval<uint64_t>> offset;
+    if (base)
+        offset = fmt::Nval(base);
+
+    const char* process_name = !this->ending
+        ? drakvuf_get_process_name(drakvuf, drakvuf_get_current_process(drakvuf, info), false)
+        : g_strdup(info->proc_data.name);
 
     fmt::print(this->m_output_format, "fileextractor", drakvuf, info,
         keyval("Reason", fmt::Qstr(reason)),
         keyval("FileName", fmt::Estr(filename)),
         keyval("Size", fmt::Nval(size)),
         keyval("DumpFile", fmt::Estr(dump_path)),
+        keyval("Offset", offset),
         keyval("ProcessName", fmt::Estr(process_name))
     );
 
@@ -589,77 +629,118 @@ event_response_t linux_fileextractor::compat_syscall_cb(drakvuf_t drakvuf, drakv
 
 /* acct_collect(long exitcode, int group_dead): do_exit calls it for every thread, for the last one with
  * group_dead set. The kernel closes what an ended process had open without a close, and gives its
- * number to another process. Runs on several vCPU threads at once, as syscall_cb. */
+ * number to another process. A thread killed in a write ends here and not at the write's return, with
+ * its memory still there. Runs on several vCPU threads at once, as syscall_cb. */
 event_response_t linux_fileextractor::acct_collect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
-    if (!static_cast<uint32_t>(drakvuf_get_function_argument(drakvuf, info, 2)))
-        return VMI_EVENT_RESPONSE_NONE;
-
+    const bool group_dead = static_cast<uint32_t>(drakvuf_get_function_argument(drakvuf, info, 2));
     const uint64_t pid = info->proc_data.pid;
+    {
+        std::lock_guard<std::mutex> lock(this->write_mtx);
+        end_write(drakvuf, info);
+    }
+    if (!group_dead)
+        return VMI_EVENT_RESPONSE_NONE;
+    if (this->returns)
+        this->returns->forget_process(pid);
+
     std::lock_guard<std::mutex> lock(this->write_mtx);
     auto file = this->tracked_files.lower_bound({ pid, INT_MIN });
     while (file != this->tracked_files.end() && file->first.first == pid)
     {
-        this->followed.remove(file->second.name_bytes());
+        this->followed.remove(file->second->name_bytes());
         file = this->tracked_files.erase(file);
     }
     this->ignored_fds.erase(this->ignored_fds.lower_bound({ pid, INT_MIN }), this->ignored_fds.upper_bound({ pid, INT_MAX }));
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+/* Bytes of a write that are read at its call. They are the same at the return
+ * unless something changed them, and a program has nearly all its writes within
+ * this. The rest, and what is not in memory yet, is read at the return, when the
+ * kernel has read it. */
+static constexpr uint64_t READ_AT_CALL_BYTES = 1ULL << 20;
+/* The same of all writes that have not returned */
+static constexpr uint64_t MAX_IN_FLIGHT_BYTES = 64ULL << 20;
+
 void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const uint64_t args[4])
 {
-    const uint64_t fd_val = args[0], buf_addr = args[1], offset = args[3];
-    uint64_t count = args[2];
-
     /* A closed descriptor can be reused for another file, which must not be
      * appended to the dump of this one */
     if (nr == __NR_close)
     {
-        auto key = std::make_pair(static_cast<uint64_t>(info->proc_data.pid), (int)fd_val);
+        auto key = std::make_pair(static_cast<uint64_t>(info->proc_data.pid), (int)args[0]);
         std::lock_guard<std::mutex> lock(this->write_mtx);
         if (auto file = this->tracked_files.find(key); file != this->tracked_files.end())
         {
-            this->followed.remove(file->second.name_bytes());
+            this->followed.remove(file->second->name_bytes());
             this->tracked_files.erase(file);
         }
         this->ignored_fds.erase(key);
         return;
     }
 
-    int fd = (int)fd_val;
+    int fd = (int)args[0];
 
     /* 0 to 2 are not left out by their number: a shell's `> file` is
      * descriptor 1. A terminal, a pipe or a socket is told by its inode. */
     if (fd < 0)
         return;
 
+    pending_write_t write;
+    write.buffer = args[1];
+    write.count = args[2];
+    write.positioned = nr == __NR_pwrite64;
+    write.at = args[3];
+
     /* Skip very small writes (noise) and very large writes */
-    if (count < 1 || count > 16 * 1024 * 1024)
+    if (write.count < 1 || write.count > 16 * 1024 * 1024)
         return;
 
-    /* Apply extract_size limit if set */
-    if (extract_size > 0 && count > extract_size)
-        count = extract_size;
+    {
+        std::lock_guard<std::mutex> lock(this->write_mtx);
 
+        /* Past the per-trace cap nothing more is extracted: not even tracked,
+         * since a tracking entry costs a path walk per new descriptor. */
+        if (this->total_capped)
+            return;
+
+        write.file = follow_descriptor(drakvuf, info, fd);
+        if (!write.file || !begin_write(drakvuf, info, std::move(write)))
+            return;
+    }
+
+    /* Without the lock, as adding a breakpoint takes others */
+    const addr_t ret_addr = drakvuf_get_function_return_address(drakvuf, info);
+    if (ret_addr && return_track_result::tracked == this->returns->track(drakvuf, info, ret_addr, {}))
+        return;
+
+    PRINT_DEBUG("[FILEEXTRACTOR-LINUX] The return of a write cannot be followed\n");
+    std::lock_guard<std::mutex> lock(this->write_mtx);
+    if (auto call = this->in_flight.find({ info->proc_data.pid, info->proc_data.tid }); call != this->in_flight.end())
+    {
+        store_write(drakvuf, info, call->second, call->second.count);
+        this->in_flight_files.remove(call->second.file->name_bytes());
+        this->in_flight_bytes -= call->second.data.size();
+        this->in_flight.erase(call);
+    }
+}
+
+/* What the calling process's descriptor is open on, null when that is no file
+ * that is extracted */
+std::shared_ptr<linux_fileextractor::file_info_t> linux_fileextractor::follow_descriptor(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int fd)
+{
     /* Descriptors are per process. Not attached_proc_data, which only Windows
      * fills in: it is empty here, and every process would share one table */
     vmi_pid_t pid = info->proc_data.pid;
     auto file_key = std::make_pair(static_cast<uint64_t>(pid), fd);
-
-    std::lock_guard<std::mutex> lock(this->write_mtx);
-
-    /* Past the per-trace cap nothing more is extracted: not even tracked,
-     * since a tracking entry costs a path walk per new descriptor. */
-    if (this->total_capped)
-        return;
 
     const open_file_t opened = get_open_file(drakvuf, info, fd);
     auto ignored = ignored_fds.find(file_key);
     if (ignored != ignored_fds.end())
     {
         if (ignored->second == opened)
-            return;
+            return nullptr;
         ignored_fds.erase(ignored);
     }
     /* Only spares looking at a descriptor again, for a while */
@@ -668,135 +749,327 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
 
     /* Get or create file tracking info */
     auto it = tracked_files.find(file_key);
-    if (it != tracked_files.end() && !(it->second.opened == opened))
+    if (it != tracked_files.end() && !(it->second->opened == opened))
     {
-        this->followed.remove(it->second.name_bytes());
+        this->followed.remove(it->second->name_bytes());
         tracked_files.erase(it);
         it = tracked_files.end();
     }
-    if (it == tracked_files.end())
+    if (it != tracked_files.end())
+        return it->second->excluded ? nullptr : it->second;
+
+    /* New file - resolve filename and create tracking entry */
+    const addr_t file_struct = opened.file;
+    std::string filename = get_filename(drakvuf, file_struct);
+
+    /* What is not a file is not extracted, by the inode's type and
+     * whether or not it has a name: a socket, a pipe and an anon inode
+     * (an eventfd; no type bits at all) are in no tree and have none,
+     * so no name could have told them, and each request wget wrote to
+     * its socket was "extracted" as unknown_fd_4. A character device is
+     * a terminal or /dev/null. A regular file without a name is kept:
+     * a memfd is one. Block devices are kept as they were. */
+    uint16_t mode = 0;
+    const bool has_mode = get_file_mode(drakvuf, file_struct, &mode);
+    if (has_mode && (S_ISSOCK(mode) || S_ISFIFO(mode) || S_ISCHR(mode) || !(mode & S_IFMT)))
     {
-        /* New file - resolve filename and create tracking entry */
-        const addr_t file_struct = opened.file;
-        std::string filename = get_filename(drakvuf, file_struct);
-
-        /* What is not a file is not extracted, by the inode's type and
-         * whether or not it has a name: a socket, a pipe and an anon inode
-         * (an eventfd; no type bits at all) are in no tree and have none,
-         * so no name could have told them, and each request wget wrote to
-         * its socket was "extracted" as unknown_fd_4. A character device is
-         * a terminal or /dev/null. A regular file without a name is kept:
-         * a memfd is one. Block devices are kept as they were. */
-        uint16_t mode = 0;
-        if (get_file_mode(drakvuf, file_struct, &mode) &&
-            (S_ISSOCK(mode) || S_ISFIFO(mode) || S_ISCHR(mode) || !(mode & S_IFMT)))
-        {
-            ignored_fds[file_key] = opened;
-            return;
-        }
-
-        if (filename.empty())
-            filename = "unknown_fd_" + std::to_string(fd);
-
-        /* Skip certain paths that generate too much noise. Not /dev/, whose
-         * devices the type has told: what is left there are the files of
-         * /dev/shm, which were extracted when its paths lacked the mount. */
-        if (filename.find("/proc/") == 0 ||
-            filename.find("/sys/") == 0)
-        {
-            ignored_fds[file_key] = opened;
-            return;
-        }
-
-        file_info_t file_info;
-        file_info.opened = opened;
-        file_info.filename = filename;
-        file_info.total_bytes = 0;
-        file_info.is_new = true;
-        /* As on Windows: the whole name against each regexp, said once */
-        file_info.excluded = exclude.match(filename);
-        if (file_info.excluded)
-            print_extraction_exclusion(drakvuf, info, filename);
-        else
-        {
-            file_info.sequence_num = sequence_number++;
-            file_info.dump_path = make_dump_filename(filename, file_info.sequence_num);
-        }
-
-        if (this->followed.full(file_info.name_bytes()))
-        {
-            print_extraction_info(drakvuf, info, filename, 0, file_info.dump_path,
-                "Too many files are open for writing: what is written to those from now on goes into new copies");
-            this->tracked_files.clear();
-            this->followed = {};
-        }
-        this->followed.add(file_info.name_bytes());
-        it = tracked_files.emplace(file_key, std::move(file_info)).first;
-
-        PRINT_DEBUG("[FILEEXTRACTOR-LINUX] New file: %s (seq=%d, pid=%d, fd=%d)\n",
-            it->second.filename.c_str(), it->second.sequence_num, pid, fd);
+        ignored_fds[file_key] = opened;
+        return nullptr;
     }
 
-    file_info_t& file_info = it->second;
+    if (filename.empty())
+        filename = "unknown_fd_" + std::to_string(fd);
 
-    if (file_info.excluded)
-        return;
-
-    /* Read buffer from guest memory */
-    std::vector<uint8_t> buffer;
-    if (!read_user_buffer(drakvuf, info, buf_addr, count, buffer))
+    /* Skip certain paths that generate too much noise. Not /dev/, whose
+     * devices the type has told: what is left there are the files of
+     * /dev/shm, which were extracted when its paths lacked the mount. */
+    if (filename.find("/proc/") == 0 ||
+        filename.find("/sys/") == 0)
     {
-        PRINT_DEBUG("[FILEEXTRACTOR-LINUX] Failed to read buffer from guest\n");
-        return;
+        ignored_fds[file_key] = opened;
+        return nullptr;
     }
+
+    auto file_info = std::make_shared<file_info_t>();
+    file_info->opened = opened;
+    file_info->regular = has_mode && S_ISREG(mode);
+    file_info->filename = filename;
+    /* As on Windows: the whole name against each regexp, said once */
+    file_info->excluded = exclude.match(filename);
+    if (file_info->excluded)
+        print_extraction_exclusion(drakvuf, info, filename);
+    else
+        begin_copy(*file_info);
+
+    if (this->followed.full(file_info->name_bytes()))
+    {
+        print_extraction_info(drakvuf, info, filename, 0, file_info->dump_path,
+            "Too many files are open for writing: what is written to those from now on goes into new copies");
+        this->tracked_files.clear();
+        this->followed = {};
+    }
+    this->followed.add(file_info->name_bytes());
+    tracked_files.emplace(file_key, file_info);
+
+    PRINT_DEBUG("[FILEEXTRACTOR-LINUX] New file: %s (seq=%d, pid=%d, fd=%d)\n",
+        file_info->filename.c_str(), file_info->sequence_num, pid, fd);
+    return file_info->excluded ? nullptr : file_info;
+}
+
+/* What is written to the file from now on goes into a copy of its own */
+void linux_fileextractor::begin_copy(file_info_t& file)
+{
+    file.sequence_num = sequence_number++;
+    file.dump_path = make_dump_filename(file.filename, file.sequence_num);
+    file.base = file.size = 0;
+    file.is_new = true;
+    file.said = 0;
+}
+
+/* At the call. True when the write's return is to be followed; otherwise it
+ * is dealt with. */
+bool linux_fileextractor::begin_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t&& write)
+{
+    /* A thread makes one call at a time: one still here did not come back
+     * where it was expected */
+    end_write(drakvuf, info);
+
+    file_info_t& file = *write.file;
+    uint64_t position = 0;
+    uint32_t flags = 0;
+    if (read_position(drakvuf, file.opened, &position, &flags, &write.size_before))
+    {
+        write.appends = flags & O_APPEND;
+        if (write.appends)
+            write.at = write.size_before;
+        else if (!write.positioned)
+            write.at = position;
+
+        /* Cut meanwhile, by whoever and however: what follows is another
+         * content, and what the copy has is no longer in the file */
+        if (file.regular && !file.is_new && write.size_before < file.base + file.size)
+            begin_copy(file);
+    }
+    else if (!write.positioned)
+        write.at = write.size_before = file.base + file.size;
+
+    /* A gap is looked at again at the return */
+    write.data.resize(std::min({ write.count, READ_AT_CALL_BYTES, MAX_IN_FLIGHT_BYTES - this->in_flight_bytes }));
+    write.data.resize(read_user_buffer(drakvuf, info, write.buffer, write.data.size(), write.data.data()));
+
+    if (!this->returns || this->stopped || this->in_flight_files.full(file.name_bytes()) ||
+        !read_written(drakvuf, info, &write.written_before))
+    {
+        store_write(drakvuf, info, write, write.count);
+        return false;
+    }
+
+    write.method = info->trap->name;
+    write.event_uid = info->event_uid;
+    write.process = info->proc_data;
+    write.process.name = nullptr;
+    write.process_name = info->proc_data.name ?: "";
+    this->in_flight_files.add(file.name_bytes());
+    this->in_flight_bytes += write.data.size();
+    this->in_flight.emplace(thread_t{ info->proc_data.pid, info->proc_data.tid }, std::move(write));
+    return true;
+}
+
+/* At the return, or at the end of a thread that was killed in the call: what
+ * the kernel wrote of it, and where. */
+void linux_fileextractor::end_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto call = this->in_flight.find({ info->proc_data.pid, info->proc_data.tid });
+    if (call == this->in_flight.end())
+        return;
+    pending_write_t write = std::move(call->second);
+    this->in_flight.erase(call);
+    this->in_flight_files.remove(write.file->name_bytes());
+    this->in_flight_bytes -= write.data.size();
+
+    uint64_t written = 0;
+    if (!read_written(drakvuf, info, &written))
+        written = write.written_before + write.count;
+    const uint64_t made = std::min(written - write.written_before, write.count);
+    if (!made)
+        return;
+
+    /* The records are of the call, as everything else said of it */
+    drakvuf_trap_t trap = *info->trap;
+    trap.name = write.method;
+    drakvuf_trap_info_t call_info = *info;
+    call_info.trap = &trap;
+    call_info.event_uid = write.event_uid;
+
+    /* Between the call and the kernel's own look at it another thread, or
+     * another process with the same open file, can have moved the position.
+     * What the write left there says where it was, unless it was moved since. */
+    uint64_t position = 0, size = 0;
+    uint32_t flags = 0;
+    if (read_position(drakvuf, write.file->opened, &position, &flags, &size))
+    {
+        const uint64_t end = write.appends && write.positioned ? size : position;
+        if ((write.appends || !write.positioned) && end >= made && end - made != write.at)
+        {
+            if (!write.appends && !(write.file->said & SAID_MOVED))
+            {
+                write.file->said |= SAID_MOVED;
+                print_extraction_failure(drakvuf, &call_info, write.file->filename,
+                    "The file's position was moved during a write: the copy is unsure of where that was");
+            }
+            if (end - made > write.at || write.appends)
+                write.at = end - made;
+        }
+    }
+    store_write(drakvuf, &call_info, write, made);
+}
+
+/* `made` bytes of the write into the copy of its file */
+void linux_fileextractor::store_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t& write, uint64_t made)
+{
+    file_info_t& file = *write.file;
+    if (this->total_capped)
+        return;
+
+    /* Apply extract_size limit if set */
+    if (extract_size > 0)
+        made = std::min(made, extract_size);
+
+    /* The copy has the layout of the file. Only what a program adds to the end
+     * of one that was there before is without what it was added to, unless it
+     * then goes back before that. */
+    if (write.at < file.base)
+        begin_copy(file);
+    else if (file.is_new)
+        file.base = !write.positioned && (write.appends || !file.regular || write.at <= write.size_before) ? write.at : 0;
 
     /* Whether there is room for it. Only this write is refused: the next one
      * can lie where the limits allow it. */
-    const bool positioned = (nr == __NR_pwrite64);
-    const uint64_t at = positioned ? offset : file_info.size;
-    count = buffer.size();
-    const auto room = this->budget.add(file_info.size, at, count);
+    const uint64_t size_before = file.size;
+    uint64_t at = write.at - file.base, count = made;
+    auto room = this->budget.add(file.size, at, count);
+    if (room == copy_budget::room::past_holes && file.is_new)
+    {
+        file.base = write.at;
+        at = 0;
+        room = this->budget.add(file.size, at, count);
+    }
     if (room == copy_budget::room::past_trace)
     {
         this->total_capped = true;
-        print_extraction_info(drakvuf, info, file_info.filename, this->budget.extracted + count,
-            file_info.dump_path, "per-trace extraction cap reached; nothing more is extracted");
+        print_extraction_info(drakvuf, info, file.filename, this->budget.extracted + count,
+            file.dump_path, "per-trace extraction cap reached; nothing more is extracted");
         return;
     }
     if (room == copy_budget::room::past_holes)
     {
-        if (!file_info.hole_refused)
-            print_extraction_failure(drakvuf, info, file_info.filename,
+        if (!(file.said & SAID_HOLE))
+            print_extraction_failure(drakvuf, info, file.filename,
                 "A write is far past the end of the file, and the copies of the trace span too much without content: the copy is incomplete");
-        file_info.hole_refused = true;
+        file.said |= SAID_HOLE;
         return;
     }
-    if (room == copy_budget::room::past_file && !file_info.capped)
-    {
-        file_info.capped = true;
-        print_extraction_info(drakvuf, info, file_info.filename, at,
-            file_info.dump_path, "WriteFile past the per-file cap; what lies there is not extracted");
-    }
-    if (!count)
-        return;
-    buffer.resize(count);
 
-    /* Save to file */
-    bool append = !file_info.is_new;
-    if (save_file_chunk(file_info.dump_path, buffer, append, positioned ? static_cast<int64_t>(offset) : -1))
+    if (count)
     {
-        file_info.total_bytes += buffer.size();
-        file_info.is_new = false;
-
-        /* Print extraction info for first write or periodically */
-        if (file_info.total_bytes == buffer.size())
+        unsigned found = 0;
+        const bool was_new = file.is_new;
+        if (!store_bytes(drakvuf, info, write, at, count, size_before, &found))
+            found |= SAID_NOT_STORED;
+        else
         {
-            print_extraction_info(drakvuf, info, file_info.filename, buffer.size(),
-                file_info.dump_path, "WriteFile");
+            file.is_new = false;
+            if (was_new)
+                print_extraction_info(drakvuf, info, file.filename, count, file.dump_path, "WriteFile", file.base);
         }
+
+        found &= ~file.said;
+        file.said |= found;
+        if (found & SAID_REWRITTEN)
+            print_extraction_info(drakvuf, info, file.filename, count, file.dump_path,
+                "WriteFile over what was written before; the copy has the last content");
+        if (found & SAID_MISSING)
+            print_extraction_failure(drakvuf, info, file.filename,
+                "Some of what was written could not be read from the memory of the process: the copy is incomplete");
+        if (found & SAID_NOT_STORED)
+            print_extraction_failure(drakvuf, info, file.filename, "A write could not be stored: the copy is incomplete");
     }
-    else
+
+    if (room == copy_budget::room::past_file && !(file.said & SAID_FILE_LIMIT))
     {
-        PRINT_DEBUG("[FILEEXTRACTOR-LINUX] Failed to save chunk to %s\n", file_info.dump_path.c_str());
+        file.said |= SAID_FILE_LIMIT;
+        print_extraction_info(drakvuf, info, file.filename, write.at,
+            file.dump_path, "WriteFile past the per-file cap; what lies there is not extracted");
     }
+}
+
+/* The bytes themselves, at `at` of the copy, which ended at `size_before`.
+ * `found` is given what there is to say of them. */
+bool linux_fileextractor::store_bytes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_write_t& write,
+    uint64_t at, uint64_t count, uint64_t size_before, unsigned* found)
+{
+    static constexpr uint64_t CHUNK = 1ULL << 20;
+
+    /* `in | out` on its own refuses to create */
+    const file_info_t& file = *write.file;
+    auto mode = std::ios::binary | std::ios::in | std::ios::out;
+    std::fstream dump(file.dump_path, file.is_new ? mode | std::ios::trunc : mode);
+    if (!dump.is_open())
+        return false;
+
+    std::vector<uint8_t> buffer, before;
+    unsigned absent = 0;
+    for (uint64_t done = 0; done < count;)
+    {
+        size_t n = std::min(count - done, CHUNK);
+        const uint8_t* bytes = nullptr;
+        if (done < write.data.size())
+        {
+            n = std::min(n, write.data.size() - done);
+            bytes = write.data.data() + done;
+        }
+        else
+        {
+            buffer.resize(CHUNK);
+            const addr_t from = write.buffer + done;
+            const size_t got = read_user_buffer(drakvuf, info, from, n, buffer.data());
+            if (!got)
+            {
+                /* The next page can be there. Not one of so many: the call
+                 * can name any address when its return is not followed. */
+                *found |= SAID_MISSING;
+                if (++absent == 256)
+                    break;
+                done += VMI_PS_4KB - (from & (VMI_PS_4KB - 1));
+                continue;
+            }
+            absent = 0;
+            n = got;
+            bytes = buffer.data();
+        }
+
+        /* A header written again with its content is no news, a payload
+         * written over is */
+        if (at + done < size_before && !((file.said | *found) & SAID_REWRITTEN))
+        {
+            before.assign(std::min<uint64_t>(n, size_before - (at + done)), 0);
+            dump.seekg(at + done);
+            dump.read(reinterpret_cast<char*>(before.data()), before.size());
+            dump.clear();
+            for (size_t i = 0; i < before.size(); i++)
+                if (before[i] && before[i] != bytes[i])
+                {
+                    *found |= SAID_REWRITTEN;
+                    break;
+                }
+        }
+
+        dump.seekp(at + done);
+        dump.write(reinterpret_cast<const char*>(bytes), n);
+        if (!dump.good())
+            return false;
+        done += n;
+    }
+    dump.close();
+    return dump.good();
 }
