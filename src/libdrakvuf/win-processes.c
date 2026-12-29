@@ -1988,19 +1988,9 @@ bool win_get_pid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
         return true;
     }
 
-    if (!info->proc_data.base_addr)
-    {
-        return false;
-    }
-
-    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info, info->proc_data.base_addr, handle);
-    if (!obj)
-    {
-        return false;
-    }
-
-    addr_t eprocess_base = obj + drakvuf->offsets[OBJECT_HEADER_BODY];
-    return drakvuf_get_process_pid(drakvuf, eprocess_base, pid);
+    addr_t eprocess_base;
+    return win_get_process_from_handle(drakvuf, info, handle, &eprocess_base) &&
+        drakvuf_get_process_pid(drakvuf, eprocess_base, pid);
 }
 
 bool win_get_process_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, addr_t* process)
@@ -2041,5 +2031,5 @@ bool win_get_tid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
     }
 
     addr_t ethread = obj + drakvuf->offsets[OBJECT_HEADER_BODY];
-    return win_get_thread_id(drakvuf, ethread, tid);
+    return win_is_ethread(drakvuf, drakvuf->kpgd, ethread) && win_get_thread_id(drakvuf, ethread, tid);
 }

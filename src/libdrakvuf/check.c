@@ -480,8 +480,9 @@ END_TEST
 START_TEST(test_process_of_a_handle)
 {
     static const uint64_t caller[] = { 0x10008, 0x20000 };          // ObjectTable, TableCode
-    static const uint64_t table[] = { 0, 0x30000, 0x31000 };        // of the handles 0, 4 and 8
-    static const uint64_t objects[][3] = { { 0, 3, 0x1aa000 }, { 0, 5, 0 } };   // header; type, DirectoryTableBase
+    static const uint64_t table[] = { 0, 0x30000, 0x31000, 0x32000 };   // of the handles 0, 4, 8 and 12
+    // Header; type, then DirectoryTableBase of a process, something in a file, and the TID of a thread
+    static const uint64_t objects[][3] = { { 0, 3, 0x1aa000 }, { 0, 5, 0 }, { 0, 6, 0x99 } };
     drakvuf_t drakvuf = reader_start();
     x86_registers_t regs = { .cr3 = 0x1000 };
     drakvuf_trap_info_t info = { .regs = &regs, .proc_data.base_addr = 0x10000, .attached_proc_data.base_addr = 0x10000 };
@@ -496,10 +497,22 @@ START_TEST(test_process_of_a_handle)
     guest_map(0x20000, table, sizeof(table));
     guest_map(0x30000, objects[0], sizeof(objects[0]));
     guest_map(0x31000, objects[1], sizeof(objects[1]));
+    guest_map(0x32000, objects[2], sizeof(objects[2]));
 
     ck_assert(drakvuf_get_process_by_handle(drakvuf, &info, 4, &process, &dtb));
     ck_assert_uint_eq(process, 0x30008);
     ck_assert_uint_eq(dtb, 0x1aa000);
+    // Its PID, and no thread; what the bytes of an object of another kind say is neither
+    vmi_pid_t pid = 0;
+    uint32_t tid = 0;
+    drakvuf->osi.get_process_pid = win_get_process_pid;
+    drakvuf->offsets[EPROCESS_PID] = drakvuf->offsets[CLIENT_ID_UNIQUETHREAD] = 8;
+    ck_assert(win_get_pid_from_handle(drakvuf, &info, 4, &pid));
+    ck_assert(!win_get_tid_from_handle(drakvuf, &info, 4, &tid));
+    ck_assert(!win_get_pid_from_handle(drakvuf, &info, 8, &pid));
+    ck_assert(!win_get_tid_from_handle(drakvuf, &info, 8, &tid));
+    ck_assert(win_get_tid_from_handle(drakvuf, &info, 12, &tid) && tid == 0x99);
+
     // One of a file, one of nothing, and the caller itself
     ck_assert(!drakvuf_get_process_by_handle(drakvuf, &info, 8, &process, &dtb));
     ck_assert(!drakvuf_get_process_by_handle(drakvuf, &info, 0x4000, &process, &dtb));
