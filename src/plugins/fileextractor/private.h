@@ -195,7 +195,6 @@ enum file_disposition_information_ex_flags : uint32_t
 };
 
 using handle_t = uint64_t;
-using task_id = uint64_t;
 
 enum offset
 {
@@ -619,8 +618,8 @@ struct writefile_result_t : public PluginResult
           str(),
           byteoffset(),
           idx(),
-          task_id(),
-          file_obj()
+          file_obj(),
+          task_number()
     {
     }
 
@@ -629,8 +628,8 @@ struct writefile_result_t : public PluginResult
     uint64_t byteoffset;
     int idx;
     // The task when the call was made, it may extract the file at the return
-    uint64_t task_id;
     addr_t file_obj;
+    uint64_t task_number;
 };
 
 struct IO_STATUS_BLOCK_32

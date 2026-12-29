@@ -141,7 +141,7 @@ private:
     uint32_t timeout{0};
     uint32_t begin_stop_at{0};
     /* Internal data */
-    std::unordered_map<task_id, std::unique_ptr<task_t>> tasks;
+    std::unordered_map<addr_t, std::unique_ptr<task_t>> tasks;   // by file object
     followed_files followed;    // what they are, against the limits
     uint64_t next_task{0};
     bool is32bit{false};
@@ -226,8 +226,10 @@ private:
     bool inject_close_handle(drakvuf_trap_info_t*, vmi_instance_t, task_t&);
 
     /* Routines */
+    addr_t get_file_object(drakvuf_trap_info_t*, handle_t);
+    bool is_handle_of(drakvuf_trap_info_t*, const task_t&);
     bool get_file_object_handle_count(drakvuf_trap_info_t*,
-        handle_t,
+        addr_t file,
         uint64_t* handle_count);
 
     bool get_file_device_type(vmi_instance_t, drakvuf_trap_info_t*, handle_t, uint32_t*);
@@ -240,7 +242,7 @@ private:
         addr_t handle,
         addr_t* out_file,
         addr_t* out_filetype);
-    bool get_file_object_currentbyteoffset(vmi_instance_t, drakvuf_trap_info_t*, handle_t, uint64_t*);
+    bool get_file_object_currentbyteoffset(vmi_instance_t, drakvuf_trap_info_t*, addr_t file, uint64_t*);
     bool get_write_offset(vmi_instance_t, drakvuf_trap_info_t*, addr_t, uint64_t*);
     void calc_checksum(task_t&);
     void save_file_metadata(drakvuf_trap_info_t*, addr_t control_area, task_t&);
@@ -260,8 +262,7 @@ private:
         const std::function<void(uint64_t, const uint8_t*, size_t)>& sink);
     // False when a part of it is not in the copy
     bool dump_mem_to_file(uint64_t cr3, addr_t str, int idx, uint64_t offset, size_t size);
-    uint64_t make_task_id(vmi_pid_t pid, handle_t handle);
-    uint64_t make_task_id(task_t&);
+    task_t* get_task(vmi_instance_t, drakvuf_trap_info_t*, handle_t handle, task_t::task_reason reason);
     task_t* add_task(drakvuf_trap_info_t*, handle_t handle, const std::string& filename, task_t::task_reason reason, addr_t file_obj);
     void finish_open_task(task_t&);
     void finish_oldest(drakvuf_trap_info_t*);
@@ -280,7 +281,7 @@ private:
 
     task_t* find_returning_task(drakvuf_trap_info_t*);
     bool is_task_busy(drakvuf_trap_info_t*, task_t*, const char* action);
-    void defer_write(vmi_instance_t, drakvuf_trap_info_t*, task_t&, handle_t);
+    void defer_write(vmi_instance_t, drakvuf_trap_info_t*, task_t&);
     void apply_deferred_writes(drakvuf_trap_info_t*, task_t&);
     void finish_deferred_close(drakvuf_trap_info_t*, task_t&);
     void hook_write_return(drakvuf_trap_info_t*, task_t&, uint64_t str, uint64_t len, uint64_t byteoffset);

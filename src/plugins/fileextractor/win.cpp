@@ -124,6 +124,8 @@ using std::ostringstream;
 using std::string;
 using namespace fileextractor_ns;
 
+static constexpr const char* UNKNOWN_NAME = "<UNKNOWN>";
+
 static constexpr const char* WRITE_LOST =
     "A write is past the extraction cap or could not be stored; the copy is incomplete";
 
@@ -229,23 +231,19 @@ event_response_t win_fileextractor::createfile_ret_cb(drakvuf_t,
 
     if (handle && is_handle_valid(handle))
     {
-        auto id = make_task_id(info->attached_proc_data.pid, handle);
-        if (tasks.find(id) == tasks.end())
+        // The file was opened just now, so a task of this file object is of one that is gone
+        if (auto old = tasks.find(get_file_object(info, handle)); old != tasks.end())
         {
-            auto reason = params_copy.del ?
-                task_t::task_reason::del : task_t::task_reason::write;
-            addr_t file = 0;
-            auto filename = get_file_name(vmi, info, handle, &file, nullptr);
-
-            if (exclude.match(filename))
-            {
-                print_extraction_exclusion(info, filename);
+            if (is_task_busy(info, old->second.get(), "Skip NtCreateFile"))
                 return VMI_EVENT_RESPONSE_NONE;
-            }
-
-            if (auto task = add_task(info, handle, filename, reason, file))
-                task->append = params_copy.append;
+            finish_open_task(*old->second);
+            remove_task(info, *old->second, nullptr, false);
         }
+
+        auto reason = params_copy.del ?
+            task_t::task_reason::del : task_t::task_reason::write;
+        if (auto task = get_task(vmi, info, handle, reason))
+            task->append = params_copy.append;
     }
 
     return VMI_EVENT_RESPONSE_NONE;
@@ -423,7 +421,7 @@ event_response_t win_fileextractor::writefile_cb(drakvuf_t,
             task->first_len = len;
             task->first_str = str;
             task->write_offset_addr = offset;
-            get_file_object_currentbyteoffset(vmi, info, handle, &task->currentbyteoffset);
+            get_file_object_currentbyteoffset(vmi, info, task->file_obj, &task->currentbyteoffset);
             if (task->write_offset_addr)
                 get_write_offset(vmi, info, task->write_offset_addr, &task->write_offset);
         }
@@ -483,7 +481,7 @@ event_response_t win_fileextractor::writefile_cb(drakvuf_t,
         task->write_offset_addr = offset;
         if (task->write_offset_addr)
             get_write_offset(vmi, info, task->write_offset_addr, &task->write_offset);
-        get_file_object_currentbyteoffset(vmi, info, handle, &task->currentbyteoffset);
+        get_file_object_currentbyteoffset(vmi, info, task->file_obj, &task->currentbyteoffset);
         writefile_cb_impl(drakvuf, info, *task, str, len);
     }
 
@@ -530,8 +528,8 @@ void win_fileextractor::hook_write_return(drakvuf_trap_info_t* info,
     params->str = str;
     params->idx = task.idx;
     params->byteoffset = byteoffset;
-    params->task_id = make_task_id(task);
     params->file_obj = task.file_obj;
+    params->task_number = task.number;
 
     follow_to_return(info, writefile_ret_hooks, std::move(hook));
 }
@@ -541,7 +539,7 @@ void win_fileextractor::hook_write_return(drakvuf_trap_info_t* info,
 // applied over the copy once the extraction is done (apply_deferred_writes()). Its offset
 // is computed here: the task's offset fields belong to the write that started the extraction.
 void win_fileextractor::defer_write(vmi_instance_t vmi, drakvuf_trap_info_t* info,
-    task_t& task, handle_t handle)
+    task_t& task)
 {
     addr_t str = drakvuf_get_function_argument(drakvuf, info, 6);
     uint32_t len = drakvuf_get_function_argument(drakvuf, info, 7);
@@ -551,7 +549,7 @@ void win_fileextractor::defer_write(vmi_instance_t vmi, drakvuf_trap_info_t* inf
     uint64_t currentbyteoffset = 0;
     if (write_offset_addr)
         get_write_offset(vmi, info, write_offset_addr, &write_offset);
-    get_file_object_currentbyteoffset(vmi, info, handle, &currentbyteoffset);
+    get_file_object_currentbyteoffset(vmi, info, task.file_obj, &currentbyteoffset);
 
     hook_write_return(info, task, str, len,
         get_write_byteoffset(task.append, write_offset_addr, write_offset, currentbyteoffset));
@@ -621,9 +619,9 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
     int idx = params_copy.idx;
 
     // The task may have started or finished an extraction since the call
-    auto task_it = tasks.find(params_copy.task_id);
+    auto task_it = tasks.find(params_copy.file_obj);
     task_t* task = nullptr;
-    if (task_it != tasks.end() && task_it->second->file_obj == params_copy.file_obj)
+    if (task_it != tasks.end() && task_it->second->number == params_copy.task_number)
         task = task_it->second.get();
 
     if (task && task->injection_in_flight())
@@ -683,22 +681,7 @@ event_response_t win_fileextractor::createsection_cb(drakvuf_t,
 
     if ( is_handle_valid(handle) &&
         (0x2 & access_mask) ) // SECTION_MAP_WRITE
-    {
-        auto id = make_task_id(info->attached_proc_data.pid, handle);
-        if (tasks.find(id) == tasks.end())
-        {
-            addr_t file = 0;
-            auto filename = get_file_name(vmi, info, handle, &file, nullptr);
-
-            if (exclude.match(filename))
-            {
-                print_extraction_exclusion(info, filename);
-                return VMI_EVENT_RESPONSE_NONE;
-            }
-
-            add_task(info, handle, filename, task_t::task_reason::write, file);
-        }
-    }
+        get_task(vmi, info, handle, task_t::task_reason::write);
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -870,7 +853,7 @@ win_fileextractor::error win_fileextractor::dispatch_queryvolumeinfo(
         if (FILE_DEVICE_DISK != dev_info.device_type)
             return stop_on_device_type(info, task, dev_info.device_type);
 
-        if (!inject_queryinfo(info, vmi, task))
+        if (!is_handle_of(info, task) || !inject_queryinfo(info, vmi, task))
             return error::error;
     }
 
@@ -948,7 +931,7 @@ win_fileextractor::error win_fileextractor::dispatch_queryinfo(
             return error::error;
         }
 
-        if (!inject_createsection(info, vmi, task))
+        if (!is_handle_of(info, task) || !inject_createsection(info, vmi, task))
             return error::error;
     }
 
@@ -1400,20 +1383,34 @@ void win_fileextractor::check_stack_marker(
     }
 }
 
+// The file object a handle is open on now, 0 when there is none
+addr_t win_fileextractor::get_file_object(drakvuf_trap_info_t* info, handle_t handle)
+{
+    addr_t obj = drakvuf_get_obj_by_handle(drakvuf,
+            info->attached_proc_data.base_addr,
+            handle);
+    return obj ? obj + this->offsets[OBJECT_HEADER_BODY] : 0;
+}
+
+// The handle an extraction goes through is the guest's: another thread can close it meanwhile, and
+// then its number is another file's
+bool win_fileextractor::is_handle_of(drakvuf_trap_info_t* info, const task_t& task)
+{
+    if (get_file_object(info, task.handle) == task.file_obj)
+        return true;
+
+    print_extraction_failure(info, task.filename, "The handle was closed while the file was read; the file is not extracted");
+    return false;
+}
+
 bool win_fileextractor::get_file_object_handle_count(drakvuf_trap_info_t* info,
-    handle_t handle,
+    addr_t file,
     uint64_t* handle_count)
 {
     if (!handle_count)
         return false;
 
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf,
-            info->attached_proc_data.base_addr,
-            handle);
-    if (!obj)
-        return false; // Break operatioin to not crash VM
-
-    addr_t handles = obj + this->offsets[OBJECT_HEADER_HANDLE_COUNT];
+    addr_t handles = file - this->offsets[OBJECT_HEADER_BODY] + this->offsets[OBJECT_HEADER_HANDLE_COUNT];
 
     ACCESS_CONTEXT(ctx);
     ctx.translate_mechanism = VMI_TM_PROCESS_DTB;
@@ -1490,7 +1487,7 @@ std::string win_fileextractor::get_file_name(vmi_instance_t vmi,
     addr_t* out_file,
     addr_t* out_filetype)
 {
-    std::string unknown{"<UNKNOWN>"};
+    std::string unknown{UNKNOWN_NAME};
     addr_t obj = drakvuf_get_obj_by_handle(drakvuf,
             info->attached_proc_data.base_addr,
             handle);
@@ -1531,15 +1528,9 @@ std::string win_fileextractor::get_file_name(vmi_instance_t vmi,
 
 bool win_fileextractor::get_file_object_currentbyteoffset(vmi_instance_t vmi,
     drakvuf_trap_info_t* info,
-    handle_t handle,
+    addr_t file,
     uint64_t* currentbyteoffset)
 {
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf,
-            info->attached_proc_data.base_addr,
-            handle);
-    if (!obj)
-        return false; // Break operatioin to not crash VM
-    addr_t file = obj + this->offsets[OBJECT_HEADER_BODY];
     addr_t fileflags = file + this->offsets[FILE_OBJECT_CURRENTBYTEOFFSET];
 
     ACCESS_CONTEXT(ctx);
@@ -1952,18 +1943,56 @@ void win_fileextractor::read_mem_chunks(uint64_t cr3, addr_t str, uint64_t offse
     return;
 }
 
-uint64_t win_fileextractor::make_task_id(vmi_pid_t pid, handle_t handle)
+// The task of the file that a handle is open on. A handle's number does not say which file: it is
+// given to another one once it is closed, and a file can have several. So a task is known by the
+// file object, whose memory is another file's in the end too, and then the name is not the same.
+// Where there is none it is made for `reason`, unless that is `invalid`.
+task_t* win_fileextractor::get_task(vmi_instance_t vmi, drakvuf_trap_info_t* info,
+    handle_t handle, task_t::task_reason reason)
 {
-    uint64_t u64_pid = pid;
-    uint64_t u64_handle = handle;
-    return (u64_pid << 32) | u64_handle;
-}
+    addr_t file = 0;
+    const auto filename = get_file_name(vmi, info, handle, &file, nullptr);
+    if (!file)
+    {
+        PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] "
+            "Skip on fail to get OBJECT_HEADER_BODY\n"
+            , info->event_uid
+            , info->attached_proc_data.pid, info->attached_proc_data.tid
+        );
+        return nullptr;
+    }
 
-// The id the task was created under. target.ret_pid is the same process, but only
-// set once an extraction starts, and a task removed before that stayed in the map.
-uint64_t win_fileextractor::make_task_id(task_t& task)
-{
-    return make_task_id(task.pid, task.handle);
+    if (auto it = tasks.find(file); it != tasks.end())
+    {
+        task_t& task = *it->second;
+        if (task.filename == filename || filename == UNKNOWN_NAME || task.filename == UNKNOWN_NAME)
+        {
+            // What is injected runs in this thread, whose process may have it under another number
+            if (!task.injection_in_flight())
+                task.handle = handle;
+            return &task;
+        }
+
+        if (task.injection_in_flight())
+        {
+            if (reason != task_t::task_reason::invalid)
+                print_extraction_failure(info, filename, "The file before it is still being read; the file is not extracted");
+            return nullptr;
+        }
+        finish_open_task(task);
+        remove_task(info, task, nullptr, false);
+    }
+
+    if (reason == task_t::task_reason::invalid)
+        return nullptr;
+
+    if (exclude.match(filename))
+    {
+        print_extraction_exclusion(info, filename);
+        return nullptr;
+    }
+
+    return add_task(info, handle, filename, reason, file);
 }
 
 // Follows a file from now on. Nothing when there is no room for it, which is said.
@@ -1986,7 +2015,7 @@ task_t* win_fileextractor::add_task(drakvuf_trap_info_t* info, handle_t handle, 
     }
 
     followed.add(task->name_bytes());
-    auto& added = tasks[make_task_id(*task)];
+    auto& added = tasks[file_obj];
     added = std::move(task);
     return added.get();
 }
@@ -2042,7 +2071,8 @@ event_response_t win_fileextractor::delete_process_cb(drakvuf_t, drakvuf_trap_in
     for (auto it = tasks.begin(); it != tasks.end();)
     {
         task_t& task = *(it++)->second;
-        if (task.pid != static_cast<uint64_t>(pid))
+        const bool in_its_thread = task.injection_in_flight() && task.target.ret_pid == pid;
+        if (task.pid != static_cast<uint64_t>(pid) && !in_its_thread)
             continue;
 
         // Its thread is gone, and with it the call it was in
@@ -2089,7 +2119,7 @@ void win_fileextractor::remove_task(drakvuf_trap_info_t* info, task_t& task,
 
     task.forget_deferred(this->deferred_total);
     followed.remove(task.name_bytes());
-    tasks.erase(make_task_id(task));
+    tasks.erase(task.file_obj);
 }
 
 void win_fileextractor::read_vm(vmi_instance_t vmi,
@@ -2174,21 +2204,24 @@ task_t* win_fileextractor::close_cb_get_task(drakvuf_trap_info_t* info)
     if (!task && !is_stopping())
     {
         auto handle = drakvuf_get_function_argument(drakvuf, info, 1);
-        /* If there are more then one open handle to the file. So do nothing. */
-        uint64_t handle_count = 1;
-        if (get_file_object_handle_count(info, handle, &handle_count) &&
-            handle_count > 1)
-            return VMI_EVENT_RESPONSE_NONE;
-        auto id = make_task_id(info->attached_proc_data.pid, handle);
-        auto task_it = tasks.find(id);
+        if (tasks.empty() || !is_handle_valid(handle))
+            return nullptr;
 
         /* The system closes handle to untracked resource. So do nothing. */
-        if ( tasks.end() == task_it)
-        {
+        const addr_t file = get_file_object(info, handle);
+        if (tasks.find(file) == tasks.end())
             return nullptr;
-        }
 
-        task = task_it->second.get();
+        /* If there are more then one open handle to the file. So do nothing. */
+        uint64_t handle_count = 1;
+        if (get_file_object_handle_count(info, file, &handle_count) &&
+            handle_count > 1)
+            return nullptr;
+
+        vmi_lock_guard vmi(drakvuf);
+        task = get_task(vmi, info, handle, task_t::task_reason::invalid);
+        if (!task)
+            return nullptr;
         if (is_task_busy(info, task, "Defer close"))
         {
             task->close_deferred = true;
@@ -2242,6 +2275,7 @@ void win_fileextractor::close_cb_handle_unextracted(drakvuf_trap_info_t* info,
                 , info->attached_proc_data.pid, info->attached_proc_data.tid
                 , task->target.ret_pid, (int)task->stage()
             );
+            remove_task(info, *task, nullptr, false);
             return;
         }
 
@@ -2308,33 +2342,6 @@ void win_fileextractor::close_cb_handle_unextracted(drakvuf_trap_info_t* info,
 void win_fileextractor::close_cb_handle_extracted(drakvuf_trap_info_t* info,
     task_t* task)
 {
-    // close task
-    auto handle = drakvuf_get_function_argument(drakvuf, info, 1);
-    if (handle != task->handle)
-    {
-        PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] "
-            "Skip on input handle %#lx not equal task handle %#lx\n"
-            , info->event_uid
-            , info->attached_proc_data.pid, info->attached_proc_data.tid
-            , handle, task->handle
-        );
-        return;
-    }
-
-    /* If there are more then one open handle to the file. So do nothing. */
-    uint64_t handle_count = 1;
-    if (get_file_object_handle_count(info, task->handle, &handle_count) &&
-        handle_count > 1)
-    {
-        PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] "
-            "Skip on handle count %lu\n"
-            , info->event_uid
-            , info->attached_proc_data.pid, info->attached_proc_data.tid
-            , handle_count
-        );
-        return;
-    }
-
     if (task->error)
     {
         PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] [%d:%d]"
@@ -2392,22 +2399,7 @@ task_t* win_fileextractor::get_task_for_delete(vmi_instance_t vmi,
     if (!delete_requested)
         return nullptr;
 
-    auto id = make_task_id(info->attached_proc_data.pid, handle);
-    if (tasks.find(id) == tasks.end())
-    {
-        addr_t file = 0;
-        auto filename = get_file_name(vmi, info, handle, &file, nullptr);
-
-        if (exclude.match(filename))
-        {
-            print_extraction_exclusion(info, filename);
-            return nullptr;
-        }
-
-        return add_task(info, handle, filename, task_t::task_reason::del, file);
-    }
-
-    return tasks.find(id)->second.get();
+    return get_task(vmi, info, handle, task_t::task_reason::del);
 }
 
 task_t* win_fileextractor::get_task_for_eof(vmi_instance_t vmi,
@@ -2425,24 +2417,8 @@ task_t* win_fileextractor::get_task_for_eof(vmi_instance_t vmi,
     if ( VMI_SUCCESS != vmi_read_64(vmi, &ctx, &eof) )
         return nullptr;
 
-    auto id = make_task_id(info->attached_proc_data.pid, handle);
-    if (tasks.find(id) == tasks.end())
-    {
-        addr_t file = 0;
-        auto filename = get_file_name(vmi, info, handle, &file, nullptr);
-
-        if (exclude.match(filename))
-        {
-            print_extraction_exclusion(info, filename);
-            return nullptr;
-        }
-
-        if (!add_task(info, handle, filename, task_t::task_reason::write, file))
-            return nullptr;
-    }
-
-    task_t* task = tasks.find(id)->second.get();
-    if (is_task_busy(info, task, "Skip NtSetInformationFile"))
+    task_t* task = get_task(vmi, info, handle, task_t::task_reason::write);
+    if (!task || is_task_busy(info, task, "Skip NtSetInformationFile"))
         return nullptr;
 
     task->new_eof = eof;
@@ -2520,38 +2496,13 @@ task_t* win_fileextractor::writefile_cb_get_task(drakvuf_trap_info_t* info)
             return nullptr;
         }
 
-        auto id = make_task_id(info->attached_proc_data.pid, handle);
-        // check that tasks not exist - first NtWriteFile call
-        // else just get required task from map. Second the following NtWriteFile calls
-        if (tasks.find(id) == tasks.end())
-        {
-            addr_t file = 0;
-            auto filename = get_file_name(vmi, info, handle, &file, nullptr);
-
-            if (!file)
-            {
-                PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] "
-                    "Skip on fail to get OBJECT_HEADER_BODY\n"
-                    , info->event_uid
-                    , info->attached_proc_data.pid, info->attached_proc_data.tid
-                );
-                return nullptr;
-            }
-
-            if (exclude.match(filename))
-            {
-                print_extraction_exclusion(info, filename);
-                return nullptr;
-            }
-
-            // create new task
-            if (!add_task(info, handle, filename, task_t::task_reason::write, file))
-                return nullptr;
-        }
-        task = tasks.find(id)->second.get();
+        // The first NtWriteFile call makes the task, the following ones find it
+        task = get_task(vmi, info, handle, task_t::task_reason::write);
+        if (!task)
+            return nullptr;
         if (is_task_busy(info, task, "Defer NtWriteFile"))
         {
-            defer_write(vmi, info, *task, handle);
+            defer_write(vmi, info, *task);
             return nullptr;
         }
     }
