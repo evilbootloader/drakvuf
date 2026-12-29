@@ -103,4 +103,16 @@ static inline socket_address read_address(const uint8_t* address, size_t len, in
     return out;
 }
 
+/*
+ * Whether the address of a message is its other end although the socket has a
+ * peer. It is for the sockets that send each message by itself (udp_sendmsg,
+ * raw_sendmsg, unix_dgram_sendmsg), and one that arrived before the connect()
+ * is from whoever its address says. A stream has the one peer; a Unix
+ * SOCK_SEQPACKET socket drops the address (unix_seqpacket_sendmsg).
+ */
+static inline bool address_overrides_peer(int socket_family, int socket_type)
+{
+    return socket_type == SOCK_DGRAM || socket_type == SOCK_RAW || (socket_type == SOCK_SEQPACKET && socket_family != AF_LOCAL);
+}
+
 #endif

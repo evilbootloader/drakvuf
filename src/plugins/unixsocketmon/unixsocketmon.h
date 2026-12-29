@@ -137,7 +137,7 @@ struct socket_endpoints
     uint16_t type = 0;              // SOCK_DGRAM..., 0 unknown
     bool inet = false;
     bool unix_socket = false;
-    int connected = -1;             // -1 unknown, else whether the socket has a peer
+    int connected = -1;             // -1 unknown, else whether the remote end is the peer the socket is connected to
 
     using value_t = std::variant<fmt::Nval<int>, fmt::Estr<std::string>>;
     std::vector<std::pair<std::string, value_t>> keyvals() const;
@@ -231,6 +231,8 @@ public:
     socket_endpoints read_endpoints_sk(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sk, uint32_t family);
     // A struct sockaddr given to a call on a socket of this family, as the remote end
     void read_sockaddr(vmi_instance_t vmi, access_context_t* ctx, addr_t addr, uint32_t len, uint32_t family, address_use use, socket_endpoints& ep);
+    // The address of one message, as the remote end where it is that
+    void read_message_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t msghdr, uint32_t family, address_use use, socket_endpoints& ep);
     // The path a Unix socket is bound to
     std::string read_unix_path(vmi_instance_t vmi, access_context_t* ctx, addr_t unix_sock);
 };

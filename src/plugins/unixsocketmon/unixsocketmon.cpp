@@ -104,6 +104,7 @@
 
 #include <libdrakvuf/libdrakvuf.h>
 #include <libvmi/libvmi.h>
+#include <tuple>
 
 #include "unixsocketmon.h"
 #include "private.h"
@@ -354,6 +355,38 @@ void unixsocketmon::read_sockaddr(vmi_instance_t vmi, access_context_t* ctx, add
     ep.remote_family = address.unread_family;
 }
 
+/*
+ * The address of one message: the destination a sendto() names, the sender a
+ * recvfrom() learns. It is the message's other end on an unconnected socket,
+ * and on most that are connected (address_overrides_peer); `Connected` is then
+ * 0, since the other end is not the peer the socket is connected to.
+ */
+void unixsocketmon::read_message_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t msghdr, uint32_t family, address_use use, socket_endpoints& ep)
+{
+    if (!(ep.inet || ep.unix_socket) || !this->have_msg_name || !msghdr)
+        return;
+    if (ep.connected == 1 && !address_overrides_peer(family, ep.type))
+        return;
+
+    auto vmi = vmi_lock_guard(drakvuf);
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3
+    );
+    addr_t name = 0;
+    uint32_t namelen = 0;
+    ctx.addr = msghdr + this->msghdr_msg_name;
+    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &name) || !name)
+        return;
+    ctx.addr = msghdr + this->msghdr_msg_namelen;
+    if (VMI_FAILURE == vmi_read_32(vmi, &ctx, &namelen) || !namelen)
+        return;
+    const auto peer = std::make_tuple(ep.remote_ip, ep.remote_port, ep.remote_path);
+    read_sockaddr(vmi, &ctx, name, namelen, family, use, ep);
+    if (ep.connected == 1 && peer != std::make_tuple(ep.remote_ip, ep.remote_port, ep.remote_path))
+        ep.connected = 0;
+}
+
 socket_endpoints unixsocketmon::read_endpoints(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t socket, uint32_t family)
 {
     addr_t sk = 0;
@@ -449,25 +482,7 @@ event_response_t unixsocketmon::sock_send_msg_cb(drakvuf_t drakvuf, drakvuf_trap
 
     addr_t sock = drakvuf_get_function_argument(drakvuf, info, 1);
     socket_endpoints ep = read_endpoints(drakvuf, info, sock, family_type);
-    // An unconnected socket names its destination per message (sendto)
-    if ((ep.inet || ep.unix_socket) && ep.connected != 1 && this->have_msg_name)
-    {
-        addr_t msghdr = drakvuf_get_function_argument(drakvuf, info, 2);
-        auto vmi = vmi_lock_guard(drakvuf);
-        ACCESS_CONTEXT(ctx,
-            .translate_mechanism = VMI_TM_PROCESS_DTB,
-            .dtb = info->regs->cr3
-        );
-        addr_t name = 0;
-        uint32_t namelen = 0;
-        ctx.addr = msghdr + this->msghdr_msg_name;
-        if (VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &name) && name)
-        {
-            ctx.addr = msghdr + this->msghdr_msg_namelen;
-            if (VMI_SUCCESS == vmi_read_32(vmi, &ctx, &namelen) && namelen)
-                read_sockaddr(vmi, &ctx, name, namelen, family_type, address_use::send, ep);
-        }
-    }
+    read_message_name(drakvuf, info, drakvuf_get_function_argument(drakvuf, info, 2), family_type, address_use::send, ep);
 
     print_message(drakvuf, info, family_type, ep, size, message);
     return VMI_EVENT_RESPONSE_NONE;
@@ -716,24 +731,7 @@ event_response_t unixsocketmon::recvmsg_ret_cb(drakvuf_t drakvuf, drakvuf_trap_i
     if (received > 0)
     {
         socket_endpoints ep = params->ep;
-        // An unconnected socket learns the sender per message (recvfrom)
-        if ((ep.inet || ep.unix_socket) && ep.connected != 1 && this->have_msg_name && params->msghdr)
-        {
-            auto vmi = vmi_lock_guard(drakvuf);
-            ACCESS_CONTEXT(ctx,
-                .translate_mechanism = VMI_TM_PROCESS_DTB,
-                .dtb = info->regs->cr3
-            );
-            addr_t name = 0;
-            uint32_t namelen = 0;
-            ctx.addr = params->msghdr + this->msghdr_msg_name;
-            if (VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &name) && name)
-            {
-                ctx.addr = params->msghdr + this->msghdr_msg_namelen;
-                if (VMI_SUCCESS == vmi_read_32(vmi, &ctx, &namelen) && namelen)
-                    read_sockaddr(vmi, &ctx, name, namelen, params->family, address_use::receive, ep);
-            }
-        }
+        read_message_name(drakvuf, info, params->msghdr, params->family, address_use::receive, ep);
         std::vector<uint8_t> message;
         if (params->iter.valid)
             message = read_message(drakvuf, info, params->iter, std::min<uint64_t>(received, this->print_max_size));
