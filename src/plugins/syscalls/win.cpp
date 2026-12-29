@@ -221,9 +221,9 @@ void win_syscalls::follow_named_call(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
     const std::vector<uint64_t>& args, const syscall_origin& origin)
 {
     // HANDLE* first, OBJECT_ATTRIBUTES* third in all four
-    static const char* const services[] = { "NtCreateMutant", "NtOpenMutant", "NtCreateEvent", "NtOpenEvent" };
+    static const char* const naming[] = { "NtCreateMutant", "NtOpenMutant", "NtCreateEvent", "NtOpenEvent" };
     if (!this->object_body || origin.mode != USER_MODE || this->is_stopping() || !sc || args.size() < 3 || !args[0] || !args[2] ||
-        std::none_of(std::begin(services), std::end(services), [&](const char* service) { return !strcmp(sc->name, service); }))
+        std::none_of(std::begin(naming), std::end(naming), [&](const char* service) { return !strcmp(sc->name, service); }))
         return;
 
     // Most events have attributes and no name. A structure that can't be read may have one.
