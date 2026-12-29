@@ -291,7 +291,7 @@ event_response_t win_procdump2::delay_execution_cb(drakvuf_t,
  */
 event_response_t win_procdump2::deliver_apc_cb(drakvuf_t, drakvuf_trap_info_t* info)
 {
-    std::string proc_name{info->attached_proc_data.name};
+    std::string proc_name{info->attached_proc_data.name ?: ""};
     if (proc_name.find("lsass")    != std::string::npos ||
         proc_name.find("csrss")    != std::string::npos ||
         proc_name.find("conhost")  != std::string::npos ||
@@ -1157,7 +1157,7 @@ bool win_procdump2::dispatch_new_get_target_info(drakvuf_trap_info_t* info,
         is_hosted = false;
         ends = true;
         target_process_base = info->attached_proc_data.base_addr;
-        target_process_name = std::string(info->attached_proc_data.name);
+        target_process_name = std::string(info->attached_proc_data.name ?: "");
         target_process_pid = info->attached_proc_data.pid;
     }
     else
@@ -2049,7 +2049,7 @@ void win_procdump2::save_file_metadata(std::shared_ptr<win_procdump2_ctx> ctx,
     json_object_object_add(jobj, "DumpSize", json_object_new_string_fmt("0x%" PRIx64, ctx->size));
     json_object_object_add(jobj, "PID", json_object_new_int(proc_data->pid));
     json_object_object_add(jobj, "PPID", json_object_new_int(proc_data->ppid));
-    json_object_object_add(jobj, "ProcessName", json_object_new_string(proc_data->name));
+    json_object_object_add(jobj, "ProcessName", json_object_new_string(proc_data->name ?: ""));
     json_object_object_add(jobj, "TargetPID", json_object_new_int(ctx->target_process_pid));
     json_object_object_add(jobj, "TargetName", json_object_new_string(ctx->target_process_name.data()));
     json_object_object_add(jobj, "Compression", json_object_new_string(dump_compression_name(dump_compression)));

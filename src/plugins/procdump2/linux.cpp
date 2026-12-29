@@ -734,7 +734,8 @@ void linux_procdump::dump_process(drakvuf_t drakvuf, std::shared_ptr<linux_procd
         PRINT_DEBUG("[PROCDUMP] Failed to get data of process 0x%" PRIx64 "\n", task->process_base);
         return;
     }
-    if (!task->name.empty())
+    // A kernel driver can take the name away: what is written of the process below needs one
+    if (!task->name.empty() || !task->process_data.name)
     {
         g_free(const_cast<char*>(task->process_data.name));
         task->process_data.name = g_strdup(task->name.c_str());

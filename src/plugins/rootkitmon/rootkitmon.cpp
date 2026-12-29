@@ -442,6 +442,13 @@ bool rootkitmon::enumerate_cores(vmi_instance_t vmi)
     return true;
 }
 
+// A kernel driver can take a module's path away, so it is not always there: its name is
+static const char* module_name(const module_info_t* module_info)
+{
+    auto name = module_info->full_name ?: module_info->base_name;
+    return name && name->contents ? (const char*)name->contents : "";
+}
+
 static sha256_checksum_t hash_sections(vmi_instance_t vmi, const std::vector<std::pair<addr_t, size_t>>& sections)
 {
     sha256_checksum_t driver_hash{ 0 };
@@ -477,7 +484,7 @@ static bool driver_visitor(drakvuf_t drakvuf, const module_info_t* module_info, 
     // Checksum every section and save it into `driver_sections_checksums`
     auto sections = get_pe_sections(header, module_info->base_addr);
     auto driver_hash = hash_sections(vmi, sections);
-    plugin->driver_sections_checksums[module_info->base_addr] = { driver_hash, (const char*)module_info->full_name->contents, std::move(sections) };
+    plugin->driver_sections_checksums[module_info->base_addr] = { driver_hash, module_name(module_info), std::move(sections) };
     return true;
 }
 
@@ -490,7 +497,7 @@ static std::string get_driver_name_by_addr(drakvuf_t drakvuf, addr_t addr)
         auto pass_context = reinterpret_cast<std::pair<std::string, addr_t>*>(ctx);
         if (pass_context->second >= info->base_addr && pass_context->second < info->base_addr + info->size)
         {
-            pass_context->first.assign((const char*)info->full_name->contents);
+            pass_context->first.assign(module_name(info));
             *stop = true;
         }
         return true;
