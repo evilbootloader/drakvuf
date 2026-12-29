@@ -572,10 +572,11 @@ bool win_procdump2::dispatch_new(drakvuf_trap_info_t* info)
     std::string target_process_name;
     vmi_pid_t target_process_pid = 0;
     bool is_hosted = false;
+    bool ends = false;
     bool new_task = false;
 
     if (!dispatch_new_get_target_info(info, target_process_base,
-            target_process_name, target_process_pid, is_hosted))
+            target_process_name, target_process_pid, is_hosted, ends))
         return false;
 
     std::shared_ptr<win_procdump2_ctx> ctx;
@@ -609,6 +610,7 @@ bool win_procdump2::dispatch_new(drakvuf_trap_info_t* info)
             target_process_name.data()
         );
     }
+    ctx->target_ends |= ends;
 
     dispatch_new_do_suspend(info, ctx, target_process_base, is_hosted, new_task);
 
@@ -1143,14 +1145,21 @@ bool win_procdump2::dispatch_pending_suspend(drakvuf_trap_info_t* info,
 
 bool win_procdump2::dispatch_new_get_target_info(drakvuf_trap_info_t* info,
     addr_t& target_process_base, std::string& target_process_name,
-    vmi_pid_t& target_process_pid, bool& is_hosted)
+    vmi_pid_t& target_process_pid, bool& is_hosted, bool& ends)
 {
     uint64_t handle = drakvuf_get_function_argument(drakvuf, info, 1);
     bool is32bit = (drakvuf_get_page_mode(drakvuf) != VMI_PM_IA32E);
 
-    if (0 == handle || (!is32bit && (0xffffffffffffffff == handle)) || (is32bit && (0xffffffff == handle)))
+    /* Ends the other threads of the caller only. kernel32!ExitProcess calls
+     * with it first and then with -1, any other program can go on.
+     */
+    if (0 == handle)
+        return false;
+
+    if ((!is32bit && (0xffffffffffffffff == handle)) || (is32bit && (0xffffffff == handle)))
     {
         is_hosted = false;
+        ends = true;
         target_process_base = info->attached_proc_data.base_addr;
         target_process_name = std::string(info->attached_proc_data.name);
         target_process_pid = info->attached_proc_data.pid;
@@ -1185,10 +1194,6 @@ bool win_procdump2::dispatch_new_get_target_info(drakvuf_trap_info_t* info,
      * On first NtTerminateProcess we add target process into the list.
      * On job termination the target process would NtTerminateProcess(-1).
      *
-     * And kernel32!ExitProcess calls NtTerminateProcess twice with handle 0
-     * and -1. Thus we should avoid to dumping process's memory on
-     * second call.
-     *
      * If this true:
      * - Don't create new task.
      * - Return VMI_EVENT_RESPONSE_NONE.
@@ -1204,6 +1209,19 @@ bool win_procdump2::dispatch_new_get_target_info(drakvuf_trap_info_t* info,
             target_process_pid, target_process_name.data()
         );
         return false;
+    }
+    if (!ends)
+    {
+        const auto key = key_of(target_process_base);
+        const auto times = this->finished.times(target_process_pid, key);
+        if (times == MAX_DUMPS_OF_ONE)
+        {
+            print_dump_failure(target_process_base, target_process_pid, "The process was not ended by the calls it was dumped at: the next ones are not waited for");
+            // Counted, or it would be said at each of them
+            this->finished.add(target_process_pid, key, false);
+        }
+        if (times >= MAX_DUMPS_OF_ONE)
+            return false;
     }
 
     if (exclude.match(target_process_name))
@@ -1660,7 +1678,7 @@ void win_procdump2::finish_task(drakvuf_trap_info_t* info,
     else
         print_dump_failure(ctx->target_process_base(), ctx->target_process_pid, "The file of the dump could not be created");
 
-    this->finished.add(ctx->target_process_pid, ctx->target_process_key);
+    this->finished.add(ctx->target_process_pid, ctx->target_process_key, ctx->target_ends);
     if (ctx->pool)
         pools->free(ctx->pool);
     this->active.erase(ctx->target_process_pid);
@@ -1774,7 +1792,18 @@ std::shared_ptr<procdump2_ns::win_procdump2_ctx> win_procdump2::get_active_task(
 
 bool win_procdump2::is_handled_process(vmi_pid_t pid, addr_t process_base)
 {
-    return this->finished.has(pid, key_of(process_base));
+    const auto key = key_of(process_base);
+    return this->finished.ends(pid, key) || (this->finished.has(pid, key) && has_ended(process_base));
+}
+
+// Asked of a process that has a dump: one that can't be read gets no second one
+bool win_procdump2::has_ended(addr_t process_base)
+{
+    uint64_t exit_time = 0;
+    vmi_lock_guard vmi(drakvuf);
+    return !this->exit_time_offset ||
+        VMI_SUCCESS != vmi_read_64_va(vmi, process_base + this->exit_time_offset, 0, &exit_time) ||
+        exit_time;
 }
 
 process_key win_procdump2::key_of(addr_t process_base)
@@ -2149,6 +2178,8 @@ void win_procdump2::init_symbols(const char* hal_profile_path)
     // Without it a process is told from an earlier one with its PID by its object only
     if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_EPROCESS", "CreateTime", &this->create_time_offset))
         PRINT_DEBUG("[PROCDUMP] No _EPROCESS.CreateTime\n");
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_EPROCESS", "ExitTime", &this->exit_time_offset))
+        PRINT_DEBUG("[PROCDUMP] No _EPROCESS.ExitTime\n");
     // The last member of `nt!_OBJECT_HEADER` is part of `nt!_EPROCESS`. So
     // one should exclude it from `sizeof(struct _OBJECT_HEADER)`.
     this->object_header_size -= quad_size;

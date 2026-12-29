@@ -38,11 +38,16 @@ For some reasons the suspended process could wake up:
 
 #### `NtTerminatedProcess` been evaluated several times
 
-At least two reasons are known:
-* `kernel32!ExitProcess` calls `NtTerminateProcess` two times.
-* Some system event. May be OS job object completion.
+`kernel32!ExitProcess` calls `NtTerminateProcess` two times. The first call has
+the handle 0 and ends the other threads only, so no task is created for it: the
+process is dumped at the second one, with the handle -1, or at the end of the
+trace if it never comes to that.
 
-In both cases return from `NtTerminateProcess` is injected.
+A call with the handle -1 is the last thing a process does. Any other handle may
+lack `PROCESS_TERMINATE`: such a process is dumped at up to three calls, and once
+more when it ends itself or the trace ends, unless it has ended by then
+(`_EPROCESS.ExitTime`). From the fourth call on a `procdump_fail` record says that
+it was not waited for.
 
 ### `KiDeliverApc` hook
 

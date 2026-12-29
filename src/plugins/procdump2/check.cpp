@@ -151,6 +151,16 @@ START_TEST(test_process_is_more_than_its_pid)
     ck_assert(!dumped.has(1000, second));
     dumped.add(1000, second);
     ck_assert(dumped.has(1000, second));
+
+    // One that is dumped at a call that may not end it, and then at one that does
+    const process_key third{ first.first, 300 };
+    dumped.add(1000, third, false);
+    dumped.add(1000, third, false);
+    ck_assert_uint_eq(dumped.times(1000, third), 2);
+    ck_assert(!dumped.ends(1000, third));
+    dumped.add(1000, third, true);
+    ck_assert(dumped.ends(1000, third));
+    ck_assert(!dumped.ends(1000, second));
 }
 END_TEST
 

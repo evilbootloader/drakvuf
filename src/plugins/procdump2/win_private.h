@@ -273,6 +273,10 @@ public:
 // until its turn comes, some seconds later: a sample can have a thousand end at once.
 static constexpr size_t MAX_WAITING_DUMPS = 512;
 
+// Dumps of one process on calls that may not end it, before the one when it ends or the trace does.
+// No process of an ordinary trace has two: a handle that lets nobody end the process is rare.
+static constexpr size_t MAX_DUMPS_OF_ONE = 3;
+
 // TODO Rename into "task"
 // TODO Move stage transition logic here
 struct win_procdump2_ctx
@@ -331,6 +335,8 @@ public:
     string    target_process_name;
     vmi_pid_t target_process_pid{0};
     process_key target_process_key{};
+    // The target ends itself by the handle -1, which nothing refuses
+    bool target_ends{false};
     const char* dump_reason;
 
     const uint8_t TARGET_RESUSPEND_COUNT_MAX{3};

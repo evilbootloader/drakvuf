@@ -139,15 +139,11 @@ private:
     std::map<vmi_pid_t, std::shared_ptr<procdump2_ns::win_procdump2_ctx>>  pending;
     std::map<vmi_pid_t, std::shared_ptr<procdump2_ns::win_procdump2_ctx>>  active;
     uint32_t                                             begin_stop_at{0};
-    /* Set of finished tasks.
+    /* Processes that have been dumped.
      *
-     * Prevents process dump on second call of NtTerminateProcess.
-     *
-     * kernel32!ExitProcess calls NtTerminateProcess twice with handle 0
-     * and 0xffffffff. Thus we should avoid to dumping process's memory on
-     * second call.
-     *
-     * // TODO Move this long description into README at the end of development.
+     * Not dumped again are those that have ended, or end with the call they
+     * were dumped at (is_handled_process). The others may do anything yet: the
+     * kernel refuses a call by a handle without PROCESS_TERMINATE.
      */
     procdump2_ns::process_list finished;
     /* Set of used working threads.
@@ -186,6 +182,7 @@ private:
     size_t object_header_size{0};
     std::array<size_t, procdump2_ns::__OFFSET_MAX> offsets{};
     addr_t create_time_offset{0};
+    addr_t exit_time_offset{0};
 
     /* Minidump info */
     // TODO Move to function
@@ -259,7 +256,7 @@ private:
         std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     bool dispatch_new_get_target_info(drakvuf_trap_info_t*,
         addr_t& target_process_base, std::string& target_process_name,
-        vmi_pid_t& target_process_pid, bool& is_hosted);
+        vmi_pid_t& target_process_pid, bool& is_hosted, bool& ends);
     void dispatch_new_do_suspend(drakvuf_trap_info_t*,
         std::shared_ptr<procdump2_ns::win_procdump2_ctx>,
         addr_t target_process_base, bool is_hosted, bool new_task);
@@ -299,6 +296,7 @@ private:
     std::shared_ptr<procdump2_ns::win_procdump2_ctx> get_active_task(drakvuf_trap_info_t*);
     bool is_pending_process(vmi_pid_t);
     bool is_handled_process(vmi_pid_t, addr_t process_base);
+    bool has_ended(addr_t process_base);
     procdump2_ns::process_key key_of(addr_t process_base);
     bool is_host_process(addr_t process);
     bool is_plugin_active();

@@ -122,20 +122,41 @@ using process_key = std::pair<addr_t, uint64_t>;
 class process_list
 {
 public:
-    void add(vmi_pid_t pid, const process_key& key)
+    // Counts how often. `ends`: the process ends now, nothing more is to come of it.
+    void add(vmi_pid_t pid, const process_key& key, bool ends = true)
     {
-        processes[pid] = key;
+        auto& process = processes[pid];
+        if (process.key != key)
+            process = { key };
+        process.times++;
+        process.ends |= ends;
+    }
+
+    size_t times(vmi_pid_t pid, const process_key& key) const
+    {
+        auto it = processes.find(pid);
+        return it != processes.end() && it->second.key == key ? it->second.times : 0;
     }
 
     bool has(vmi_pid_t pid, const process_key& key) const
     {
-        auto it = processes.find(pid);
-        return it != processes.end() && it->second == key;
+        return times(pid, key) != 0;
+    }
+
+    bool ends(vmi_pid_t pid, const process_key& key) const
+    {
+        return has(pid, key) && processes.at(pid).ends;
     }
 
 private:
+    struct entry
+    {
+        process_key key;
+        size_t times{0};
+        bool ends{false};
+    };
     // One for each PID: whoever had it before is gone
-    std::map<vmi_pid_t, process_key> processes;
+    std::map<vmi_pid_t, entry> processes;
 };
 
 } // namespace procdump2_ns
