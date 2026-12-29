@@ -112,11 +112,23 @@
 #include "win.h"
 #include "private.h"
 
+// By the pseudo-handle, or by one that a program opened on itself. Not by 0, with which NtTerminateProcess
+// ends the other threads of the caller: the call that ends the process comes after it.
+static bool is_own_process(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t process_handle)
+{
+    if (process_handle == ~0ULL)
+        return true;
+
+    vmi_pid_t pid = 0;
+    return process_handle && drakvuf_get_pid_from_handle(drakvuf, info, process_handle, &pid)
+        && pid == info->attached_proc_data.pid;
+}
+
 static event_response_t terminate_process_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     uint64_t process_handle = drakvuf_get_function_argument(drakvuf, info, 1);
 
-    if (process_handle != ~0ULL)
+    if (!is_own_process(drakvuf, info, process_handle))
     {
         PRINT_DEBUG("[MEMDUMP] Terminate process handle not pointing to self, ignore %lx\n", process_handle);
         return VMI_EVENT_RESPONSE_NONE;
@@ -192,7 +204,7 @@ static event_response_t free_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvuf_t
     uint64_t process_handle = drakvuf_get_function_argument(drakvuf, info, 1);
     addr_t mem_base_address_ptr = drakvuf_get_function_argument(drakvuf, info, 2);
 
-    if (process_handle != ~0ULL)
+    if (!is_own_process(drakvuf, info, process_handle))
     {
         PRINT_DEBUG("[MEMDUMP] Free process handle not pointing to self, ignore %lx\n", process_handle);
         return VMI_EVENT_RESPONSE_NONE;
@@ -277,7 +289,7 @@ static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvu
     uint64_t process_handle = drakvuf_get_function_argument(drakvuf, info, 1);
     addr_t mem_base_address_ptr = drakvuf_get_function_argument(drakvuf, info, 2);
 
-    if (process_handle != ~0ULL)
+    if (!is_own_process(drakvuf, info, process_handle))
     {
         PRINT_DEBUG("[MEMDUMP] Protect process handle not pointing to self, ignore %lx\n", process_handle);
         return VMI_EVENT_RESPONSE_NONE;
@@ -357,7 +369,7 @@ static event_response_t write_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvuf_
         .addr = buffer_ptr
     );
 
-    vmi_pid_t target_pid;
+    vmi_pid_t target_pid = 0;       // what a handle has that names no process
     addr_t process_addr = 0;
     char* target_name = nullptr;
 
