@@ -896,15 +896,17 @@ bool drakvuf_get_process_data(drakvuf_t drakvuf, addr_t process_base, proc_data_
     return success;
 }
 
-/* What was read ends at the limit, not where the guest's string does: said in the string, since
- * a reader of the trace would take it for all of it. The string is malloc'd. */
-static char* mark_cut(char* str, size_t length)
+/* What was read ends at the limit, or where the guest's memory cannot be read, not where the guest's string
+ * does: said in the string, since a reader of the trace would take it for all of it. The string is malloc'd. */
+#define CUT_NOTE  " [cut by DRAKVUF]"
+#define REST_NOTE " [rest unreadable by DRAKVUF]"
+
+static char* mark_cut(char* str, size_t length, const char* note)
 {
-    static const char note[] = " [cut by DRAKVUF]";
-    char* longer = realloc(str, length + sizeof(note));
+    char* longer = realloc(str, length + strlen(note) + 1);
     if (!longer)
         return str;
-    memcpy(longer + length, note, sizeof(note));
+    strcpy(longer + length, note);
     return longer;
 }
 
@@ -919,11 +921,22 @@ char* drakvuf_read_ascii_str(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
     );
 
     char* ret = vmi_read_str(drakvuf_vmi(drakvuf), &ctx);
+    const size_t length = ret ? strlen(ret) : 0;
+    const char* note = length >= VMI_READ_STR_MAX ? CUT_NOTE : NULL;
+
+    // LibVMI reads page by page and returns what it has when the next one is not there. The kernel gets that
+    // page from the file or the swap when it reads the string itself
+    ctx.addr = addr + length;
+    if (length && !note && !(ctx.addr & VMI_BIT_MASK(0, 11)))
+    {
+        uint8_t next;
+        if (VMI_FAILURE == vmi_read_8(drakvuf_vmi(drakvuf), &ctx, &next) || next)
+            note = REST_NOTE;
+    }
 
     drakvuf_reader_unlock(drakvuf);
 
-    size_t length = ret ? strlen(ret) : 0;
-    return length >= VMI_READ_STR_MAX ? mark_cut(ret, length) : ret;
+    return note ? mark_cut(ret, length, note) : ret;
 }
 
 static unicode_string_t* _drakvuf_read_unicode_common(drakvuf_t drakvuf, const access_context_t* ctx)
@@ -1122,7 +1135,7 @@ static unicode_string_t* _drakvuf_read_wchar_array(drakvuf_t drakvuf, const acce
 
     if ( cut && out->contents )
     {
-        out->contents = (uint8_t*)mark_cut((char*)out->contents, strlen((char*)out->contents));
+        out->contents = (uint8_t*)mark_cut((char*)out->contents, strlen((char*)out->contents), CUT_NOTE);
         out->length = strlen((char*)out->contents);
     }
 

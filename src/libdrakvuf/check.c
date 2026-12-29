@@ -634,6 +634,46 @@ START_TEST(test_strings_of_windows)
 }
 END_TEST
 
+static char* guest_ascii(drakvuf_t drakvuf, addr_t addr)
+{
+    x86_registers_t regs = { 0 };
+    drakvuf_trap_info_t info = { .regs = &regs };
+    return drakvuf_read_ascii_str(drakvuf, &info, addr);
+}
+
+// A string whose end is on a page that is not there says so, and only that one
+START_TEST(test_string_that_goes_on_where_nothing_is_mapped)
+{
+    static const char page[VMI_PS_4KB] = "", next[] = "/passwd";
+    static char first[VMI_PS_4KB];
+    drakvuf_t drakvuf = reader_start();
+
+    memset(first, 'x', sizeof(first));
+    memcpy(first + sizeof(first) - 4, "/etc", 4);
+    guest_map(0x1000, first, sizeof(first));
+    char* str = guest_ascii(drakvuf, 0x1ffc);
+    ck_assert_str_eq(str, "/etc [rest unreadable by DRAKVUF]");
+    g_free(str);
+
+    guest_map(0x2000, next, sizeof(next));
+    str = guest_ascii(drakvuf, 0x1ffc);
+    ck_assert_str_eq(str, "/etc/passwd");
+    g_free(str);
+
+    // The NUL is the first byte of the next page, or nothing is there at all
+    guest_map(0x4000, first, sizeof(first));
+    guest_map(0x5000, page, sizeof(page));
+    str = guest_ascii(drakvuf, 0x4ffc);
+    ck_assert_str_eq(str, "/etc");
+    g_free(str);
+    str = guest_ascii(drakvuf, 0x5000);
+    ck_assert_str_eq(str, "");
+    g_free(str);
+    ck_assert(guest_ascii(drakvuf, 0x9000) == NULL);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 // The length counts the NUL. Read in few pieces, of which none goes beyond the page the string ends on
 START_TEST(test_length_of_a_wide_string)
 {
@@ -681,6 +721,7 @@ int main(void)
     tcase_add_test(tc_core, test_environment_of_a_process);
     tcase_add_test(tc_core, test_strings_of_windows);
     tcase_add_test(tc_core, test_length_of_a_wide_string);
+    tcase_add_test(tc_core, test_string_that_goes_on_where_nothing_is_mapped);
     suite_add_tcase(s, tc_core);
 
     SRunner* sr = srunner_create(s);
