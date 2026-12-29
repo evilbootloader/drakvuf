@@ -512,6 +512,57 @@ START_TEST(test_environment_of_a_process)
 }
 END_TEST
 
+// What Windows takes for a string is any row of 16-bit units
+START_TEST(test_strings_of_windows)
+{
+    static const struct
+    {
+        uint16_t units[8];
+        const char* utf8;
+    } strings[] =
+    {
+        { { 'a', 0x20AC, 0xD83D, 0xDE00, 'b' }, "a\u20AC\U0001F600b" },
+        { { 'a', 0xD800, 'b' }, "a\uFFFDb" },
+        { { 'a', 0xDC00, 0xD800, 'b' }, "a\uFFFD\uFFFDb" },
+        { { 0xD83D, 0xD83D, 0xDE00, 0xD83D }, "\uFFFD\U0001F600\uFFFD" },
+        { { 0xFFFE, 'a', 'b' }, "\xEF\xBF\xBE" "ab" },
+        { { 0xFEFF, 'a', 'b' }, "\uFEFF" "ab" },
+    };
+    drakvuf_t drakvuf = reader_start();
+
+    for (size_t i = 0; i < G_N_ELEMENTS(strings); i++)
+    {
+        ACCESS_CONTEXT(ctx, .addr = 0x1000 * (i + 1));
+        size_t length = 0;
+        guest_map(ctx.addr, strings[i].units, sizeof(strings[i].units));
+        while (strings[i].units[length])
+            length++;
+        unicode_string_t* us = drakvuf_read_wchar_array(drakvuf, &ctx, length);
+        ck_assert(us != NULL);
+        ck_assert_str_eq((char*)us->contents, strings[i].utf8);
+        ck_assert_uint_eq(us->length, strlen(strings[i].utf8));
+        vmi_free_unicode_str(us);
+    }
+
+    // Nothing but halves, as many as are read: every one is three bytes long now
+    static uint16_t halves[VMI_READ_STR_MAX / 2];
+    for (size_t i = 0; i < G_N_ELEMENTS(halves); i++)
+        halves[i] = 0xDC00;
+    guest_map(0x1000000, halves, sizeof(halves));
+    ACCESS_CONTEXT(ctx, .addr = 0x1000000);
+    unicode_string_t* us = drakvuf_read_wchar_array(drakvuf, &ctx, 1000);
+    ck_assert(us != NULL);
+    ck_assert_uint_eq(us->length, 3000);
+    vmi_free_unicode_str(us);
+    us = drakvuf_read_wchar_array(drakvuf, &ctx, G_N_ELEMENTS(halves));
+    ck_assert(us != NULL);
+    ck_assert(us->length > 3 * G_N_ELEMENTS(halves));
+    ck_assert(g_utf8_validate((char*)us->contents, us->length, NULL));
+    vmi_free_unicode_str(us);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 int main(void)
 {
     Suite* s = suite_create("libdrakvuf");
@@ -527,6 +578,7 @@ int main(void)
     tcase_add_test(tc_core, test_symbols_of_a_module);
     tcase_add_test(tc_core, test_build_id_of_a_module);
     tcase_add_test(tc_core, test_environment_of_a_process);
+    tcase_add_test(tc_core, test_strings_of_windows);
     suite_add_tcase(s, tc_core);
 
     SRunner* sr = srunner_create(s);

@@ -1093,7 +1093,7 @@ static unicode_string_t* _drakvuf_read_wchar_array(drakvuf_t drakvuf, const acce
     // end with NUL symbol
     us.contents[us.length] = 0;
     us.contents[us.length + 1] = 0;
-    us.encoding = "UTF-16";
+    us.encoding = "UTF-16LE"; // "UTF-16" would take a leading U+FFFE or U+FEFF for a byte order mark
 
     unicode_string_t* out = (unicode_string_t*)g_try_malloc0(sizeof(unicode_string_t));
 

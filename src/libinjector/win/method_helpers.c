@@ -128,7 +128,7 @@ bool setup_create_file(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     drakvuf_release_vmi(drakvuf);
     in.contents = buf;
     in.length = info->regs->rax * 2;
-    in.encoding = "UTF-16";
+    in.encoding = "UTF-16LE";
 
     PRINT_DEBUG("Converting target to UTF-8\n");
     injector->expanded_target = (unicode_string_t*)g_try_malloc0(sizeof(unicode_string_t));
