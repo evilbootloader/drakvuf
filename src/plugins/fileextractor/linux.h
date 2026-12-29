@@ -107,6 +107,7 @@
 
 #include "plugins/plugins_ex.h"
 #include "helpers/exclude_matcher.h"
+#include "helpers/linux_tracer_stop.h"
 #include "helpers/return_tracker.h"
 #include "private.h"
 #include "linux_copy.h"
@@ -308,6 +309,11 @@ private:
         }
     };
     std::unique_ptr<return_tracker<write_return_t>> returns;
+
+    /* A call that a tracer made another one of before the kernel makes it */
+    std::unique_ptr<linux_tracer_stops> tracer_stops;
+    std::unique_ptr<libhook::SyscallHook> tracer_stop_hook;
+    event_response_t tracer_stop_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     bool stopped{false};
     bool ending{false};     /* in stop_impl: there is no thread to ask anything of */
 

@@ -277,6 +277,17 @@ linux_fileextractor::linux_fileextractor(drakvuf_t drakvuf, const fileextractor_
     if (syscall_hook)
     {
         PRINT_DEBUG("[FILEEXTRACTOR-LINUX] Hooked do_syscall_64\n");
+
+        /* The call it was before has written nothing, by the kernel's count */
+        this->tracer_stops = std::make_unique<linux_tracer_stops>(*this, "fileextractor",
+                [this](drakvuf_t drakvuf_, drakvuf_trap_info_t* info, const linux_tracer_stops::call&)
+        {
+            syscall_cb(drakvuf_, info);
+        });
+        if (this->tracer_stops->available())
+            this->tracer_stop_hook = createSyscallHook(linux_tracer_stops::function, &linux_fileextractor::tracer_stop_cb, linux_tracer_stops::function, UNLIMITED_TTL, true);
+        if (!this->tracer_stop_hook)
+            fprintf(stderr, "[FILEEXTRACTOR-LINUX] The stops of a traced thread cannot be followed: what a tracer has it write is not extracted\n");
     }
     else
     {
@@ -640,6 +651,12 @@ event_response_t linux_fileextractor::syscall_cb(drakvuf_t drakvuf, drakvuf_trap
         args[5] = args[4];
 
     handle_syscall(drakvuf, info, nr, args, pt_regs_addr, x32);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+event_response_t linux_fileextractor::tracer_stop_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    this->tracer_stops->stopped(drakvuf, info);
     return VMI_EVENT_RESPONSE_NONE;
 }
 

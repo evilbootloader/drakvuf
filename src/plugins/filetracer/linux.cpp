@@ -1554,10 +1554,32 @@ void linux_filetracer::print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
     const char* message = nr == __NR_io_uring_setup
         ? "io_uring was set up: the file operations made through it are in no record, and what it writes is not copied"
         : "A file name given to a system call could not be read: the record of the call is without it";
+    print_failure(drakvuf, info, syscall_name, message);
+}
+
+void linux_filetracer::print_failure(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const char* syscall_name, const char* message)
+{
     fmt::print(this->m_output_format, "filetracer_fail", drakvuf, info,
         keyval("Syscall", fmt::Qstr(syscall_name)),
         keyval("Message", fmt::Qstr(message))
     );
+}
+
+event_response_t linux_filetracer::tracer_stop_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    this->tracer_stops->stopped(drakvuf, info);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+void linux_filetracer::call_replaced(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const linux_tracer_stops::call& before)
+{
+    bool x32 = false;
+    const uint64_t nr = linux_compat::x64_number(before.nr, &x32);
+    // It has a record, of what was not done
+    if (is_file_syscall(nr) && (nr != __NR_mmap || maps_code(before.args[2], before.args[3])))
+        print_failure(drakvuf, info, get_syscall_name(nr),
+            "A tracer made another call of this one before the kernel made it: the record of it is of a call that was not made");
+    syscall_cb(drakvuf, info);
 }
 
 bool linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], bool returned)
@@ -1960,6 +1982,19 @@ void linux_filetracer::hook_compat_syscalls()
     fprintf(stderr, "[FILETRACER] No 32-bit syscall dispatcher found, the files of 32-bit processes are not traced\n");
 }
 
+void linux_filetracer::hook_tracer_stops()
+{
+    this->tracer_stops = std::make_unique<linux_tracer_stops>(*this, "filetracer",
+            [this](drakvuf_t drakvuf_, drakvuf_trap_info_t* info, const linux_tracer_stops::call& before)
+    {
+        call_replaced(drakvuf_, info, before);
+    });
+    if (this->tracer_stops->available())
+        this->tracer_stop_hook = createSyscallHook(linux_tracer_stops::function, &linux_filetracer::tracer_stop_cb, linux_tracer_stops::function, UNLIMITED_TTL, true);
+    if (!this->tracer_stop_hook)
+        fprintf(stderr, "[FILETRACER] The stops of a traced thread cannot be followed: what a tracer makes of its calls is not traced\n");
+}
+
 linux_filetracer::linux_filetracer(drakvuf_t drakvuf, bool disable_sysret, output_format_t output) : pluginex(drakvuf, output)
 {
     PRINT_DEBUG("[FILETRACER] Initializing Linux filetracer\n");
@@ -1997,6 +2032,7 @@ linux_filetracer::linux_filetracer(drakvuf_t drakvuf, bool disable_sysret, outpu
     if (syscall_hook)
     {
         PRINT_DEBUG("[FILETRACER] Hooked do_syscall_64\n");
+        hook_tracer_stops();
         hook_compat_syscalls();
         return;  // Success - no need for legacy hooks
     }

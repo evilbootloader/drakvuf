@@ -106,6 +106,7 @@
 #define FILETRACER_LINUX_H
 
 #include "plugins/plugins_ex.h"
+#include "plugins/helpers/linux_tracer_stop.h"
 #include "plugins/helpers/return_tracker.h"
 #include "private.h"
 
@@ -185,6 +186,13 @@ public:
     std::unique_ptr<return_tracker<pending_call>> returns;
     void syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_call& call);
     void print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name);
+    void print_failure(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const char* syscall_name, const char* message);
+
+    // A call that a tracer made another one of before the kernel makes it
+    std::unique_ptr<linux_tracer_stops> tracer_stops;
+    std::unique_ptr<libhook::SyscallHook> tracer_stop_hook;
+    event_response_t tracer_stop_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    void call_replaced(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const linux_tracer_stops::call& before);
 
     // Legacy file operations callbacks
     event_response_t open_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -239,6 +247,7 @@ public:
     char* read_filename(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t fileaddr);
 
     void hook_compat_syscalls();
+    void hook_tracer_stops();
 
     linux_filetracer(drakvuf_t drakvuf, bool disable_sysret, output_format_t output);
     linux_filetracer(const linux_filetracer&) = delete;
