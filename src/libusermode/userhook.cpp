@@ -554,6 +554,15 @@ static void notify_hooked(drakvuf_t drakvuf, userhook* plugin, dll_t* dll_meta)
     }
 }
 
+// Whether a process has the image's page under one of the image's breakpoints. It
+// has a page of its own once it was written to, by itself or by who started it,
+// and the breakpoint is not on that one. A page it has not touched will be the image's.
+static bool has_image_page(vmi_instance_t vmi, addr_t dtb, const userhook::shared_hook& hook, addr_t va)
+{
+    addr_t pa;
+    return VMI_SUCCESS != vmi_pagetable_lookup(vmi, dtb, va, &pa) || pa == hook.trap->breakpoint.addr;
+}
+
 /*
  * A process done hooking a DLL: its breakpoints become the image's, or, when another
  * process got there first, its breakpoints are replaced by the image's
@@ -597,9 +606,12 @@ static void share_image(drakvuf_t drakvuf, userhook* plugin, dll_t* dll_meta)
     }
     PRINT_DEBUG("[USERHOOK] Shared image 0x%lx at 0x%lx: joined after hooking\n", key.first, key.second);
 
+    auto vmi = vmi_lock_guard(drakvuf);
     for (const auto& hook : it->second.hooks)
     {
         auto& target = dll_meta->targets[hook->slot];
+        if (!has_image_page(vmi, dll_meta->v.dtb, *hook, target.target_addr))
+            continue;   // its own breakpoint is on its own page
         if (target.state == HOOK_OK && target.trap)
             drakvuf_remove_trap(drakvuf, target.trap, wrap_delete);
         target.trap = hook->trap;
@@ -642,13 +654,24 @@ static bool join_shared_image(drakvuf_t drakvuf, userhook* plugin, dll_t* dll_me
         target.target_addr = model->targets[i].target_addr;
     }
 
-    for (const auto& hook : it->second.hooks)
     {
-        auto& target = dll_meta->targets[hook->slot];
-        target.pid = pid;
-        target.trap = hook->trap;
-        target.state = HOOK_OK;
-        target.shared = true;
+        // One page walk for each page with a hook, of about 1350 hooks in all DLLs
+        auto vmi = vmi_lock_guard(drakvuf);
+        vmi_v2pcache_flush(vmi, dll_meta->v.dtb);
+        for (const auto& hook : it->second.hooks)
+        {
+            auto& target = dll_meta->targets[hook->slot];
+            target.pid = pid;
+            if (!has_image_page(vmi, dll_meta->v.dtb, *hook, target.target_addr))
+            {
+                if (make_trap(vmi, drakvuf, dll_meta->v.dtb, &target, target.target_addr))
+                    target.state = HOOK_OK;
+                continue;
+            }
+            target.trap = hook->trap;
+            target.state = HOOK_OK;
+            target.shared = true;
+        }
     }
     it->second.processes++;
     dll_meta->shares_image = true;
