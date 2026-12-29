@@ -131,10 +131,13 @@ public:
     unicode_string_t* get_object_type_name(vmi_instance_t vmi, addr_t object);
     unicode_string_t* get_object_name(vmi_instance_t vmi, addr_t object);
     rootkitmon_ns::device_stack_t enumerate_driver_stacks(vmi_instance_t vmi, addr_t driver_object);
+    // False if something of it could not be read
     bool enumerate_cores(vmi_instance_t vmi);
     void enumerate_filter_callbacks(vmi_instance_t vmi);
     // Says that a list of the guest was not followed to its end, and nothing when it was
     void report_cut_walk(const char* type, rootkitmon_ns::walk_end end);
+    // Says what is not compared, or not all of it, as a driver has put it out of reach
+    void report_not_tracked(const char* type, const char* action, const std::string& reason);
 
     void check_driver_integrity(drakvuf_t drakvuf);
     void check_driver_objects(drakvuf_t drakvuf);

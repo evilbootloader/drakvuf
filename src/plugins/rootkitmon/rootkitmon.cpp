@@ -243,13 +243,10 @@ static sha256_checksum_t calc_checksum(vmi_instance_t vmi, addr_t address, size_
 
 /**
  * Enumerate present GDT entries.
- * Returns vector of <virtual address of gdt entry, parsed gdt entry>
+ * Fills vector of <virtual address of gdt entry, parsed gdt entry>, false if one can't be read
 */
-static std::vector<std::pair<addr_t, gdt_entry_t>> enumerate_gdt(vmi_instance_t vmi, addr_t gdt_base, size_t gdt_limit)
+static bool enumerate_gdt(vmi_instance_t vmi, addr_t gdt_base, size_t gdt_limit, std::vector<std::pair<addr_t, gdt_entry_t>>& gdt)
 {
-    // address -> gdt_entry_t
-    std::vector<std::pair<addr_t, gdt_entry_t>> gdt;
-
     for (size_t i = 0; i <= gdt_limit; i += sizeof(gdt_entry_t))
     {
         gdt_entry_t entry{};
@@ -257,7 +254,7 @@ static std::vector<std::pair<addr_t, gdt_entry_t>> enumerate_gdt(vmi_instance_t 
         if (VMI_SUCCESS != vmi_read_va(vmi, gdt_base + i, 4, sizeof(entry), (void*)&entry, nullptr))
         {
             PRINT_DEBUG("[ROOTKITMON] Failed to read GDT entry\n");
-            throw -1;
+            return false;
         }
 
         // Save only present entries
@@ -266,7 +263,7 @@ static std::vector<std::pair<addr_t, gdt_entry_t>> enumerate_gdt(vmi_instance_t 
             gdt.emplace_back(gdt_base + i, entry);
         }
     }
-    return gdt;
+    return true;
 }
 
 
@@ -371,9 +368,12 @@ static void initialize_drv_checks(drakvuf_t drakvuf, rootkitmon* plugin)
 {
     if (!plugin->is32bit)
     {
+        // Nothing may be thrown out of the visitor: what calls it is C
+        std::pair<rootkitmon*, size_t> context{ plugin, 0 };
         drakvuf_enumerate_object_directory(drakvuf, [](drakvuf_t drakvuf, const object_info_t* info, void* ctx)
         {
-            auto plugin = static_cast<rootkitmon*>(ctx);
+            auto context = static_cast<std::pair<rootkitmon*, size_t>*>(ctx);
+            auto plugin = context->first;
             if (!strcmp((const char*)info->name->contents, "Driver"))
             {
                 vmi_lock_guard vmi(drakvuf);
@@ -384,7 +384,8 @@ static void initialize_drv_checks(drakvuf_t drakvuf, rootkitmon* plugin)
                 if (VMI_SUCCESS != vmi_read_addr_va(vmi, info->base_addr + plugin->offsets[DRIVER_OBJECT_FASTIODISPATCH], 0, &fastio_addr))
                 {
                     PRINT_DEBUG("[ROOTKITMON] Failed to read DRIVER_OBJECT_FASTIODISPATCH pointer\n");
-                    throw -1;
+                    context->second++;
+                    return;
                 }
                 if (fastio_addr)
                     drv_obj_crc = merge(drv_obj_crc, calc_checksum(vmi, fastio_addr, plugin->fastio_size));
@@ -392,12 +393,15 @@ static void initialize_drv_checks(drakvuf_t drakvuf, rootkitmon* plugin)
                 // Enumerate all device_stacks of a particular driver
                 plugin->driver_stacks[info->base_addr] = plugin->enumerate_driver_stacks(vmi, info->base_addr);
             }
-        }, plugin);
+        }, &context);
+        if (context.second)
+            plugin->report_not_tracked("DriverObject", "Unreadable", std::to_string(context.second) + " driver objects can't be read: they are not compared");
     }
 }
 
 bool rootkitmon::enumerate_cores(vmi_instance_t vmi)
 {
+    bool all = true;
     for (size_t vcpu = 0; vcpu < vmi_get_num_vcpus(vmi); vcpu++)
     {
         uint64_t idtr_base = 0, gdtr_base = 0;
@@ -418,7 +422,8 @@ bool rootkitmon::enumerate_cores(vmi_instance_t vmi)
             auto idt_checksum = calc_checksum(vmi, idtr_base, idtr_limit + 1);
 
             // Enumerate GDT entries
-            auto gdt = enumerate_gdt(vmi, gdtr_base, gdtr_limit);
+            std::vector<std::pair<addr_t, gdt_entry_t>> gdt;
+            all = enumerate_gdt(vmi, gdtr_base, gdtr_limit, gdt) && all;
 
             // Save descriptor values
             this->descriptors[vcpu] =
@@ -436,10 +441,10 @@ bool rootkitmon::enumerate_cores(vmi_instance_t vmi)
         }
         else
         {
-            return false;
+            all = false;
         }
     }
-    return true;
+    return all;
 }
 
 // A kernel driver can take a module's path away, so it is not always there: its name is
@@ -608,10 +613,7 @@ void rootkitmon::check_descriptors(drakvuf_t drakvuf)
     {
         vmi_lock_guard vmi(drakvuf);
         if (!enumerate_cores(vmi))
-        {
-            PRINT_DEBUG("[ROOTKITMON] Failed to enumerate descriptors\n");
-            throw -1;
-        }
+            report_not_tracked("Descriptors", "Unreadable", "the registers or the GDT of a processor can't be read: only what is read of them is compared");
     }
     // What is there now is no short look of PatchGuard's
     auto now = std::move(this->msr_lstar);
@@ -678,6 +680,9 @@ void rootkitmon::check_ci(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     if (VMI_SUCCESS != vmi_read_8_va(vmi, this->ci_enabled_va, 4, &ci_flag))
     {
         PRINT_DEBUG("[ROOTKITMON] Failed to read g_CiEnabled\n");
+        // Once, not at every image that is validated
+        if (!info)
+            report_not_tracked("g_CiEnabled", "Unreadable", "it can't be read: it is not compared, and neither is g_CiCallbacks");
         return;
     }
 
@@ -926,7 +931,8 @@ device_stack_t rootkitmon::enumerate_driver_stacks(vmi_instance_t vmi, addr_t dr
     if (VMI_SUCCESS != vmi_read_addr_va(vmi, driver_object + offsets[DRIVER_OBJECT_DEVICEOBJECT], 4, &device_object))
     {
         PRINT_DEBUG("[ROOTKITMON] Failed to read device object\n");
-        throw -1;
+        report_cut_walk("DriverStack", walk_end::unreadable);
+        return stacks;
     }
 
     auto link = [&](size_t offset)
@@ -968,14 +974,18 @@ device_stack_t rootkitmon::enumerate_driver_stacks(vmi_instance_t vmi, addr_t dr
 
 void rootkitmon::report_cut_walk(const char* type, walk_end end)
 {
-    if (end == walk_end::complete)
-        return;
+    if (end != walk_end::complete)
+        report_not_tracked(type, end == walk_end::endless ? "Endless" : "Unreadable",
+            "a list of the kernel does not end or leads out of memory: only its beginning is compared");
+}
 
+void rootkitmon::report_not_tracked(const char* type, const char* action, const std::string& reason)
+{
     fmt::print(format, "rootkitmon", drakvuf, nullptr,
         keyval("Event", fmt::Rstr("not_tracked")),
         keyval("Type", fmt::Estr(type)),
-        keyval("Action", fmt::Estr(end == walk_end::endless ? "Endless" : "Unreadable")),
-        keyval("Reason", fmt::Qstr(std::string("a list of the kernel does not end or leads out of memory: only its beginning is compared")))
+        keyval("Action", fmt::Estr(action)),
+        keyval("Reason", fmt::Qstr(reason))
     );
 }
 
@@ -996,7 +1006,10 @@ void rootkitmon::enumerate_filter_callbacks(vmi_instance_t vmi)
 
         addr_t entry{};
         if (!next(head, &entry))
+        {
+            end = walk_end::unreadable;
             return;
+        }
 
         walk_end one = walk_guest_list(entry, head, left, next, cb);
         if (one != walk_end::complete)
