@@ -152,9 +152,9 @@ public:
     event_response_t restore_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* Helper functions */
-    void print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts);
-    event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* value_name, char const* data);
-    event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr, bool with_value_name, char const* data);
+    void print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts, const std::string& after_nul = {});
+    event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* value_name, char const* data, const std::string& after_nul = {});
+    event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr, bool with_value_name, char const* data, const std::string& after_nul = {});
     event_response_t log_reg_key(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle);
     event_response_t log_reg_key_move(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* new_name, char const* file_name);
     event_response_t log_reg_key_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr);
@@ -164,7 +164,8 @@ public:
 
     /* Registry info parsing */
     char* get_key_path_from_attr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr);
-    unicode_string_t* get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t type, addr_t data_addr, size_t data_size);
+    // False if the data can't be read. `after_nul`: what a string has behind its first NUL.
+    bool get_data_as_string(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t type, addr_t data_addr, size_t data_size, std::string* data, std::string* after_nul);
 
     regmon(drakvuf_t drakvuf, output_format_t output);
     ~regmon() = default;

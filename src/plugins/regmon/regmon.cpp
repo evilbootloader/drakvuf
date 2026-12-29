@@ -154,7 +154,7 @@ static const flags_str_t reg_options =
     REGISTER_FLAG(REG_OPTION_DONT_VIRTUALIZE)
 };
 
-void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts)
+void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts, const std::string& after_nul)
 {
     std::optional<fmt::Qstr<decltype(value_name)>> value_name_opt;
     std::optional<fmt::Qstr<decltype(value)>> value_opt;
@@ -167,6 +167,19 @@ void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* in
     if (reg_opts)
         flags = parse_flags(reg_opts, reg_options, this->m_output_format);
 
+    // In a record of its own form: there are a hundred thousand of the other in a trace
+    if (!after_nul.empty())
+    {
+        fmt::print(this->m_output_format, "regmon", drakvuf, info,
+            keyval("Key", fmt::Qstr(key_name)),
+            keyval("ValueName", value_name_opt),
+            keyval("Value", value_opt),
+            keyval("ValueAfterNul", fmt::Qstr(after_nul)),
+            flagsval("RegOptions", flags)
+        );
+        return;
+    }
+
     fmt::print(this->m_output_format, "regmon", drakvuf, info,
         keyval("Key", fmt::Qstr(key_name)),
         keyval("ValueName", value_name_opt),
@@ -178,14 +191,14 @@ void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* in
 event_response_t regmon::log_reg_impl( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     uint64_t key_handle,
     char const* value_name,
-    char const* data )
+    char const* data, const std::string& after_nul )
 {
     if (!key_handle) return 0;
 
     gchar* key_path = drakvuf_reg_keyhandle_path( drakvuf, info, key_handle );
 
     if ( key_path )
-        print_registry_call_info(drakvuf, info, key_path, value_name, data, 0);
+        print_registry_call_info(drakvuf, info, key_path, value_name, data, 0, after_nul);
 
     g_free( key_path );
 
@@ -200,7 +213,7 @@ static char const* get_value_name(unicode_string_t* us)
 event_response_t regmon::log_reg_impl( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     uint64_t key_handle,
     addr_t value_name_addr, bool with_value_name,
-    char const* data )
+    char const* data, const std::string& after_nul )
 {
     unicode_string_t* value_name_us = nullptr;
     char const* value_name = nullptr;
@@ -210,7 +223,7 @@ event_response_t regmon::log_reg_impl( drakvuf_t drakvuf, drakvuf_trap_info_t* i
         value_name = get_value_name(value_name_us);
     }
 
-    auto status = log_reg_impl(drakvuf, info, key_handle, value_name, data);
+    auto status = log_reg_impl(drakvuf, info, key_handle, value_name, data, after_nul);
 
     if (value_name_us) vmi_free_unicode_str(value_name_us);
 
@@ -280,8 +293,8 @@ event_response_t regmon::log_reg_objattr(drakvuf_t drakvuf, drakvuf_trap_info_t*
     return 0;
 }
 
-unicode_string_t* regmon::get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
-    uint32_t type, addr_t data_addr, size_t data_size )
+bool regmon::get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
+    uint32_t type, addr_t data_addr, size_t data_size, std::string* data, std::string* after_nul )
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
@@ -289,87 +302,41 @@ unicode_string_t* regmon::get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_in
         .addr = data_addr
     );
 
-    auto vmi = vmi_lock_guard(drakvuf);
-
-    if ((type == REG_SZ) || (type == REG_LINK) || (type == REG_EXPAND_SZ))
-        return drakvuf_read_wchar_string(drakvuf, &ctx);
-
     const size_t full_size = data_size;
     data_size = std::min(data_size, MAX_VALUE_BYTES);
-    std::vector<uint8_t> data_bytes(data_size, 0);
-
-    size_t bytes_read = 0;
-    if ( VMI_FAILURE == vmi_read(vmi, &ctx, data_size, data_bytes.data(), &bytes_read) )
+    std::vector<uint8_t> bytes(data_size, 0);
+    if (data_size)
     {
-        PRINT_DEBUG("[REGMON] Error reading data, expected %zu bytes, but actually read %zu\n", data_size, bytes_read);
-        return nullptr;
-    }
-
-    std::string result;
-
-    if (type == REG_MULTI_SZ) // double-zero terminated Unicode strings array
-    {
-        ctx.addr = data_addr;
-        // Its strings are read again, and the caller can have made them longer meanwhile
-        for (size_t i = 0 ; i + 2 <= data_bytes.size() && result.size() < 3 * MAX_VALUE_BYTES; i += 2)
+        auto vmi = vmi_lock_guard(drakvuf);
+        size_t bytes_read = 0;
+        if ( VMI_FAILURE == vmi_read(vmi, &ctx, data_size, bytes.data(), &bytes_read) )
         {
-            uint16_t value_word;
-            memcpy(&value_word, &data_bytes[i], sizeof(value_word));
-
-            if (value_word == 0)
-            {
-                // Read current wchar string
-                unicode_string_t* us = drakvuf_read_wchar_string(drakvuf, &ctx);
-                if (us)
-                {
-                    result += "'";
-                    result += reinterpret_cast<char const*>(us->contents);
-                    result += "',";
-                    vmi_free_unicode_str(us);
-                }
-                ctx.addr = data_addr + i + 2;
-            }
-
-            if (data_bytes.size() - i >= 4)
-            {
-                uint32_t value_dword;
-                memcpy(&value_dword, &data_bytes[i], sizeof(value_dword));
-                if ((value_dword == 0) && ((i + 4) >= data_bytes.size()))
-                    break;
-            }
+            PRINT_DEBUG("[REGMON] Error reading data, expected %zu bytes, but actually read %zu\n", data_size, bytes_read);
+            return false;
         }
-        if (!result.empty()) result.erase(result.size() - 1);
     }
+
+    if ((type == REG_SZ) || (type == REG_LINK) || (type == REG_EXPAND_SZ))
+        *data = string_text(bytes.data(), bytes.size(), after_nul);
+    else if (type == REG_MULTI_SZ)
+        *data = strings_text(bytes.data(), bytes.size());
     else
-        result = hex_text(data_bytes.data(), data_bytes.size());
+        *data = hex_text(bytes.data(), bytes.size());
 
     if (data_size < full_size)
-        result += cut_mark(data_size, full_size, "bytes");
-
-    unicode_string_t* data_us = (unicode_string_t*)g_try_malloc0(sizeof(unicode_string_t));
-    data_us->encoding = "UTF-8";
-    data_us->contents = (uint8_t*)g_strdup(result.c_str());
-    data_us->length = result.size() + 1;
-
-    return data_us;
+        *data += cut_mark(data_size, full_size, "bytes");
+    return true;
 }
 
 event_response_t regmon::log_reg_key_value_data( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     uint64_t key_handle, addr_t value_name_addr,
     uint32_t type, addr_t data_addr, size_t data_size )
 {
-    unicode_string_t* data_us = get_data_as_string(drakvuf, info, type, data_addr, data_size);
-
-    if ( !data_us )
+    std::string data, after_nul;
+    if ( !get_data_as_string(drakvuf, info, type, data_addr, data_size, &data, &after_nul) )
         return 0;
 
-    char const* data = (char const*)data_us->contents;
-    auto status = log_reg_impl( drakvuf, info, key_handle, value_name_addr, true, data );
-
-    free(data_us->contents);
-    free(data_us);
-
-    return status;
+    return log_reg_impl( drakvuf, info, key_handle, value_name_addr, true, data.c_str(), after_nul );
 }
 
 event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_trap_info_t* info,

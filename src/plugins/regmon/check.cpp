@@ -1,6 +1,7 @@
 #include "value_text.h"
 
 #include <cstdlib>
+#include <vector>
 
 #include <check.h>
 
@@ -10,6 +11,61 @@ START_TEST(test_value_data)
     ck_assert(hex_text(data, sizeof(data)) == "00 4d 5a ff");
     ck_assert(hex_text(data, 0) == "");
     ck_assert((hex_text(data, 2) + cut_mark(2, 4294967295, "bytes")) == "00 4d (cut: 2 of 4294967295 bytes)");
+}
+END_TEST
+
+static std::vector<uint8_t> utf16(const std::u16string& text)
+{
+    auto bytes = reinterpret_cast<const uint8_t*>(text.data());
+    return { bytes, bytes + text.size() * 2 };
+}
+
+START_TEST(test_string_value)
+{
+    std::string after;
+    auto text = [&](const std::u16string& stored, size_t less = 0)
+    {
+        auto data = utf16(stored);
+        return string_text(data.data(), data.size() - less, &after);
+    };
+
+    ck_assert(text(std::u16string(u"C:\\a.exe\0", 9)) == "C:\\a.exe");
+    ck_assert(after.empty());
+    // As many programs store it, without the NUL
+    ck_assert(text(u"C:\\a.exe") == "C:\\a.exe");
+    ck_assert(after.empty());
+    ck_assert(text(u"") == "");
+    ck_assert(text(std::u16string(u"a\0\0\0", 4)) == "a");
+    ck_assert(after.empty());
+
+    // What the registry editor does not show
+    ck_assert(text(std::u16string(u"harmless\0powershell -enc AAAA\0", 29)) == "harmless");
+    ck_assert(after == "powershell -enc AAAA");
+    ck_assert(text(std::u16string(u"\0\0b\0c", 5)) == "");
+    ck_assert(after == "b c");
+
+    ck_assert(text(u"\u00e4\u0416\u4e2d\U0001f600") == "\u00e4\u0416\u4e2d\U0001f600");
+    const char16_t half[] = { 0xd83d, u'a', 0xde00, 0xd83d };
+    ck_assert(text({ half, 4 }) == "\ufffda\ufffd\ufffd");
+    ck_assert(text(u"ab", 1) == "a");
+}
+END_TEST
+
+START_TEST(test_multi_string_value)
+{
+    auto text = [](const std::u16string& stored)
+    {
+        auto data = utf16(stored);
+        return strings_text(data.data(), data.size());
+    };
+
+    ck_assert(text(std::u16string(u"a\0bc\0\0", 6)) == "'a','bc'");
+    ck_assert(text(std::u16string(u"a\0bc\0", 5)) == "'a','bc'");
+    ck_assert(text(u"") == "");
+    ck_assert(text(std::u16string(u"\0\0", 2)) == "''");
+    ck_assert(text(std::u16string(u"a\0\0b\0\0", 6)) == "'a','','b'");
+    // The last one goes to the end of the data, not to the next NUL in memory
+    ck_assert(text(std::u16string(u"a\0bc", 4)) == "'a','bc'");
 }
 END_TEST
 
@@ -53,6 +109,8 @@ static Suite* regmon_suite(void)
     Suite* s = suite_create("regmon");
     TCase* tc_core = tcase_create("Core");
     tcase_add_test(tc_core, test_value_data);
+    tcase_add_test(tc_core, test_string_value);
+    tcase_add_test(tc_core, test_multi_string_value);
     tcase_add_test(tc_core, test_value_names);
     suite_add_tcase(s, tc_core);
     return s;
