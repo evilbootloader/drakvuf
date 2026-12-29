@@ -153,12 +153,11 @@ void ptracemon::report(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t re
     );
 }
 
-event_response_t ptracemon::ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+// `registers`: where the entry has request, pid, addr and data; `narrow`: it takes the low 32 bits of each
+event_response_t ptracemon::entered(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const linux_pt_regs (&registers)[4], bool narrow)
 {
     addr_t pt_regs = drakvuf_get_function_argument(drakvuf, info, 1);
 
-    // request, pid, addr, data
-    static const linux_pt_regs registers[] = { PT_REGS_RDI, PT_REGS_RSI, PT_REGS_RDX, PT_REGS_R10 };
     uint64_t args[4] = {};
     {
         auto vmi = vmi_lock_guard(drakvuf);
@@ -169,6 +168,8 @@ event_response_t ptracemon::ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* in
                 PRINT_DEBUG("[PTRACEMON] Failed to get argument %zu from pt_regs\n", i);
                 return VMI_EVENT_RESPONSE_NONE;
             }
+            if (narrow)
+                args[i] &= 0xffffffffULL;
         }
     }
 
@@ -178,29 +179,23 @@ event_response_t ptracemon::ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* in
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+event_response_t ptracemon::ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    return entered(drakvuf, info, { PT_REGS_RDI, PT_REGS_RSI, PT_REGS_RDX, PT_REGS_R10 }, false);
+}
+
 // The call of a 32-bit process, or of a 64-bit one through int 0x80: the same arguments in the
 // registers of the i386 convention, each 32 bits wide
 event_response_t ptracemon::compat_ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
-    addr_t pt_regs = drakvuf_get_function_argument(drakvuf, info, 1);
+    return entered(drakvuf, info, { PT_REGS_RBX, PT_REGS_RCX, PT_REGS_RDX, PT_REGS_RSI }, true);
+}
 
-    static const linux_pt_regs registers[] = { PT_REGS_RBX, PT_REGS_RCX, PT_REGS_RDX, PT_REGS_RSI };
-    uint64_t args[4] = {};
-    {
-        auto vmi = vmi_lock_guard(drakvuf);
-        for (size_t i = 0; i < 4; ++i)
-        {
-            if (VMI_FAILURE == vmi_read_64_va(vmi, pt_regs + this->offsets[registers[i]], 0, &args[i]))
-            {
-                PRINT_DEBUG("[PTRACEMON] Failed to get argument %zu from pt_regs\n", i);
-                return VMI_EVENT_RESPONSE_NONE;
-            }
-            args[i] &= 0xffffffffULL;
-        }
-    }
-
-    report(drakvuf, info, args[0], static_cast<int32_t>(args[1]), args[2], args[3]);
-    return VMI_EVENT_RESPONSE_NONE;
+// The call through the x32 ABI, which any 64-bit program can make: the registers of the 64-bit
+// call, and of each the 32 bits that the other compat entry takes
+event_response_t ptracemon::x32_ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    return entered(drakvuf, info, { PT_REGS_RDI, PT_REGS_RSI, PT_REGS_RDX, PT_REGS_R10 }, true);
 }
 
 ptracemon::ptracemon(drakvuf_t drakvuf, output_format_t output) : pluginex(drakvuf, output)
@@ -234,4 +229,8 @@ ptracemon::ptracemon(drakvuf_t drakvuf, output_format_t output) : pluginex(drakv
         fprintf(stderr, "[PTRACEMON] Method __ia32_compat_sys_ptrace not found, the ptrace calls of 32-bit processes are not traced\n");
     else
         PRINT_DEBUG("[PTRACEMON] Hooked __ia32_compat_sys_ptrace\n");
+
+    // Nor has one without the x32 ABI this one: most have not, so it is no failure
+    x32_syshook = createSyscallHook("__x64_compat_sys_ptrace", &ptracemon::x32_ptrace_cb, "ptrace");
+    PRINT_DEBUG("[PTRACEMON] __x64_compat_sys_ptrace %s\n", x32_syshook ? "hooked" : "not found");
 }

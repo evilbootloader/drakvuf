@@ -114,10 +114,13 @@ public:
     std::array<size_t, ptracemon_ns::__PT_REGS_MAX> offsets;
     std::unique_ptr<libhook::SyscallHook> syshook;
     std::unique_ptr<libhook::SyscallHook> compat_syshook;
+    std::unique_ptr<libhook::SyscallHook> x32_syshook;
 
     ptracemon(drakvuf_t drakuvf, output_format_t output);
     event_response_t ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t compat_ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t x32_ptrace_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t entered(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const ptracemon_ns::linux_pt_regs (&registers)[4], bool narrow);
     void report(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t request, int64_t pid, uint64_t addr, uint64_t data);
 };
 #endif
