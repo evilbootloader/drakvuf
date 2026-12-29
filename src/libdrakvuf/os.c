@@ -331,14 +331,24 @@ bool drakvuf_get_process_by_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     // Remote process
     if (handle != ~0ULL && handle != 0)
     {
-        vmi_pid_t pid;
-        if (!drakvuf_get_pid_from_handle(drakvuf, info, handle, &pid))
+        // The object itself, not its PID: a driver can take a process out of the list a PID is looked up in
+        addr_t target = 0;
+        bool ret = false;
+        if (drakvuf->osi.get_process_from_handle)
         {
-            PRINT_DEBUG("[LIBDRAKVUF] Failed to get remote process pid\n");
+            drakvuf_reader_lock(drakvuf);
+            ret = drakvuf->osi.get_process_from_handle(drakvuf, info, handle, &target);
+            drakvuf_reader_unlock(drakvuf);
+        }
+        if (!ret || (dtb && !drakvuf_get_process_dtb(drakvuf, target, dtb)))
+        {
+            PRINT_DEBUG("[LIBDRAKVUF] Failed to get the remote process\n");
             return false;
         }
 
-        return drakvuf_get_process_by_pid(drakvuf, pid, process, dtb);
+        if (process)
+            *process = target;
+        return true;
     }
 
     // Self process

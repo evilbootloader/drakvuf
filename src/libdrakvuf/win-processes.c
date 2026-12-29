@@ -2003,6 +2003,24 @@ bool win_get_pid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
     return drakvuf_get_process_pid(drakvuf, eprocess_base, pid);
 }
 
+bool win_get_process_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, addr_t* process)
+{
+    if (!info->proc_data.base_addr)
+        return false;
+
+    addr_t obj = drakvuf_get_obj_by_handle(drakvuf, info->proc_data.base_addr, handle);
+    if (!obj)
+        return false;
+
+    // A program can pass a handle of another kind. Not through its CR3, which may be the one without the kernel
+    addr_t eprocess = obj + drakvuf->offsets[OBJECT_HEADER_BODY];
+    if (!win_is_eprocess(drakvuf, drakvuf->kpgd, eprocess))
+        return false;
+
+    *process = eprocess;
+    return true;
+}
+
 bool win_get_tid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, uint32_t* tid)
 {
     if (handle == 0 || handle == UINT64_MAX)

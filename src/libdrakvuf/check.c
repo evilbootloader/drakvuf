@@ -423,6 +423,40 @@ START_TEST(test_wow64_thread_of_a_process_in_no_list)
 }
 END_TEST
 
+// The process of a handle is the object it names, wherever the lists of processes lead
+START_TEST(test_process_of_a_handle)
+{
+    static const uint64_t caller[] = { 0x10008, 0x20000 };          // ObjectTable, TableCode
+    static const uint64_t table[] = { 0, 0x30000, 0x31000 };        // of the handles 0, 4 and 8
+    static const uint64_t objects[][3] = { { 0, 3, 0x1aa000 }, { 0, 5, 0 } };   // header; type, DirectoryTableBase
+    drakvuf_t drakvuf = reader_start();
+    x86_registers_t regs = { .cr3 = 0x1000 };
+    drakvuf_trap_info_t info = { .regs = &regs, .proc_data.base_addr = 0x10000, .attached_proc_data.base_addr = 0x10000 };
+    addr_t process = 0, dtb = 0;
+
+    drakvuf->sizes[HANDLE_TABLE_ENTRY] = 8;
+    drakvuf->offsets[OBJECT_HEADER_BODY] = 8;
+    drakvuf->offsets[EPROCESS_PDBASE] = 8;
+    drakvuf->osi.get_process_from_handle = win_get_process_from_handle;
+    drakvuf->osi.get_process_dtb = win_get_process_dtb;
+    guest_map(0x10000, caller, sizeof(caller));
+    guest_map(0x20000, table, sizeof(table));
+    guest_map(0x30000, objects[0], sizeof(objects[0]));
+    guest_map(0x31000, objects[1], sizeof(objects[1]));
+
+    ck_assert(drakvuf_get_process_by_handle(drakvuf, &info, 4, &process, &dtb));
+    ck_assert_uint_eq(process, 0x30008);
+    ck_assert_uint_eq(dtb, 0x1aa000);
+    // One of a file, one of nothing, and the caller itself
+    ck_assert(!drakvuf_get_process_by_handle(drakvuf, &info, 8, &process, &dtb));
+    ck_assert(!drakvuf_get_process_by_handle(drakvuf, &info, 0x4000, &process, &dtb));
+    ck_assert(drakvuf_get_process_by_handle(drakvuf, &info, ~0ULL, &process, &dtb));
+    ck_assert_uint_eq(process, 0x10000);
+    ck_assert_uint_eq(dtb, 0x1000);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 START_TEST(test_list_of_linux_ends)
 {
     drakvuf_t drakvuf = reader_start();
@@ -1033,6 +1067,7 @@ int main(void)
     tcase_add_test(tc_core, test_memory_map_of_a_process_ends);
     tcase_add_test(tc_core, test_directory_with_an_object_that_cannot_be_read);
     tcase_add_test(tc_core, test_wow64_thread_of_a_process_in_no_list);
+    tcase_add_test(tc_core, test_process_of_a_handle);
     tcase_add_test(tc_core, test_list_of_linux_ends);
     tcase_add_test(tc_core, test_path_of_a_file_is_bounded);
     tcase_add_test(tc_core, test_path_without_its_beginning_says_so);

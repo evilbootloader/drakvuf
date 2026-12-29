@@ -209,6 +209,7 @@ bool win_mmvad_private_memory(drakvuf_t drakvuf, mmvad_info_t* mmvad);
 uint64_t win_mmvad_protection(drakvuf_t drakvuf, mmvad_info_t* mmvad);
 
 bool win_get_pid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, vmi_pid_t* pid);
+bool win_get_process_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, addr_t* process);
 bool win_get_tid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, uint32_t* tid);
 
 addr_t win_get_wow_peb(drakvuf_t drakvuf, access_context_t* ctx, addr_t eprocess);
