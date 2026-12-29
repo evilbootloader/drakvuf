@@ -114,6 +114,7 @@
  * through do_syscall_64 (x64_number).
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -210,8 +211,8 @@ struct translation
  * plugin's (linux_syscalls_table_ia32, linux_syscalls_table_x64), which its
  * unit check holds this table to.
  *
- * Left out: mmap (90), which takes a pointer to its six arguments -- memdump
- * reads it itself; fstatat64 and statx, whose x86-64 counterparts the plugins
+ * Left out: mmap (90), which takes a pointer to its six arguments
+ * (read_old_mmap_args); fstatat64 and statx, whose x86-64 counterparts the plugins
  * do not handle either; socketcall.
  */
 inline const translation translations[] =
@@ -295,6 +296,25 @@ inline const translation translations[] =
     { 425, 425, "io_uring_setup" },
     { 437, 437, "openat2" },
 };
+
+// mmap (90): args[0] points to a struct mmap_arg_struct32 { addr, len, prot,
+// flags, fd, offset }, 32 bits each, whose members are what mmap takes
+static constexpr uint64_t NR_OLD_MMAP = 90;
+
+inline bool read_old_mmap_args(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t args[6])
+{
+    uint32_t values[6] = {};
+    vmi_reader_guard vmi(drakvuf);
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3,
+        .addr = args[0]
+    );
+    if (VMI_SUCCESS != vmi_read(vmi, &ctx, sizeof(values), values, nullptr))
+        return false;
+    std::copy(values, values + 6, args);
+    return true;
+}
 
 inline uint64_t join64(uint64_t low, uint64_t high)
 {
