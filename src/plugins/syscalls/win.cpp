@@ -681,20 +681,19 @@ static win_syscalls::syscall_origin get_origin(drakvuf_t drakvuf, drakvuf_trap_i
         origin.parent = resolve_frame(drakvuf, parent, process, pid, s);
     }
 
-    if (auto service = stub64_service(user_reader(drakvuf, info), caller))
+    if (auto stub = find_stub64(user_reader(drakvuf, info), caller))
     {
-        if (other_service(*service, dispatched))
+        if (other_service(stub->service, dispatched))
         {
             // A routine with a breakpoint of its own is also reached when the kernel calls it
             // itself, serving the service the thread asked for through this stub: the dispatcher
             // hook never sees those calls
             auto asked = s->dispatcher ? std::nullopt : thread_service(drakvuf, info, s);
-            if (!asked || (*asked & SERVICE_MASK) != (*service & SERVICE_MASK))
-                origin.stub_syscall = *service;
+            if (!asked || (*asked & SERVICE_MASK) != (stub->service & SERVICE_MASK))
+                origin.stub_syscall = stub->service;
         }
         if (origin.parent.address)
-            origin.call_target = indirect_target(drakvuf, info, s, origin.parent.address,
-                    caller - STUB64_CALLER, STUB64_SIZE, false);
+            origin.call_target = indirect_target(drakvuf, info, s, origin.parent.address, stub->start, STUB64_SIZE, false);
     }
 
     // A 32-bit process on a 64-bit kernel
@@ -855,10 +854,10 @@ static win_syscalls::dispatch_target pick_folded(drakvuf_t drakvuf, drakvuf_trap
 {
     if (mode == USER_MODE)
     {
-        if (auto service = stub64_service(user_reader(drakvuf, info), caller))
+        if (auto stub = find_stub64(user_reader(drakvuf, info), caller))
         {
             for (const auto& target : folded)
-                if (service_of(target.num, target.ntos) == (*service & SERVICE_MASK))
+                if (service_of(target.num, target.ntos) == (stub->service & SERVICE_MASK))
                     return target;
         }
     }

@@ -219,16 +219,30 @@ START_TEST(test_origin_stub64)
 {
     memory m;
     m.put(STUB, NTDLL_STUB);
-    ck_assert(syscalls_origin::stub64_service(m.reader(), FRAME0) == 0x18u);
-    // Not the instruction after `syscall`
-    ck_assert(!syscalls_origin::stub64_service(m.reader(), STUB + 0x10));
+    // After its `syscall`, and after its int 2Eh
+    const address callers[] = { FRAME0, STUB + syscalls_origin::STUB64_INT_CALLER };
+    for (address frame0 : callers)
+    {
+        const auto stub = syscalls_origin::find_stub64(m.reader(), frame0);
+        ck_assert(stub && stub->service == 0x18u && stub->start == STUB);
+    }
+    // Not the instruction after either
+    ck_assert(!syscalls_origin::find_stub64(m.reader(), STUB + 0x10));
+    ck_assert(!syscalls_origin::find_stub64(m.reader(), STUB + 0x18));
+    // An int 2Eh of the program's own
+    bytes own(0x40, 0x90);
+    own[0x20] = 0xcd;
+    own[0x21] = 0x2e;
+    m.put(APP, own);
+    ck_assert(!syscalls_origin::find_stub64(m.reader(), APP + 0x22));
     // A stub a hook was put in
     bytes hooked = NTDLL_STUB;
     hooked[0] = 0xe9;
     m.put(STUB, hooked);
-    ck_assert(!syscalls_origin::stub64_service(m.reader(), FRAME0));
+    ck_assert(!syscalls_origin::find_stub64(m.reader(), FRAME0));
+    ck_assert(!syscalls_origin::find_stub64(m.reader(), STUB + syscalls_origin::STUB64_INT_CALLER));
     // Code that is not there
-    ck_assert(!syscalls_origin::stub64_service(m.reader(), 0x10));
+    ck_assert(!syscalls_origin::find_stub64(m.reader(), 0x10));
 }
 END_TEST
 

@@ -140,22 +140,39 @@ inline int32_t rel32(const uint8_t* bytes)
  *   f6 04 25 08 03 fe 7f 01     test byte ptr [SharedUserData+308h], 1
  *   75 03                       jne (int 2Eh)
  *   0f 05                       syscall
- * then ret, int 2Eh, ret: 0x20 bytes a stub.
+ *   c3                          ret
+ *   cd 2e                       int 2Eh
+ * then ret: 0x20 bytes a stub. The stub takes the int 2Eh where that byte says so, and a program
+ * can jump to it at any time: frame 0 is then the instruction after it, at 0x17.
  */
 constexpr address STUB64_CALLER = 0x14;
+constexpr address STUB64_INT_CALLER = 0x17;
 constexpr address STUB64_SIZE = 0x20;
 
-// The service of the stub `caller` is frame 0 in; nothing for code that is not such a stub, one a
-// hook was put in included
-inline std::optional<uint32_t> stub64_service(const reader& read, address caller)
+struct stub64
+{
+    uint32_t service;
+    address start;
+};
+
+// The stub `caller` is frame 0 in; nothing for code that is not such a stub, one a hook was put in
+// included
+inline std::optional<stub64> find_stub64(const reader& read, address caller)
 {
     uint8_t code[STUB64_CALLER];
-    if (caller < STUB64_CALLER || read(caller - STUB64_CALLER, code, sizeof(code)) != sizeof(code))
+    if (caller < STUB64_INT_CALLER || read(caller - STUB64_CALLER, code, sizeof(code)) != sizeof(code))
         return {};
+    address start = caller - STUB64_CALLER;
+    if (code[STUB64_CALLER - 2] == 0xcd && code[STUB64_CALLER - 1] == 0x2e)
+    {
+        start = caller - STUB64_INT_CALLER;
+        if (read(start, code, sizeof(code)) != sizeof(code))
+            return {};
+    }
     if (code[0] != 0x4c || code[1] != 0x8b || code[2] != 0xd1 || code[3] != 0xb8 ||
         code[STUB64_CALLER - 2] != 0x0f || code[STUB64_CALLER - 1] != 0x05)
         return {};
-    return static_cast<uint32_t>(rel32(code + 4));
+    return stub64{ static_cast<uint32_t>(rel32(code + 4)), start };
 }
 
 /*
