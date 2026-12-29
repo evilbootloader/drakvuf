@@ -119,6 +119,9 @@
 /* Most dentry components a path walk follows before it gives up: far above
  * any real path, far below a hang (linux_get_filepath_from_dentry). */
 #define DENTRY_WALK_MAX 256
+/* And the most text it collects: that many names of NAME_MAX, each with its slash. A name
+ * read from the guest can be 128 KiB, on every step. */
+#define DENTRY_PATH_MAX (DENTRY_WALK_MAX * 256)
 #include "linux.h"
 #include "linux-offsets.h"
 #include "linux-offsets-map.h"
@@ -253,6 +256,8 @@ char* linux_get_filepath_from_dentry(drakvuf_t drakvuf, addr_t dentry_addr)
         }
 
         g_free(name);
+        if (b->len > DENTRY_PATH_MAX)
+            break;
 
         dentry_addr = parent;
         ctx.addr = dentry_addr + drakvuf->offsets[DENTRY_D_PARENT];
@@ -350,6 +355,8 @@ bool linux_prepend_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t 
             g_string_prepend(b, "/");
         }
         g_free(name);
+        if (b->len > DENTRY_PATH_MAX)
+            return false;
 
         dentry = parent;
     }

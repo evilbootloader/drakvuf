@@ -277,6 +277,38 @@ START_TEST(test_list_of_linux_ends)
 }
 END_TEST
 
+// Directories whose parents are each other, with a name as long as the guest likes
+START_TEST(test_path_of_a_file_is_bounded)
+{
+    static const uint64_t dentries[] = { 0x1010, 0x20000, 0x1000, 0x20000 };   // d_parent, d_name.name
+    static char name[100000];
+    drakvuf_t drakvuf = reader_start();
+    GString* b = g_string_new(NULL);
+
+    drakvuf->offsets[DENTRY_D_PARENT] = 0;
+    drakvuf->offsets[DENTRY_D_NAME] = 8;
+    drakvuf->offsets[QSTR_NAME] = 0;
+    memset(name, 'a', sizeof(name) - 1);
+    guest_map(0x1000, dentries, sizeof(dentries));
+    guest_map(0x20000, name, sizeof(name));
+    char* path = linux_get_filepath_from_dentry(drakvuf, 0x1000);
+    ck_assert(path && path[0] == '/' && path[1] == 'a');
+    ck_assert_uint_lt(strlen(path), 2 * sizeof(name));
+    g_free(path);
+    ck_assert(!linux_prepend_path(drakvuf, 0x1000, 0, 0, 0, b));
+    ck_assert_uint_lt(b->len, 2 * sizeof(name));
+
+    // Names a filesystem can have are all there, to the last step
+    memset(name, 0, sizeof(name));
+    memset(name, 'b', 255);
+    path = linux_get_filepath_from_dentry(drakvuf, 0x1000);
+    ck_assert_uint_eq(strlen(path), 256 * 256);
+    g_free(path);
+    g_string_free(b, TRUE);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 // A process at 0x10000 whose handle 4 is the key whose control block is kcbs[0], and each key's parent the next one
 static struct
 {
@@ -613,6 +645,7 @@ int main(void)
     tcase_add_test(tc_core, test_int3_of_the_guest_does_not_end_the_trace);
     tcase_add_test(tc_core, test_lists_of_windows_end);
     tcase_add_test(tc_core, test_list_of_linux_ends);
+    tcase_add_test(tc_core, test_path_of_a_file_is_bounded);
     tcase_add_test(tc_core, test_registry_path);
     tcase_add_test(tc_core, test_symbols_of_a_module);
     tcase_add_test(tc_core, test_build_id_of_a_module);

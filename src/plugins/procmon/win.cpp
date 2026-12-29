@@ -173,8 +173,8 @@ struct process_visitor_ctx
 /*
  * A UNICODE_STRING of a process, which that process or its creator filled in. GetCommandLineW gives a
  * program the characters up to the NUL whatever Length says, so whoever goes by Length can be shown less:
- * read to the NUL here. MaximumLength is not looked at, and an unpaired surrogate is replaced, for either
- * would otherwise make the text unreadable (vmi_read_unicode_str).
+ * read to the NUL here. MaximumLength is not looked at, and an unpaired surrogate is replaced, as
+ * vmi_read_unicode_str does.
  */
 static std::optional<std::string> read_text(drakvuf_t drakvuf, access_context_t ctx, addr_t string, size_t pointer_size)
 {
