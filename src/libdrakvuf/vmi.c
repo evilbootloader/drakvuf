@@ -960,6 +960,25 @@ static void run_trap_ah_cb(drakvuf_t drakvuf, drakvuf_trap_t* trap)
 }
 
 /*
+ * Where the INT3 itself is. Prefixes count in the length of the instruction, and may leave it on the next page
+ * of the guest, which is in any other frame. ~0 when it is not mapped any more. Call with the VMI lock held.
+ */
+static addr_t int3_event_pa(drakvuf_t drakvuf, const vmi_event_t* event)
+{
+    const interrupt_event_t* int3 = &event->interrupt_event;
+    const addr_t offset = int3->offset + int3->insn_length - 1;
+    addr_t pa;
+
+    if (int3->gfn == ~(addr_t)0)
+        return ~(addr_t)0;
+    if (offset < VMI_PS_4KB)
+        return (int3->gfn << 12) + offset;
+    if (VMI_SUCCESS == vmi_pagetable_lookup(drakvuf->vmi, event->x86_regs->cr3, int3->gla + int3->insn_length - 1, &pa))
+        return pa;
+    return ~(addr_t)0;
+}
+
+/*
  * Without parallel events this runs with the VMI lock held throughout. With
  * parallel events the lock is only taken to access the trap tables, the
  * callbacks take it when they need it.
@@ -967,12 +986,12 @@ static void run_trap_ah_cb(drakvuf_t drakvuf, drakvuf_trap_t* trap)
 static event_response_t _int3_cb(drakvuf_t drakvuf, vmi_event_t* event)
 {
     event_response_t rsp = 0;
-    addr_t pa = (event->interrupt_event.gfn << 12)
-        + event->interrupt_event.offset + event->interrupt_event.insn_length - 1;
 
     drakvuf_lock_and_get_vmi(drakvuf);
 
     flush_vmi(drakvuf);
+
+    addr_t pa = int3_event_pa(drakvuf, event);
 
 #ifdef DRAKVUF_DEBUG
     reg_t cr3 = event->x86_regs->cr3;
@@ -992,13 +1011,13 @@ static event_response_t _int3_cb(drakvuf_t drakvuf, vmi_event_t* event)
          */
         uint8_t test = 0;
 
-        if ( VMI_FAILURE == vmi_read_8_pa(drakvuf->vmi, pa, &test) )
-        {
-            fprintf(stderr, "Critical error in int3 callback, can't read page\n");
-            drakvuf->interrupted = -1;
-            drakvuf_release_vmi(drakvuf);
-            return 0;
-        }
+        /*
+         * The guest decides what is at this address, so none of it ends the trace. Unmapped since: it runs into
+         * its own page fault when it is resumed. Mapped, but not to memory that can be read: a breakpoint of ours
+         * was never there.
+         */
+        if ( pa != ~(addr_t)0 && VMI_FAILURE == vmi_read_8_pa(drakvuf->vmi, pa, &test) )
+            test = bp;
 
         if (test == bp)
         {

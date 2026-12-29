@@ -2,8 +2,11 @@
 
 #include <check.h>
 
+static unsigned hits;
+
 static event_response_t trap_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
+    hits++;
     return VMI_EVENT_RESPONSE_NONE;
 }
 
@@ -113,6 +116,55 @@ START_TEST(test_no_page_for_a_frame_that_has_no_memory)
 }
 END_TEST
 
+// The guest runs an INT3 with prefixes, length bytes in all, that starts at gla in the frame gfn. Returns "reinject"
+static int guest_runs_int3(addr_t gfn, addr_t gla, uint32_t length)
+{
+    x86_registers_t regs = { .rip = gla };
+    vmi_event_t event = *guest.int3;
+
+    event.x86_regs = &regs;
+    event.interrupt_event.gfn = gfn;
+    event.interrupt_event.gla = gla;
+    event.interrupt_event.offset = gla & 0xfff;
+    event.interrupt_event.insn_length = length;
+    event.interrupt_event.reinject = -1;
+    event.callback((vmi_instance_t)&guest, &event);
+    return event.interrupt_event.reinject;
+}
+
+// Whatever INT3 the guest runs, wherever it lies, is answered and does not end the trace
+START_TEST(test_int3_of_the_guest_does_not_end_the_trace)
+{
+    drakvuf_t drakvuf = engine_start();
+    uint8_t int3 = TRAP;
+
+    // 66 CC over the end of a page. The next frame has no memory, the next page is somewhere else
+    g_hash_table_add(guest.no_memory, GSIZE_TO_POINTER(0x201));
+    guest.cr3_va = 0x401000;
+    guest.cr3_pa = 0x300 << 12;
+    frame_write(guest.cr3_pa, 1, &int3);
+    ck_assert_int_eq(guest_runs_int3(0x200, 0x400fff, 2), 1);
+    ck_assert_int_eq(drakvuf->interrupted, 0);
+
+    // The same onto a function that has a breakpoint
+    drakvuf_trap_t trap = breakpoint_trap();
+    uint8_t code = 0x55;
+    frame_write(guest.cr3_pa, 1, &code);
+    ck_assert(inject_trap_pa(drakvuf, &trap, guest.cr3_pa));
+    hits = 0;
+    ck_assert_int_eq(guest_runs_int3(0x200, 0x400fff, 2), 0);
+    ck_assert_uint_eq(hits, 1);
+
+    // In a frame that cannot be read; in a page unmapped since, or whose second page is: it runs again and faults
+    ck_assert_int_eq(guest_runs_int3(0x201, 0x500010, 1), 1);
+    ck_assert_int_eq(guest_runs_int3(~(addr_t)0, 0x500010, 1), 0);
+    ck_assert_int_eq(guest_runs_int3(0x200, 0x600fff, 2), 0);
+    ck_assert_int_eq(drakvuf->interrupted, 0);
+    ck_assert_uint_eq(hits, 1);
+    engine_stop(drakvuf);
+}
+END_TEST
+
 int main(void)
 {
     Suite* s = suite_create("libdrakvuf");
@@ -121,6 +173,7 @@ int main(void)
     tcase_add_test(tc_core, test_shadow_pages_are_bounded);
     tcase_add_test(tc_core, test_breakpoints_on_more_pages_are_refused);
     tcase_add_test(tc_core, test_no_page_for_a_frame_that_has_no_memory);
+    tcase_add_test(tc_core, test_int3_of_the_guest_does_not_end_the_trace);
     suite_add_tcase(s, tc_core);
 
     SRunner* sr = srunner_create(s);
