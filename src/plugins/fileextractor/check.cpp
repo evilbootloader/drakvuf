@@ -1,6 +1,7 @@
 #include "plugins/plugins_ex.h"
 #include "plugins/helpers/exclude_matcher.h"
 #include "plugins/helpers/pending_returns.h"
+#include "plugins/helpers/linux_compat_syscall.h"
 #include "private.h"
 
 #include <unistd.h>
@@ -292,6 +293,47 @@ START_TEST(test_long_name_is_not_excluded)
 }
 END_TEST
 
+START_TEST(test_linux_numbers_of_the_64_bit_entry)
+{
+    bool x32 = true;
+    ck_assert_uint_eq(linux_compat::x64_number(1, &x32), 1);
+    ck_assert(!x32);
+
+    // The kernel looks at the low half of the register
+    ck_assert_uint_eq(linux_compat::x64_number(0xdeadbeef00000012, &x32), 18);
+    ck_assert(!x32);
+
+    // x32: write by the number of x86-64, writev and pwritev2 by their own
+    ck_assert_uint_eq(linux_compat::x64_number(0x40000001, &x32), 1);
+    ck_assert(x32);
+    ck_assert_uint_eq(linux_compat::x64_number(0xdeadbeef40000204, &x32), 20);
+    ck_assert(x32);
+    ck_assert_uint_eq(linux_compat::x64_number(0x40000223, &x32), 328);
+
+    // Not a syscall of either: -1 is what a tracer writes to have none run
+    ck_assert_uint_gt(linux_compat::x64_number(0x40000200, &x32), 0x1000);
+    ck_assert_uint_eq(linux_compat::x64_number(0xffffffffffffffff, &x32), 0xffffffff);
+    ck_assert(!x32);
+}
+END_TEST
+
+START_TEST(test_linux_32_bit_arguments_of_two_halves)
+{
+    // pwritev2(fd, iov, iovcnt, pos_low, pos_high, flags)
+    uint64_t pwritev2[6] = { 3, 0x8048000, 2, 0xfffff000, 0x2, 0x10 };
+    linux_compat::to_x64_args(379, pwritev2);
+    ck_assert_uint_eq(pwritev2[3], 0x2fffff000);
+    ck_assert_uint_eq(pwritev2[5], 0x10);
+
+    // fallocate(fd, mode, offset_low, offset_high, length_low, length_high)
+    uint64_t fallocate[6] = { 3, 1, 0x1000, 0x1, 0x2000, 0x3 };
+    linux_compat::to_x64_args(324, fallocate);
+    ck_assert_uint_eq(fallocate[1], 1);
+    ck_assert_uint_eq(fallocate[2], 0x100001000);
+    ck_assert_uint_eq(fallocate[3], 0x300002000);
+}
+END_TEST
+
 static Suite* fileextractor_suite(void)
 {
     Suite* s = suite_create("fileextractor");
@@ -305,6 +347,8 @@ static Suite* fileextractor_suite(void)
     tcase_add_test(tc_core, test_calls_of_an_ended_process_go);
     tcase_add_test(tc_core, test_changed_buffer_is_seen);
     tcase_add_test(tc_core, test_long_name_is_not_excluded);
+    tcase_add_test(tc_core, test_linux_numbers_of_the_64_bit_entry);
+    tcase_add_test(tc_core, test_linux_32_bit_arguments_of_two_halves);
     suite_add_tcase(s, tc_core);
     return s;
 }

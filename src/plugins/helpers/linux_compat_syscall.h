@@ -110,7 +110,8 @@
  * syscall entry themselves (filetracer, fileextractor, memdump): which
  * function dispatches them, where their number and arguments are, and which
  * x86-64 syscall each one is. A 32-bit process is invisible to a plugin that
- * hooks do_syscall_64 alone.
+ * hooks do_syscall_64 alone. And the numbers of the x32 ABI, which do come
+ * through do_syscall_64 (x64_number).
  */
 
 #include <cstdint>
@@ -190,6 +191,11 @@ enum : uint16_t
     NR_mmap2 = 192,
     NR_truncate64 = 193,
     NR_ftruncate64 = 194,
+    NR_fallocate = 324,
+    NR_preadv = 333,
+    NR_pwritev = 334,
+    NR_preadv2 = 378,
+    NR_pwritev2 = 379,
 };
 
 struct translation
@@ -244,6 +250,8 @@ inline const translation translations[] =
     { 125, 10, "mprotect" },
     { 133, 81, "fchdir" },
     { NR_llseek, 8, "_llseek" },
+    { 145, 19, "readv" },
+    { 146, 20, "writev" },
     { 163, 25, "mremap" },
     { NR_pread64, 17, "pread64" },
     { NR_pwrite64, 18, "pwrite64" },
@@ -273,10 +281,18 @@ inline const translation translations[] =
     { 305, 267, "readlinkat" },
     { 306, 268, "fchmodat" },
     { 307, 269, "faccessat" },
+    { 313, 275, "splice" },
+    { NR_fallocate, 285, "fallocate" },
+    { NR_preadv, 295, "preadv" },
+    { NR_pwritev, 296, "pwritev" },
     { 348, 311, "process_vm_writev" },
     { 353, 316, "renameat2" },
     { 356, 319, "memfd_create" },
+    { 377, 326, "copy_file_range" },
+    { NR_preadv2, 327, "preadv2" },
+    { NR_pwritev2, 328, "pwritev2" },
     { 380, 329, "pkey_mprotect" },
+    { 425, 425, "io_uring_setup" },
     { 437, 437, "openat2" },
 };
 
@@ -314,8 +330,17 @@ inline void to_x64_args(uint64_t i386_nr, uint64_t args[6])
             break;
         case NR_pread64:
         case NR_pwrite64:
-            // (fd, buf, count, pos_low, pos_high)
+        case NR_preadv:
+        case NR_pwritev:
+        case NR_preadv2:
+        case NR_pwritev2:
+            // (fd, buf or iov, count, pos_low, pos_high[, flags])
             args[3] = join64(args[3], args[4]);
+            break;
+        case NR_fallocate:
+            // (fd, mode, offset_low, offset_high, length_low, length_high)
+            args[2] = join64(args[2], args[3]);
+            args[3] = join64(args[4], args[5]);
             break;
         case NR_truncate64:
         case NR_ftruncate64:
@@ -334,6 +359,50 @@ inline void to_x64_args(uint64_t i386_nr, uint64_t args[6])
         default:
             break;
     }
+}
+
+/*
+ * x32, the 64-bit entry's other ABI: a 64-bit process sets bit 30 of the
+ * number. Pointers and arguments are as in x86-64, but an iovec has the 32-bit
+ * layout. Whether the kernel has the ABI is its build's choice; without it the
+ * call fails.
+ */
+static constexpr uint32_t X32_SYSCALL_BIT = 0x40000000;
+static constexpr uint32_t X32_SYSCALLS = 1024;
+
+// The x32 syscalls the plugins handle that have a number of their own. The
+// others below 512 have the x86-64 one.
+struct x32_number
+{
+    uint16_t x32;
+    uint16_t x64;
+};
+
+inline const x32_number x32_numbers[] =
+{
+    { 515, 19 },        // readv
+    { 516, 20 },        // writev
+    { 534, 295 },       // preadv
+    { 535, 296 },       // pwritev
+    { 546, 327 },       // preadv2
+    { 547, 328 },       // pwritev2
+};
+
+/*
+ * The x86-64 syscall that number `nr` of do_syscall_64 is, and whether it was
+ * made as an x32 one. The kernel looks at the low 32 bits alone. A number it
+ * has no syscall for stays one that no plugin knows.
+ */
+inline uint64_t x64_number(uint64_t nr, bool* x32)
+{
+    const uint32_t low = static_cast<uint32_t>(nr);
+    *x32 = low >= X32_SYSCALL_BIT && low - X32_SYSCALL_BIT < X32_SYSCALLS;
+    if (!*x32)
+        return low;
+    for (const auto& n : x32_numbers)
+        if (n.x32 == low - X32_SYSCALL_BIT)
+            return n.x64;
+    return low - X32_SYSCALL_BIT < 512 ? low - X32_SYSCALL_BIT : low;
 }
 
 } // namespace linux_compat
