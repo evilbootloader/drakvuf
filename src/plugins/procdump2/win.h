@@ -298,7 +298,7 @@ private:
     bool is_handled_process(vmi_pid_t, addr_t process_base);
     bool has_ended(addr_t process_base);
     procdump2_ns::process_key key_of(addr_t process_base);
-    bool is_host_process(addr_t process);
+    bool is_host_of_older(std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     bool is_plugin_active();
     void collect_regions(std::shared_ptr<procdump2_ns::win_procdump2_ctx> ctx);
     bool prepare_minidump(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);

@@ -29,6 +29,11 @@ is injected with `STATUS_SUCCESS`. The task requires to suspend target process.
 This is done to avoid poluting the callee context with function injection.
 Though this is a subject for change.
 
+The caller waits until the target is dumped. If the caller is a target too, its
+own task waits for the older ones among those it waits for, so processes that end
+each other are all dumped. A process that ends itself by a real handle
+terminates self.
+
 #### The self-terminating process return from `PsSuspendProcess`
 
 For some reasons the suspended process could wake up:

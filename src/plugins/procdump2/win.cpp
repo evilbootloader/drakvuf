@@ -359,11 +359,7 @@ event_response_t win_procdump2::terminate_process_cb(drakvuf_t,
         return VMI_EVENT_RESPONSE_NONE;
 
     /* The host process could become a target one. So dispatch wake up first. */
-    if (is_handled_process(info->attached_proc_data.pid, info->attached_proc_data.base_addr))
-        return VMI_EVENT_RESPONSE_NONE;
-
-    if ( dispatch_new(info) )
-        return VMI_EVENT_RESPONSE_NONE;
+    dispatch_new(info);
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -1037,7 +1033,7 @@ bool win_procdump2::dispatch_pending_on_run(drakvuf_trap_info_t* info,
 {
     bool result = false;
 
-    if (is_host_process(ctx->target_process_base()))
+    if (is_host_of_older(ctx))
     {
         /* Scenario:
             * - On `stop_impl()` two process detected: P1, P2
@@ -1166,16 +1162,20 @@ bool win_procdump2::dispatch_new_get_target_info(drakvuf_trap_info_t* info,
     }
     else
     {
-        is_hosted = true;
+        addr_t dtb = 0;
+        if ( !drakvuf_get_process_by_handle(drakvuf, info, handle, &target_process_base, &dtb) )
+            return false;
+
         /* Delay suspend target process.
          *
          * This is not optimal to delay suspend. But we reuse code path
          * with stop method which implements this logic. Thus we reduce
          * code complexity.
+         *
+         * A handle to the caller itself is no other process: the caller would
+         * wait for its own dump, which waits for the caller.
          */
-        addr_t dtb = 0;
-        if ( !drakvuf_get_process_by_handle(drakvuf, info, handle, &target_process_base, &dtb) )
-            return false;
+        is_hosted = target_process_base != info->attached_proc_data.base_addr;
 
         if ( !drakvuf_get_process_pid(drakvuf, target_process_base, &target_process_pid) )
             return false;
@@ -1818,21 +1818,21 @@ process_key win_procdump2::key_of(addr_t process_base)
     return { process_base, create_time };
 }
 
-bool win_procdump2::is_host_process(addr_t process)
+/* Whether the target of the task has a thread that waits to end another process.
+ *
+ * Only a task that is older than this one counts. Processes can end each other, in a ring of any
+ * length: if each waited for the next, none would be dumped. This way the oldest never waits.
+ */
+bool win_procdump2::is_host_of_older(std::shared_ptr<win_procdump2_ctx> task)
 {
-    for (auto& [pid, ctx]: this->active)
+    auto is_host = [&](const auto& tasks)
     {
-        if (ctx->is_hosted && (ctx->host_processes_bases.find(process) != ctx->host_processes_bases.end()))
-            return true;
-    }
-
-    for (auto& [pid, ctx]: this->pending)
-    {
-        if (ctx->is_hosted && (ctx->host_processes_bases.find(process) != ctx->host_processes_bases.end()))
-            return true;
-    }
-
-    return false;
+        for (auto& [pid, ctx] : tasks)
+            if (ctx->idx < task->idx && ctx->is_hosted && ctx->host_processes_bases.count(task->target_process_base()))
+                return true;
+        return false;
+    };
+    return is_host(this->active) || is_host(this->pending);
 }
 
 static bool collect_mmvad(drakvuf_t drakvuf, mmvad_info_t* mmvad,
