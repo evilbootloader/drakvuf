@@ -392,10 +392,8 @@ bool win_get_last_error(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t* 
 
     addr_t eprocess = win_get_current_process(drakvuf, info);
     addr_t cr3 = 0;
-    vmi_pid_t pid = 0;
-    if (eprocess && win_get_process_pid(drakvuf, eprocess, &pid))
-        if (VMI_SUCCESS != vmi_pid_to_dtb(vmi, pid, &cr3))
-            return false;
+    if (eprocess && !win_get_process_dtb(drakvuf, eprocess, &cr3))
+        return false;
 
     addr_t teb = win_get_current_thread_teb(drakvuf, info);
     if (!teb)
@@ -1121,12 +1119,10 @@ static bool enumerate_modules_visitor(drakvuf_t drakvuf, module_info_t* module_i
 
 bool win_enumerate_process_modules(drakvuf_t drakvuf, addr_t eprocess, process_const_module_visitor_t visitor_func, void* visitor_ctx)
 {
-    vmi_instance_t vmi = drakvuf_vmi(drakvuf);
-
     vmi_pid_t pid;
     addr_t dtb;
     if (win_get_process_pid(drakvuf, eprocess, &pid) &&
-        vmi_pid_to_dtb(vmi, pid, &dtb) == VMI_SUCCESS)
+        win_get_process_dtb(drakvuf, eprocess, &dtb))
     {
         addr_t module_list_head;
         ACCESS_CONTEXT(ctx,
@@ -1241,14 +1237,9 @@ bool win_get_wow_context(drakvuf_t drakvuf, addr_t ethread, addr_t* wow_ctx)
     if (!wow64process)
         return false;
 
-    pid_t pid;
-
-    if (!win_get_process_pid(drakvuf, eprocess, &pid))
-        return false;
-
+    // Not by its PID: LibVMI looks that up in the list of processes, from which a driver can take this one
     ctx.translate_mechanism = VMI_TM_PROCESS_DTB;
-
-    if (vmi_pid_to_dtb(drakvuf_vmi(drakvuf), pid, &ctx.dtb) != VMI_SUCCESS)
+    if (!win_get_process_dtb(drakvuf, eprocess, &ctx.dtb))
         return false;
 
     addr_t self_teb_ptr;
@@ -1409,7 +1400,7 @@ bool win_enumerate_processes_with_module( drakvuf_t drakvuf, const char* module_
                 .translate_mechanism = VMI_TM_PROCESS_DTB
             );
 
-            if ( vmi_pid_to_dtb( drakvuf_vmi(drakvuf), pid, &ctx.dtb ) == VMI_SUCCESS )
+            if ( win_get_process_dtb( drakvuf, current_process, &ctx.dtb ) )
             {
                 addr_t wow_peb = win_get_wow_peb( drakvuf, &ctx, current_process ) ;
 

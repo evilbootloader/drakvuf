@@ -309,6 +309,28 @@ START_TEST(test_lists_of_windows_end)
 }
 END_TEST
 
+// A driver took the process out of the list of processes: what the kernel's objects say of it is all there still
+START_TEST(test_wow64_thread_of_a_process_in_no_list)
+{
+    static const uint64_t thread[] = { 0x3000, 0x2000 };            // Teb, Process
+    static const uint64_t process[] = { 0x4000, 0x1aa000, 77 };     // Wow64Process, DirectoryTableBase, UniqueProcessId
+    static const uint64_t teb[] = { 0, 0x5000 };                    // TlsSlots
+    drakvuf_t drakvuf = reader_start();
+    addr_t wow_ctx = 0;
+
+    drakvuf->offsets[KTHREAD_PROCESS] = 8;
+    drakvuf->offsets[EPROCESS_PDBASE] = 8;
+    drakvuf->offsets[EPROCESS_PID] = 16;
+    guest_map(0x1000, thread, sizeof(thread));
+    guest_map(0x2000, process, sizeof(process));
+    guest_map(0x3000, teb, sizeof(teb));
+    ck_assert(win_get_wow_context(drakvuf, 0x1000, &wow_ctx));
+    ck_assert_uint_eq(wow_ctx & ~0xfffULL, 0x5000);
+    ck_assert_uint_eq(guest.dtb, 0x1aa000);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 START_TEST(test_list_of_linux_ends)
 {
     drakvuf_t drakvuf = reader_start();
@@ -916,6 +938,7 @@ int main(void)
     tcase_add_test(tc_core, test_views_the_guest_emptied_end_the_trace);
     tcase_add_test(tc_core, test_int3_of_the_guest_does_not_end_the_trace);
     tcase_add_test(tc_core, test_lists_of_windows_end);
+    tcase_add_test(tc_core, test_wow64_thread_of_a_process_in_no_list);
     tcase_add_test(tc_core, test_list_of_linux_ends);
     tcase_add_test(tc_core, test_path_of_a_file_is_bounded);
     tcase_add_test(tc_core, test_path_without_its_beginning_says_so);

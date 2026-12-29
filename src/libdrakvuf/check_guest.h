@@ -50,6 +50,7 @@ static struct
     uint64_t reads;                 // of virtual memory
     uint64_t reads_max;             // they fail from here on, so that no walk lasts for ever
     size_t bytes;                   // those reads asked for
+    addr_t dtb;                     // the last read of an address was to go through
     addr_t cr3_va, cr3_pa;          // the one translation vmi_pagetable_lookup knows, by page
     addr_t ksym;                    // what every kernel symbol points to
     size_t unicode_length;          // of the characters that stand for a UNICODE_STRING
@@ -360,8 +361,14 @@ status_t vmi_read_32(vmi_instance_t vmi, const access_context_t* ctx, uint32_t* 
     return va_read(ctx->addr, sizeof(*value), value, NULL);
 }
 
+status_t vmi_read_64(vmi_instance_t vmi, const access_context_t* ctx, uint64_t* value)
+{
+    return va_read(ctx->addr, sizeof(*value), value, NULL);
+}
+
 status_t vmi_read_addr(vmi_instance_t vmi, const access_context_t* ctx, addr_t* value)
 {
+    guest.dtb = ctx->dtb;
     return va_read(ctx->addr, sizeof(*value), value, NULL);
 }
 
@@ -378,6 +385,12 @@ status_t vmi_read_32_va(vmi_instance_t vmi, addr_t vaddr, vmi_pid_t pid, uint32_
 status_t vmi_read_addr_va(vmi_instance_t vmi, addr_t vaddr, vmi_pid_t pid, addr_t* value)
 {
     return va_read(vaddr, sizeof(*value), value, NULL);
+}
+
+// By the guest's list of processes, in which none is
+status_t vmi_pid_to_dtb(vmi_instance_t vmi, vmi_pid_t pid, addr_t* dtb)
+{
+    return VMI_FAILURE;
 }
 
 char* vmi_read_str(vmi_instance_t vmi, const access_context_t* ctx)
