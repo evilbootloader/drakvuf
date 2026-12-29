@@ -132,6 +132,7 @@
 #include <cassert>
 
 #include <algorithm>
+#include <optional>
 #include <vector>
 
 #include "plugins/plugins.h"
@@ -674,11 +675,48 @@ static event_response_t udp_send_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info
 
 /* ----------------------------------------------------- */
 
-static void print_dns_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, socketmon* sm, const char* dns_name)
+/*
+ * A name can be in a page that is not in memory yet: the function reads it
+ * after this, and the page comes in then. The record says so with null, which
+ * "" is not.
+ */
+static void print_dns_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, socketmon* sm, const std::optional<std::string>& dns_name)
 {
+    std::optional<fmt::Estr<std::string>> name;
+    if (dns_name)
+        name = fmt::Estr(*dns_name);
     fmt::print(sm->format, "socketmon", drakvuf, info,
-        keyval("DnsName", fmt::Estr(dns_name ?: ""))
+        keyval("DnsName", name)
     );
+}
+
+static std::optional<std::string> read_dns_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t addr)
+{
+    char* text = drakvuf_read_ascii_str(drakvuf, info, addr);
+    if (!text)
+        return {};
+    std::string name(text);
+    g_free(text);
+    return name;
+}
+
+static std::optional<std::string> read_wide_dns_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t addr)
+{
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3,
+        .addr = addr
+    );
+    vmi_lock_guard vmi(drakvuf);
+    // Counts the NUL: 0 is a name that cannot be read to its end
+    if (!drakvuf_wchar_string_length(drakvuf, &ctx))
+        return {};
+    unicode_string_t* text = drakvuf_read_wchar_string(drakvuf, &ctx);
+    if (!text)
+        return {};
+    std::string name(text->contents ? (const char*)text->contents : "");
+    vmi_free_unicode_str(text);
+    return name;
 }
 
 static event_response_t trap_DnsQuery_A_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
@@ -688,10 +726,7 @@ static event_response_t trap_DnsQuery_A_cb(drakvuf_t drakvuf, drakvuf_trap_info_
 
     addr_t domain_name_addr = drakvuf_get_function_argument(drakvuf, info, 1);
 
-    char* dns_name = drakvuf_read_ascii_str(drakvuf, info, domain_name_addr);
-
-    print_dns_info(drakvuf, info, sm, dns_name);
-    g_free(dns_name);
+    print_dns_info(drakvuf, info, sm, read_dns_name(drakvuf, info, domain_name_addr));
 
     return 0;
 }
@@ -702,27 +737,8 @@ static event_response_t trap_DnsQuery_W_cb(drakvuf_t drakvuf, drakvuf_trap_info_
     socketmon* sm = (socketmon*)target->plugin;
 
     addr_t domain_name_addr = drakvuf_get_function_argument(drakvuf, info, 1);
-    unicode_string_t* domain_name_us = nullptr;
 
-    ACCESS_CONTEXT(ctx);
-    ctx.translate_mechanism = VMI_TM_PROCESS_DTB;
-    ctx.dtb = info->regs->cr3;
-    ctx.addr = domain_name_addr;
-
-    {
-        vmi_lock_guard vmi_lg(drakvuf);
-        domain_name_us = drakvuf_read_wchar_string(drakvuf, &ctx);
-    }
-
-    if (domain_name_us)
-    {
-        print_dns_info(drakvuf, info, sm, (char*)domain_name_us->contents);
-    }
-    else
-    {
-        PRINT_DEBUG("[SOCKETMON] Error, getting unicode domain name string in %s()", __FUNCTION__);
-    }
-    vmi_free_unicode_str(domain_name_us);
+    print_dns_info(drakvuf, info, sm, read_wide_dns_name(drakvuf, info, domain_name_addr));
 
     return 0;
 }
@@ -731,44 +747,26 @@ static event_response_t trap_DnsQuery_W_cb(drakvuf_t drakvuf, drakvuf_trap_info_
 template <typename dns_query_ex_w_string_t>
 static event_response_t trap_DnsQueryExW_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
-    unicode_string_t* domain_name_us = nullptr;
     hook_target_entry_t* target = (hook_target_entry_t*)info->trap->data;
     socketmon* sm = (socketmon*)target->plugin;
 
-    addr_t domain_name_addr = drakvuf_get_function_argument(drakvuf, info, 1);
-
+    // Read strange function-specific string
+    dns_query_ex_w_string_t function_specific_string;
+    bool read = false;
     {
-        dns_query_ex_w_string_t function_specific_string;
-        uint32_t struct_size = sizeof(function_specific_string);
-
-        ACCESS_CONTEXT(ctx);
-        ctx.translate_mechanism = VMI_TM_PROCESS_DTB;
-        ctx.dtb = info->regs->cr3;
-        ctx.addr = domain_name_addr;
-
+        ACCESS_CONTEXT(ctx,
+            .translate_mechanism = VMI_TM_PROCESS_DTB,
+            .dtb = info->regs->cr3,
+            .addr = drakvuf_get_function_argument(drakvuf, info, 1)
+        );
         auto vmi = vmi_lock_guard(drakvuf);
-
-        // Read strange function-specific string
-        if ( VMI_FAILURE == vmi_read(vmi, &ctx, struct_size, &function_specific_string, NULL) )
-        {
-            PRINT_DEBUG("[SOCKETMON] Error, getting unicode domain name string from 'strange string' in %s()", __FUNCTION__);
-            return 0;
-        }
-
-        ctx.addr = function_specific_string.pBuffer;
-        domain_name_us = drakvuf_read_wchar_string(drakvuf, &ctx);
+        read = VMI_SUCCESS == vmi_read(vmi, &ctx, sizeof(function_specific_string), &function_specific_string, NULL);
     }
 
-    if (domain_name_us)
-    {
-        print_dns_info(drakvuf, info, sm, (char*)domain_name_us->contents);
-    }
-    else
-    {
-        PRINT_DEBUG("[SOCKETMON] Error, getting unicode domain name string in %s()", __FUNCTION__);
-    }
-
-    vmi_free_unicode_str(domain_name_us);
+    std::optional<std::string> name;
+    if (read)
+        name = read_wide_dns_name(drakvuf, info, function_specific_string.pBuffer);
+    print_dns_info(drakvuf, info, sm, name);
 
     return 0;
 }
@@ -791,10 +789,7 @@ static event_response_t trap_DnsQueryExA_cb(drakvuf_t drakvuf, drakvuf_trap_info
 
     addr_t domain_name_addr = drakvuf_get_function_argument(drakvuf, info, 1);
 
-    char* dns_name = drakvuf_read_ascii_str(drakvuf, info, domain_name_addr);
-
-    print_dns_info(drakvuf, info, sm, dns_name);
-    g_free(dns_name);
+    print_dns_info(drakvuf, info, sm, read_dns_name(drakvuf, info, domain_name_addr));
 
     return 0;
 }
@@ -805,7 +800,6 @@ static event_response_t trap_DnsQueryEx_cb(drakvuf_t drakvuf, drakvuf_trap_info_
     hook_target_entry_t* target = (hook_target_entry_t*)info->trap->data;
     socketmon* sm = (socketmon*)target->plugin;
 
-    unicode_string_t* domain_name_us = nullptr;
     addr_t query_request_addr = drakvuf_get_function_argument(drakvuf, info, 1);
     int query_name_offset = drakvuf_get_process_address_width(drakvuf, info);
 
@@ -814,29 +808,11 @@ static event_response_t trap_DnsQueryEx_cb(drakvuf_t drakvuf, drakvuf_trap_info_
     ctx.dtb = info->regs->cr3;
     ctx.addr = query_request_addr + query_name_offset;
 
+    std::optional<std::string> name;
     addr_t query_name_addr = 0;
-    if (VMI_FAILURE == drakvuf_read_addr(drakvuf, info, &ctx, &query_name_addr))
-    {
-        PRINT_DEBUG("[SOCKETMON] Couldn't read query_name_addr in %s(...) trap. Unsupported.\n", info->trap->name);
-        return 0;
-    }
-
-    ctx.addr = query_name_addr;
-    {
-        auto vmi = vmi_lock_guard(drakvuf);
-        domain_name_us = drakvuf_read_wchar_string(drakvuf, &ctx);
-    }
-
-    if (domain_name_us)
-    {
-        print_dns_info(drakvuf, info, sm, (const char*)domain_name_us->contents);
-    }
-    else
-    {
-        PRINT_DEBUG("[SOCKETMON] Error, getting unicode domain name string in %s()", __FUNCTION__);
-    }
-
-    vmi_free_unicode_str(domain_name_us);
+    if (VMI_SUCCESS == drakvuf_read_addr(drakvuf, info, &ctx, &query_name_addr))
+        name = read_wide_dns_name(drakvuf, info, query_name_addr);
+    print_dns_info(drakvuf, info, sm, name);
 
     return 0;
 }
@@ -1278,10 +1254,11 @@ static event_response_t usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* i
 
     else if (target->target_name == "DnsQueryExW")
     {
-        if (plugin->pm == VMI_PM_IA32E)
+        // One of the two: the other layout's name is somewhere else
+        if (plugin->pm == VMI_PM_IA32E && !drakvuf_is_wow64(drakvuf, info))
             trap_DnsQueryExW_x64_cb(drakvuf, info);
-
-        trap_DnsQueryExW_x86_cb(drakvuf, info);
+        else
+            trap_DnsQueryExW_x86_cb(drakvuf, info);
     }
 
     return VMI_EVENT_RESPONSE_NONE;
