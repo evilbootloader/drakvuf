@@ -231,6 +231,7 @@ int drakvuf_plugins::start(const drakvuf_plugin_t plugin_id,
                         .hash_size = options->fileextractor_hash,
                         .extract_size = options->fileextractor_extract,
                         .exclude_file = options->fileextractor_exclude_file,
+                        .disable_sysret = options->disable_sysret,
                     };
                     this->plugins[plugin_id] = std::make_unique<fileextractor>(this->drakvuf, &config, this->output);
                     break;

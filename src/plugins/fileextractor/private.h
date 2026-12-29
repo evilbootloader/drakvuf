@@ -173,6 +173,7 @@ struct fileextractor_config
     uint64_t hash_size;
     uint64_t extract_size;
     const char* exclude_file;
+    bool disable_sysret;    // Linux: no breakpoint where system calls return, which every one of them would hit
 };
 
 namespace fileextractor_ns
