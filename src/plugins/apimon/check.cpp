@@ -367,6 +367,34 @@ START_TEST(test_refused)
 }
 END_TEST
 
+START_TEST(test_ends_in_call)
+{
+    auto call = [](std::vector<uint8_t> code)
+    {
+        uint8_t before[MAX_CALL] = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+        std::copy(code.begin(), code.end(), before + MAX_CALL - code.size());
+        return ends_in_call(before);
+    };
+    ck_assert(call({ 0xe8, 0x10, 0x20, 0x00, 0x00 }));                      // call rel32
+    ck_assert(call({ 0xff, 0xd0 }));                                        // call rax
+    ck_assert(call({ 0x41, 0xff, 0xd2 }));                                  // call r10
+    ck_assert(call({ 0xff, 0x13 }));                                        // call [rbx]
+    ck_assert(call({ 0xff, 0x14, 0xc8 }));                                  // call [rax+rcx*8]
+    ck_assert(call({ 0xff, 0x50, 0x18 }));                                  // call [rax+0x18]
+    ck_assert(call({ 0xff, 0x54, 0x24, 0x40 }));                            // call [rsp+0x40]
+    ck_assert(call({ 0xff, 0x15, 0x01, 0x02, 0x03, 0x00 }));                // call [rip+...]
+    ck_assert(call({ 0xff, 0x90, 0x00, 0x01, 0x00, 0x00 }));                // call [rax+0x100]
+    ck_assert(call({ 0xff, 0x94, 0x24, 0x00, 0x01, 0x00, 0x00 }));          // call [rsp+0x100]
+    ck_assert(call({ 0xff, 0x14, 0xc5, 0x00, 0x01, 0x00, 0x00 }));          // call [rax*8+0x100]
+
+    ck_assert(!call({}));
+    ck_assert(!call({ 0xff, 0x23 }));                                       // jmp [rbx]
+    ck_assert(!call({ 0xff, 0x25, 0x01, 0x02, 0x03, 0x00 }));               // jmp [rip+...]
+    ck_assert(!call({ 0x48, 0x83, 0xc4, 0x28 }));                           // add rsp, 0x28
+    ck_assert(!call({ 0xff, 0x15 }));                                       // a call cut short
+}
+END_TEST
+
 START_TEST(test_generated_key)
 {
     check_generated_key<uint64_t>(0xe35a172cd96214a0);
@@ -397,6 +425,7 @@ static Suite* unwind_suite(void)
     tcase_add_test(tc_core, test_indirect_entry);
     tcase_add_test(tc_core, test_leaf);
     tcase_add_test(tc_core, test_refused);
+    tcase_add_test(tc_core, test_ends_in_call);
     suite_add_tcase(s, tc_core);
 
     return s;

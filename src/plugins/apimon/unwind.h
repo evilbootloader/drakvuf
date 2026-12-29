@@ -301,6 +301,34 @@ inline bool undo_prologue(const reader& read, uint64_t base, runtime_function en
     return false;
 }
 
+constexpr size_t MAX_CALL = 7;
+
+// Whether the bytes before an address end in a call instruction, as they do
+// before a return address: call rel32, or call r/m with any addressing. The
+// same in 32-bit code. Other bytes can look like one.
+inline bool ends_in_call(const uint8_t (&code)[MAX_CALL])
+{
+    if (code[MAX_CALL - 5] == 0xe8)
+        return true;
+    for (size_t length = 2; length <= MAX_CALL; ++length)
+    {
+        const uint8_t* at = code + MAX_CALL - length;
+        const uint8_t mod = at[1] >> 6, rm = at[1] & 7;
+        if (at[0] != 0xff || ((at[1] >> 3) & 7) != 2)
+            continue;
+        size_t size = 2;
+        if (mod != 3 && rm == 4)
+            size += 1;      // SIB
+        if (mod == 1)
+            size += 1;
+        else if (mod == 2 || (mod == 0 && (rm == 5 || (rm == 4 && length > 2 && (at[2] & 7) == 5))))
+            size += 4;
+        if (size == length)
+            return true;
+    }
+    return false;
+}
+
 /*
  * From the frame `ctx` describes to its caller's, at the call: undo the
  * prologue of `entry` (nullptr for a leaf function, whose return address is

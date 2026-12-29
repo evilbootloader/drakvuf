@@ -164,6 +164,7 @@ struct apimon_call
     // the stack outside the system DLLs (apimon::find_caller)
     addr_t ret_addr;
     addr_t caller;
+    bool caller_known;      // or caller is ret_addr because the stack could not be followed
     std::optional<std::string> module_name;
 
     size_t heap_bytes() const
@@ -218,7 +219,7 @@ public:
     std::optional<std::string> resolve_module(drakvuf_t drakvuf, addr_t process, addr_t addr, vmi_pid_t pid);
     std::shared_ptr<const std::vector<x64_unwind::runtime_function>> unwind_table(
         drakvuf_t drakvuf, drakvuf_trap_info* info, const apimon_module& module);
-    addr_t find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t ret_addr);
+    addr_t find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t ret_addr, bool& known);
 
     // returned: false for a call whose return is not seen. It has no ReturnValue, and what it was
     // to fill in is not in its Arguments.

@@ -450,10 +450,12 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
     // (find_caller). FromModule stays the module of the return address
     // itself. No parentcaller, the next such address: no CAPE signature
     // reads it (community, 2026-11-11), and an x64 one costs a second walk.
+    auto unknown = keyval("CallerKnown", fmt::Rstr("no"));
     fmt::print(m_output_format, "apimon", drakvuf, info,
         keyval("Event", fmt::Rstr("api_called")),
         keyval("CLSID", clsid),
         keyval("Caller", fmt::Xval(call.caller)),
+        call.caller_known ? std::nullopt : std::make_optional(unknown),
         keyval("ReturnValue", fmt_retval),
         keyval("FromModule", module_opt),
         keyval("Arguments", fmt_args)
@@ -499,8 +501,8 @@ static event_response_t usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* i
 
     // Read at the hook: the registers holding the arguments are not preserved
     // across the call, and an in parameter may be freed or changed by then
-    apimon_call call{ target->target_name, target->clsid, &printers, {}, {}, ret_addr,
-        plugin->find_caller(drakvuf, info, ret_addr), std::nullopt };
+    apimon_call call{ target->target_name, target->clsid, &printers, {}, {}, ret_addr, 0, true, std::nullopt };
+    call.caller = plugin->find_caller(drakvuf, info, ret_addr, call.caller_known);
     auto& fmt_args = call.args;
 
     // All of them first: a buffer's length may be a later argument
@@ -870,6 +872,7 @@ std::optional<apimon_module> apimon::find_module(drakvuf_t drakvuf, addr_t proce
             this->unwind_tables.erase(table);
         }
     }
+
     // Didn't find in cache, try to resolve.
     //
     if (mapped)
@@ -1010,9 +1013,14 @@ std::shared_ptr<const std::vector<x64_unwind::runtime_function>> apimon::unwind_
  * frame chain; an x64 one is unwound with each system DLL's .pdata, as
  * RtlVirtualUnwind would (unwind.h). Where the stack cannot be followed --
  * unwind data not readable yet, a frame without a frame pointer -- the
- * return address itself, which is capemon's fallback too.
+ * return address itself, which is capemon's fallback too. `known` is false
+ * then, and the record says so: a sample that puts a system DLL's address on
+ * the stack and jumps to the function gets there as well.
+ *
+ * KNOWN GAP: a return address that does follow a call, and a stack made up
+ * to match the unwind data from there on, are believed.
  */
-addr_t apimon::find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t ret_addr)
+addr_t apimon::find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t ret_addr, bool& known)
 {
     // Deeper than a call from the sample normally is: system code on its
     // own (a thread pool, the loader) goes to the stack's end without one
@@ -1024,9 +1032,11 @@ addr_t apimon::find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t re
     const vmi_pid_t pid = info->proc_data.pid;
     const addr_t process = info->proc_data.base_addr;
 
+    known = true;
     auto module = find_module(drakvuf, process, ret_addr, pid);
     if (!module || !module->system)
         return ret_addr;
+    known = false;
 
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
@@ -1040,6 +1050,18 @@ addr_t apimon::find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t re
         return VMI_SUCCESS == vmi_read(vmi, &ctx, size, buf, &got) && got == size;
     };
 
+    // Nothing was called from here: a gadget the function is to "return" to
+    uint8_t before[x64_unwind::MAX_CALL];
+    if (!read(ret_addr - sizeof(before), before, sizeof(before)) || !x64_unwind::ends_in_call(before))
+        return ret_addr;
+
+    // The end of a stack is where Windows starts threads. Without the sample's
+    // code before it, the call is the system's own.
+    auto at_start = [&module]()
+    {
+        return module && !g_ascii_strcasecmp(module->name.c_str(), "ntdll.dll");
+    };
+
     if (drakvuf_process_is32bit(drakvuf, info))
     {
         // [ebp] the caller's saved EBP, [ebp+4] its return address
@@ -1051,11 +1073,19 @@ addr_t apimon::find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t re
             if (frame <= floor || frame - esp > MAX_STACK)
                 break;
             uint32_t link[2];
-            if (!read(frame, link, sizeof(link)) || !link[1])
+            if (!read(frame, link, sizeof(link)))
                 break;
+            if (!link[1])
+            {
+                known = at_start();
+                break;
+            }
             module = find_module(drakvuf, process, link[1], pid);
             if (!module || !module->system)
+            {
+                known = true;
                 return link[1];
+            }
             floor = frame;
             frame = link[0];
         }
@@ -1076,13 +1106,21 @@ addr_t apimon::find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t re
     {
         module = find_module(drakvuf, process, frame.rip, pid);
         if (!module || !module->system)
+        {
+            known = true;
             return frame.rip;
+        }
         auto table = unwind_table(drakvuf, info, *module);
         if (!table)
             break;
         const auto* entry = x64_unwind::lookup(*table, frame.rip - module->base);
-        if (!x64_unwind::step(read, module->base, entry, frame) || !frame.rip)
+        if (!x64_unwind::step(read, module->base, entry, frame))
             break;
+        if (!frame.rip)
+        {
+            known = at_start();
+            break;
+        }
     }
     return ret_addr;
 }
