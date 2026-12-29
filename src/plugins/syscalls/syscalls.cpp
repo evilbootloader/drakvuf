@@ -133,6 +133,11 @@ std::string syscalls_base::parse_argument(drakvuf_t drakvuf, drakvuf_trap_info_t
 {
     char* cstr = nullptr;
 
+    // Named by the 32 bits of its type. An option is an int to the kernel: with more above it in the
+    // register the call is the same, and had a number for a name that nobody looks for
+    if (arg.type == linux_intmask_prot_ || arg.type == linux_intopt_pr_ || arg.type == linux_intopt_arch_)
+        val = this->mask_value(arg, val);
+
     if ( arg.dir == DIR_IN || arg.dir == DIR_INOUT )
     {
         switch (arg.type)
