@@ -303,8 +303,9 @@ public:
 
     struct module_context_t
     {
+        addr_t eprocess = 0;        // a PID is used again
         std::optional<mmvad_info_t> mmvad;
-        bool is_hooked;
+        bool is_hooked = false;
         // Number of times ntdll.dll's VAD was looked for and not found yet.
         // A handful of retries covers the race where the very first
         // NtMapViewOfSection/NtProtectVirtualMemory call this plugin observes

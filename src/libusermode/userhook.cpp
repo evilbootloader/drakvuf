@@ -916,6 +916,11 @@ static void try_hook_ntdll(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhoo
 
     userhook::module_context_t* ctx = nullptr;
     auto it = plugin->proc_ntdll.find(proc_data.pid);
+    if (it != plugin->proc_ntdll.end() && it->second.eprocess != proc_data.base_addr)
+    {
+        plugin->proc_ntdll.erase(it);
+        it = plugin->proc_ntdll.end();
+    }
     bool need_lookup = (it == plugin->proc_ntdll.end());
     if (!need_lookup && !it->second.mmvad && it->second.ntdll_lookup_retries < max_ntdll_lookup_retries)
         need_lookup = true;
@@ -930,6 +935,7 @@ static void try_hook_ntdll(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhoo
         const bool wow64 = proc_data.bitness == PROC_TYPE_32 && drakvuf_get_page_mode(drakvuf) == VMI_PM_IA32E;
         ntdll_mmvad_visitor_ctx_t vctx{ plugin, wow64 ? "\\Windows\\SysWOW64\\ntdll.dll" : "\\Windows\\System32\\ntdll.dll", {}, {} };
         auto& entry = plugin->proc_ntdll[proc_data.pid];
+        entry.eprocess = proc_data.base_addr;
         drakvuf_traverse_mmvad(drakvuf, proc_data.base_addr, find_ntdll_mmvad_visitor, &vctx);
         // A Windows that has it in another directory: by its name, in the end
         if (!vctx.mmvad && entry.ntdll_lookup_retries + 1 >= max_ntdll_lookup_retries)
@@ -1272,6 +1278,13 @@ static event_response_t clean_process_address_space_hook_cb(drakvuf_t drakvuf, d
     }
 
     plugin->full.erase(cleaned_process_base);
+    auto forget = [cleaned_process_base](auto& states)
+    {
+        for (auto it = states.begin(); it != states.end(); )
+            it = it->second.eprocess == cleaned_process_base ? states.erase(it) : std::next(it);
+    };
+    forget(plugin->proc_ntdll);
+    forget(plugin->proc_main_image);
 
     return VMI_EVENT_RESPONSE_NONE;
 }
