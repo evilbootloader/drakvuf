@@ -430,6 +430,19 @@ status_t vmi_read_addr_ksym(vmi_instance_t vmi, const char* sym, addr_t* value)
     return VMI_SUCCESS;
 }
 
+// The one member a tested function asks the profile for itself
+json_object* vmi_get_kernel_json(vmi_instance_t vmi)
+{
+    return NULL;
+}
+
+status_t vmi_get_struct_member_offset_from_json(vmi_instance_t vmi, json_object* json, const char* struct_name,
+    const char* member, addr_t* offset)
+{
+    *offset = 0;
+    return !strcmp(struct_name, "mm_struct") && !strcmp(member, "mmap") ? VMI_SUCCESS : VMI_FAILURE;
+}
+
 win_ver_t vmi_get_winver(vmi_instance_t vmi)
 {
     return VMI_OS_WINDOWS_7;

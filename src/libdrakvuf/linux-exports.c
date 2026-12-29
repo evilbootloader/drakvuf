@@ -146,6 +146,8 @@
 // them are bounded. Both are far above anything real: a process has hundreds of
 // VMAs, a dynamic section a few dozen entries.
 #define VMA_WALK_MAX            65536
+// Steps down the kernel's tree of them, which with 2^31 VMAs is no deeper than this
+#define VMA_TREE_DEPTH_MAX      64
 #define DYNAMIC_ENTRIES_MAX     1024
 // The same for what else a module says of itself. ld.so and the kernel take entries
 // of these sizes only, and the kernel no more than 64 KiB of program headers. libc
@@ -785,14 +787,52 @@ next:
 }
 
 /*
+ * The vm_area_struct that contains vaddr by the red-black tree the kernels with
+ * the list have as well: some ten steps, however many mappings a process made
+ * to get past VMA_WALK_MAX. 0 when it is not found, which can also be because
+ * another vCPU changes the tree meanwhile.
+ */
+static addr_t find_vma_in_tree(drakvuf_t drakvuf, access_context_t ctx, addr_t mm_struct_address, addr_t vaddr)
+{
+    vmi_instance_t vmi = drakvuf_vmi(drakvuf);
+    const addr_t* offsets = drakvuf->offsets;
+    addr_t node = 0;
+
+    // Neither is the first member, so 0 is "not in the profile"
+    if (!offsets[VM_AREA_STRUCT_RB] || !offsets[RB_NODE_LEFT])
+        return 0;
+
+    ctx.addr = mm_struct_address + offsets[MM_STRUCT_MM_RB];
+    for (unsigned depth = 0; depth < VMA_TREE_DEPTH_MAX && VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &node) && node; depth++)
+    {
+        const addr_t vma = node - offsets[VM_AREA_STRUCT_RB];
+        addr_t vm_start, vm_end;
+
+        ctx.addr = vma + offsets[VM_AREA_STRUCT_START];
+        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &vm_start))
+            return 0;
+        ctx.addr = vma + offsets[VM_AREA_STRUCT_END];
+        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &vm_end))
+            return 0;
+
+        if (vaddr >= vm_start && vaddr < vm_end)
+            return vma;
+        ctx.addr = node + offsets[vaddr < vm_start ? RB_NODE_LEFT : RB_NODE_RIGHT];
+    }
+
+    return 0;
+}
+
+/*
  * The VMA that contains vaddr, as [*start, *end). Only on a kernel that still
  * keeps mm_struct.mmap and vm_area_struct.vm_next: 6.1 replaced the list with
  * a maple tree. A profile without the member leaves its offset at 0, which is
  * also the member's real offset on the kernels that have it (it is the first
  * field of mm_struct there), so the profile is asked for the member rather
- * than the offset tested. At most VMA_WALK_MAX entries are read: the list is
- * guest memory, and a cycle planted in it must cost a bounded number of
- * reads, never a vCPU thread for ever.
+ * than the offset tested. The list is walked when the tree does not have the
+ * address. At most VMA_WALK_MAX entries are read: the list is guest memory, and
+ * a cycle planted in it must cost a bounded number of reads, never a vCPU
+ * thread for ever.
  *
  * Returns false when the kernel has no list, the address is in no VMA, or a
  * read fails; *start and *end are untouched then.
@@ -835,9 +875,9 @@ static bool find_vma_at(drakvuf_t drakvuf, addr_t eprocess_base, addr_t vaddr, a
             return false;
     }
 
-    addr_t vma;
+    addr_t vma = find_vma_in_tree(drakvuf, ctx, mm_struct_address, vaddr);
     ctx.addr = mm_struct_address + mmap_rva;
-    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &vma))
+    if (!vma && VMI_FAILURE == vmi_read_addr(vmi, &ctx, &vma))
         return false;
 
     for (size_t n = 0; vma && n < VMA_WALK_MAX; n++)

@@ -911,6 +911,67 @@ START_TEST(test_build_id_of_a_module)
 }
 END_TEST
 
+// A process with more mappings than a walk of their list goes through: the kernel's tree of them has them all
+START_TEST(test_mapping_of_an_address)
+{
+    // vm_start, vm_end, vm_next, vm_file, then the node: colour, right, left
+    enum { VMA = 0x100000, NODE = 32, MANY = 70000, FAR = MANY - 3 };
+    static uint64_t (*vmas)[7];
+    static uint64_t task[] = { 0x2000 }, mm[] = { VMA, 0 };         // mmap, mm_rb
+    drakvuf_t drakvuf = reader_start();
+    addr_t start = 0, end = 0, file = 0;
+
+    vmas = g_malloc0_n(MANY, sizeof(vmas[0]));
+#define VMA_AT(i) (VMA + (i) * sizeof(vmas[0]))
+#define NODE_AT(i) (VMA_AT(i) + NODE)
+    for (int i = 0; i < MANY; i++)
+    {
+        vmas[i][0] = (i + 1) * 0x10000ULL;
+        vmas[i][1] = vmas[i][0] + 0x1000;
+        vmas[i][2] = i + 1 < MANY ? VMA_AT(i + 1) : 0;
+        vmas[i][3] = i == FAR ? 0x7777 : 0;
+    }
+    // Of the tree only the way to the one looked for, with a step to each side
+    mm[1] = NODE_AT(1000);
+    vmas[1000][5] = NODE_AT(MANY - 1);
+    vmas[MANY - 1][6] = NODE_AT(FAR);
+
+    drakvuf->osi.get_process_pid = module_pid;
+    drakvuf->offsets[VM_AREA_STRUCT_END] = 8;
+    drakvuf->offsets[VM_AREA_STRUCT_NEXT] = 16;
+    drakvuf->offsets[VM_AREA_STRUCT_FILE] = 24;
+    guest_map(0x1000, task, sizeof(task));
+    guest_map(0x2000, mm, sizeof(mm));
+    guest_map(VMA, vmas, MANY * sizeof(vmas[0]));
+
+    // A profile without the tree: the list, up to its bound
+    ck_assert(linux_find_vma(drakvuf, 0x1000, vmas[5][0] + 1, &start, &end) && start == vmas[5][0]);
+    ck_assert(!linux_find_vma(drakvuf, 0x1000, vmas[FAR][0] + 1, &start, &end));
+
+    drakvuf->offsets[MM_STRUCT_MM_RB] = 8;
+    drakvuf->offsets[VM_AREA_STRUCT_RB] = NODE;
+    drakvuf->offsets[RB_NODE_RIGHT] = 8;
+    drakvuf->offsets[RB_NODE_LEFT] = 16;
+    guest.reads = 0;
+    ck_assert(linux_find_vma(drakvuf, 0x1000, vmas[FAR][0] + 1, &start, &end));
+    ck_assert(start == vmas[FAR][0] && end == vmas[FAR][1]);
+    ck_assert_uint_le(guest.reads, 20);
+    ck_assert(linux_find_vma_file(drakvuf, 0x1000, vmas[FAR][0], &file) && file == 0x7777);
+    // One the tree does not have, as while another vCPU changes it, and one between two mappings
+    ck_assert(linux_find_vma(drakvuf, 0x1000, vmas[5][0], &start, &end) && start == vmas[5][0]);
+    ck_assert(!linux_find_vma(drakvuf, 0x1000, vmas[5][1], &start, &end));
+
+    // A tree and a list that lead round
+    vmas[1000][5] = NODE_AT(1000);
+    vmas[0][2] = VMA_AT(0);
+    guest.reads = 0;
+    ck_assert(!linux_find_vma(drakvuf, 0x1000, vmas[FAR][0], &start, &end));
+    ck_assert_uint_le(guest.reads, 4 * 65536);
+    reader_stop(drakvuf);
+    g_free(vmas);
+}
+END_TEST
+
 START_TEST(test_environment_of_a_process)
 {
     // An empty string, one that is no variable, and no NUL at the end
@@ -1129,6 +1190,7 @@ int main(void)
     tcase_add_test(tc_core, test_registry_path);
     tcase_add_test(tc_core, test_symbols_of_a_module);
     tcase_add_test(tc_core, test_build_id_of_a_module);
+    tcase_add_test(tc_core, test_mapping_of_an_address);
     tcase_add_test(tc_core, test_environment_of_a_process);
     tcase_add_test(tc_core, test_strings_of_windows);
     tcase_add_test(tc_core, test_length_of_a_wide_string);
