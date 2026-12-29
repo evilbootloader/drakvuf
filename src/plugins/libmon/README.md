@@ -67,7 +67,7 @@ Both addresses that needs — `_r_debug` and `r_brk` — sit at fixed offsets fr
 ld.so's load address for a given ld.so build, since ASLR moves the base and not
 the layout. So they are read once per build rather than once per process: at
 startup from a process already running, and otherwise from the first process
-seen running a build. A build is identified by hashing the 64-byte ELF header at
+seen running a build. A build is identified by the page its header is on and by hashing the 64-byte ELF header at
 its load address, which keeps one build's offsets from being applied to another
 (see Limitations) — see `ld_so_cache.hpp`, since getting that wrong would put a
 breakpoint at a wrong offset in a page the whole guest executes.
@@ -147,12 +147,12 @@ Several points are less obvious than they look:
 - The first process of each ld.so build still waits out ld.so, since there is
   nothing to copy offsets from. On an ordinary guest that is once per run, and
   only if startup found no process already running that build.
-- Two ld.so builds with byte-identical ELF headers would share cached offsets.
-  A process armed from a layout checks its own `r_debug.r_brk` against it on the
-  first hit and, on a mismatch, drops the layout and starts over — but the
-  breakpoint has been placed by then, so the check reports the collision rather
-  than preventing it. `e_entry` and `e_shoff` make it implausible, not
-  impossible.
+- An ld.so is known by its ELF header and by the page of the page cache that
+  holds it, so an interpreter that copies the real one's header has a layout of
+  its own. A process armed from a known layout still checks its own
+  `r_debug.r_brk` against it on the first hit and, on a mismatch, drops the
+  layout and starts over. That the rendezvous lies in the interpreter's own file
+  is asked of the kernel's VMA list, so not on Linux 6.1 and later.
 - A hook on a function whose page no *monitored* process has touched, and that
   the page cache does not hold, is not placed until one does; it then lands in
   all of them at once. On Linux 6.1 and later the page cache cannot be asked.

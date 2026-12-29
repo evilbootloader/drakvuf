@@ -43,10 +43,17 @@ static constexpr uint64_t LD_SO_MAX_SPAN = 16ull << 20;
  * e_phoff/e_phnum through __ehdr_start while setting up its link map, well
  * before any library is loaded.
  *
+ * But the header in memory is the process's to choose: a copy of the real one
+ * at the front of another interpreter would have its offsets learned for the
+ * real build, and every later process armed from them. So `frame`, the physical
+ * page the header was read from, is part of the key: the page cache has one for
+ * a file, whoever maps it, and none of another file's or of private memory is
+ * the same.
+ *
  * Returns 0 for anything that is not an x86-64 ELF64 shared object, which
  * callers treat as "do not cache this and do not arm from it".
  */
-inline uint64_t ld_so_key(const uint8_t* ehdr)
+inline uint64_t ld_so_key(const uint8_t* ehdr, uint64_t frame)
 {
     if (!ehdr)
         return 0;
@@ -66,11 +73,16 @@ inline uint64_t ld_so_key(const uint8_t* ehdr)
     if (e_type != 3 || e_machine != 62)
         return 0;
 
-    // FNV-1a over the whole header.
+    // FNV-1a over the whole header, and where the guest keeps it.
     uint64_t hash = 0xcbf29ce484222325ull;
     for (size_t i = 0; i < LD_SO_EHDR_SIZE; i++)
     {
         hash ^= ehdr[i];
+        hash *= 0x100000001b3ull;
+    }
+    for (size_t i = 0; i < sizeof(frame); i++)
+    {
+        hash ^= (frame >> (8 * i)) & 0xff;
         hash *= 0x100000001b3ull;
     }
 

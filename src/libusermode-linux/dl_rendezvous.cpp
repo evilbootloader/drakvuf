@@ -542,6 +542,7 @@ dl_rendezvous::ld_key_status dl_rendezvous::read_ld_key(drakvuf_t drakvuf, addr_
 {
     uint8_t ehdr[LD_SO_EHDR_SIZE];
     size_t got = 0;
+    addr_t frame = 0;
 
     {
         auto vmi = vmi_lock_guard(drakvuf);
@@ -553,9 +554,16 @@ dl_rendezvous::ld_key_status dl_rendezvous::read_ld_key(drakvuf_t drakvuf, addr_
 
         if (VMI_FAILURE == vmi_read(vmi, &ctx, sizeof(ehdr), ehdr, &got) || got != sizeof(ehdr))
             return ld_key_status::not_resident;
+
+        // The header is the process's to write, and a copy of the real one is
+        // enough to be taken for it: the build is also the frame that holds
+        // it, which is the page cache's and the same in every process that
+        // maps this file.
+        if (VMI_SUCCESS != vmi_pagetable_lookup(vmi, dtb, ld_base, &frame))
+            return ld_key_status::not_resident;
     }
 
-    *key = ld_so_key(ehdr);
+    *key = ld_so_key(ehdr, frame);
     return *key ? ld_key_status::ok : ld_key_status::unusable;
 }
 
@@ -779,6 +787,17 @@ bool dl_rendezvous::try_arm(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pi
 
     state.r_debug_va = state.ld_base + layout->r_debug_off;
     state.r_brk_va = state.ld_base + layout->r_brk_off;
+
+    // Both came out of the interpreter's own memory, which can be anybody's
+    // file with anything mapped behind it: the breakpoint goes into that file
+    // or nowhere. Not asked on a kernel without the list (Linux 6.1 on).
+    addr_t ld_file = 0, r_brk_file = 0;
+    if (drakvuf_linux_find_vma_file(drakvuf, state.proc_base, state.ld_base, &ld_file) &&
+        (!drakvuf_linux_find_vma_file(drakvuf, state.proc_base, state.r_brk_va, &r_brk_file) || r_brk_file != ld_file))
+    {
+        this->abandon(pid, state, "r_debug.r_brk is not in the interpreter; not monitored");
+        return true;
+    }
 
     auto pa = this->resolve_frame(drakvuf, state, layout->r_brk_off);
     if (!pa)

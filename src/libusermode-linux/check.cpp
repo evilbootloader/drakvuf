@@ -140,16 +140,19 @@ static std::array<uint8_t, LD_SO_EHDR_SIZE> sample_ehdr()
     return h;
 }
 
+// The page an ld.so's header is on
+static constexpr uint64_t FRAME = 0x12345000;
+
 START_TEST(test_ld_so_key_identifies_a_build)
 {
     auto h = sample_ehdr();
 
-    const uint64_t key = ld_so_key(h.data());
+    const uint64_t key = ld_so_key(h.data(), FRAME);
     ck_assert(key != 0);
 
     // Stable: the same header is the same build however often it is read, and
     // from whichever process it was read.
-    ck_assert(ld_so_key(h.data()) == key);
+    ck_assert(ld_so_key(h.data(), FRAME) == key);
 
     // e_entry differing is a different build. This is the discrimination the
     // whole scheme rests on -- two linkers whose code differs cannot agree
@@ -157,12 +160,16 @@ START_TEST(test_ld_so_key_identifies_a_build)
     // text, not a missed hook.
     auto other = h;
     other[24] ^= 0x10;
-    ck_assert(ld_so_key(other.data()) != key);
+    ck_assert(ld_so_key(other.data(), FRAME) != key);
 
     // So is e_shoff, which moves with anything that changes the file's size.
     other = h;
     other[40] ^= 0x08;
-    ck_assert(ld_so_key(other.data()) != key);
+    ck_assert(ld_so_key(other.data(), FRAME) != key);
+
+    // Nor is a copy of the header in another file, or in private memory: the
+    // guest has it on another page
+    ck_assert(ld_so_key(h.data(), FRAME + 0x1000) != key);
 }
 END_TEST
 
@@ -170,37 +177,37 @@ START_TEST(test_ld_so_key_rejects_unusable)
 {
     auto h = sample_ehdr();
 
-    ck_assert(ld_so_key(nullptr) == 0);
+    ck_assert(ld_so_key(nullptr, FRAME) == 0);
 
     // Not an ELF object at all: what a read of a page that is resident but is
     // not ld.so's first page looks like.
     auto bad = h;
     bad[1] = 'X';
-    ck_assert(ld_so_key(bad.data()) == 0);
+    ck_assert(ld_so_key(bad.data(), FRAME) == 0);
 
     // 32-bit, or big-endian: v1 handles neither, and caching offsets for one
     // would hand them to a process that cannot use them.
     bad = h;
     bad[4] = 1;     // ELFCLASS32
-    ck_assert(ld_so_key(bad.data()) == 0);
+    ck_assert(ld_so_key(bad.data(), FRAME) == 0);
 
     bad = h;
     bad[5] = 2;     // ELFDATA2MSB
-    ck_assert(ld_so_key(bad.data()) == 0);
+    ck_assert(ld_so_key(bad.data(), FRAME) == 0);
 
     // ET_EXEC rather than ET_DYN: a non-PIE executable, so not an interpreter.
     bad = h;
     bad[16] = 2;
-    ck_assert(ld_so_key(bad.data()) == 0);
+    ck_assert(ld_so_key(bad.data(), FRAME) == 0);
 
     // i386 interpreter, as a 32-bit process on an x86-64 guest maps.
     bad = h;
     bad[18] = 3;    // EM_386
-    ck_assert(ld_so_key(bad.data()) == 0);
+    ck_assert(ld_so_key(bad.data(), FRAME) == 0);
 
     // All zeroes, which is what a page reads as before anything writes it.
     std::array<uint8_t, LD_SO_EHDR_SIZE> empty{};
-    ck_assert(ld_so_key(empty.data()) == 0);
+    ck_assert(ld_so_key(empty.data(), FRAME) == 0);
 }
 END_TEST
 
@@ -224,7 +231,7 @@ END_TEST
 START_TEST(test_cache_learn_and_forget)
 {
     ld_so_cache cache;
-    const uint64_t key = ld_so_key(sample_ehdr().data());
+    const uint64_t key = ld_so_key(sample_ehdr().data(), FRAME);
 
     ck_assert(!cache.find(key));
     ck_assert_int_eq(cache.size(), 0);
