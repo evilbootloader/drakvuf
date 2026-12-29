@@ -1,6 +1,7 @@
 #include "dump_budget.h"
 #include "module_list.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <vector>
@@ -125,6 +126,66 @@ START_TEST(test_memory_takes_room)
 }
 END_TEST
 
+// Pages that cannot be mapped are left out, and found without a call for each page
+START_TEST(test_page_that_cannot_be_mapped)
+{
+    static char memory;
+    std::vector<size_t> bad;
+    size_t calls = 0;
+    const auto map = [&](size_t first, size_t count, void** pages)
+    {
+        calls++;
+        for (size_t i = 0; i < count; i++)
+            pages[i] = reinterpret_cast<void*>(i);
+        for (size_t page : bad)
+            if (page >= first && page < first + count)
+                return false;
+        std::fill(pages, pages + count, &memory);
+        return true;
+    };
+    const auto absent = [&]
+    {
+        auto pages = region(REGION, nullptr);
+        unsigned failures = 0;
+        calls = 0;
+        map_region(map, 0, pages.size(), pages.data(), failures);
+        for (size_t i = 0; i < pages.size(); i++)
+            ck_assert(pages[i] == &memory || pages[i] == nullptr);
+        for (size_t page : bad)
+            ck_assert(pages[page] == nullptr);
+        return static_cast<size_t>(std::count(pages.begin(), pages.end(), nullptr));
+    };
+
+    ck_assert_uint_eq(absent(), 0);
+    ck_assert_uint_eq(calls, 1);
+    bad = { 0 };
+    ck_assert_uint_eq(absent(), 1);
+    ck_assert_uint_le(calls, 2 * 14 + 1);
+    bad = { 0, 7, 5000, REGION - 1 };
+    ck_assert_uint_eq(absent(), 4);
+
+    // All of a device's memory: a few are tried
+    bad.clear();
+    for (size_t i = 0; i < REGION; i++)
+        bad.push_back(i);
+    ck_assert_uint_eq(absent(), REGION);
+    ck_assert_uint_le(calls, 100);
+}
+END_TEST
+
+START_TEST(test_large_region_is_cut_a_few_times)
+{
+    dump_budget budget;
+    for (unsigned i = 0; i < DUMP_MAX_CUT; i++)
+    {
+        ck_assert(budget.may_cut(100));
+        budget.count_cut(100);
+    }
+    ck_assert(!budget.may_cut(100));
+    ck_assert(budget.may_cut(101));
+}
+END_TEST
+
 static Suite* memdump_suite(void)
 {
     Suite* s = suite_create("memdump");
@@ -133,6 +194,8 @@ static Suite* memdump_suite(void)
     tcase_add_test(tc_core, test_module_list_without_end);
     tcase_add_test(tc_core, test_absent_memory_takes_no_room);
     tcase_add_test(tc_core, test_memory_takes_room);
+    tcase_add_test(tc_core, test_page_that_cannot_be_mapped);
+    tcase_add_test(tc_core, test_large_region_is_cut_a_few_times);
     suite_add_tcase(s, tc_core);
     return s;
 }

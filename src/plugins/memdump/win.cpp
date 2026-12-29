@@ -183,14 +183,14 @@ static event_response_t shellcode_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
         bool pte_valid       = (p_info.x86_ia32e.pte_value & (1UL << 0))  != 0;
         bool page_writeable  = (p_info.x86_ia32e.pte_value & (1UL << 1))  != 0;
         bool page_executable = (p_info.x86_ia32e.pte_value & (1UL << 63)) == 0;
-        size_t len_bytes     = (mmvad.ending_vpn - mmvad.starting_vpn + 1) * VMI_PS_4KB;
+        const vad_region region(mmvad, base_address);
 
-        if (pte_valid && page_writeable && page_executable && len_bytes >= 0x1000)
+        if (pte_valid && page_writeable && page_executable)
         {
             PRINT_DEBUG("[MEMDUMP] Dumping RWX vad\n");
-            ctx.addr = mmvad.starting_vpn << 12;
+            ctx.addr = region.begin;
             ctx.dtb  = dtb;
-            if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, len_bytes, "Possible shellcode detected", nullptr, false))
+            if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, region.len_bytes, "Possible shellcode detected", nullptr, false, region.region_bytes))
             {
                 PRINT_DEBUG("[MEMDUMP] Failed to store memory dump due to an internal error\n");
             }
@@ -251,10 +251,10 @@ static event_response_t free_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvuf_t
 
     if (magic_c[0] == 'M' && magic_c[1] == 'Z')
     {
-        ctx.addr = mmvad.starting_vpn << 12;
-        size_t len_bytes = (mmvad.ending_vpn - mmvad.starting_vpn + 1) * VMI_PS_4KB;
+        const vad_region region(mmvad, mem_base_address);
+        ctx.addr = region.begin;
 
-        if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, len_bytes, "Possible binary detected", nullptr, false))
+        if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, region.len_bytes, "Possible binary detected", nullptr, false, region.region_bytes))
         {
             PRINT_DEBUG("[MEMDUMP] Failed to store memory dump due to an internal error\n");
         }
@@ -268,12 +268,12 @@ static event_response_t free_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvuf_t
         bool page_writeable = (p_info.x86_ia32e.pte_value & (1UL << 1)) != 0;
         bool page_executable = (p_info.x86_ia32e.pte_value & (1UL << 63)) == 0;
 
-        ctx.addr = mmvad.starting_vpn << 12;
-        size_t len_bytes = (mmvad.ending_vpn - mmvad.starting_vpn + 1) * VMI_PS_4KB;
+        const vad_region region(mmvad, mem_base_address);
+        ctx.addr = region.begin;
 
-        if (len_bytes > 0x1000 && pte_valid && page_writeable && page_executable)
+        if (region.region_bytes > 0x1000 && pte_valid && page_writeable && page_executable)
         {
-            if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, len_bytes, "Interesting RWX memory", nullptr, false))
+            if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, region.len_bytes, "Interesting RWX memory", nullptr, false, region.region_bytes))
             {
                 PRINT_DEBUG("[MEMDUMP] Failed to store memory dump due to an internal error\n");
             }
@@ -336,10 +336,10 @@ static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvu
 
     if (magic_c[0] == 'M' && magic_c[1] == 'Z')
     {
-        ctx.addr = mmvad.starting_vpn << 12;
-        size_t len_bytes = (mmvad.ending_vpn - mmvad.starting_vpn + 1) * VMI_PS_4KB;
+        const vad_region region(mmvad, mem_base_address);
+        ctx.addr = region.begin;
 
-        if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, len_bytes, "Possible binary detected", nullptr, false))
+        if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, region.len_bytes, "Possible binary detected", nullptr, false, region.region_bytes))
         {
             PRINT_DEBUG("[MEMDUMP] Failed to store memory dump due to an internal error\n");
         }
@@ -443,13 +443,13 @@ static bool dump_if_points_to_executable_memory(
         return false;
     }
 
+    const vad_region region(mmvad, target_addr);
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
         .dtb = dtb,
-        .addr = mmvad.starting_vpn * VMI_PS_4KB
+        .addr = region.begin
     );
-    size_t dump_size = (mmvad.ending_vpn - mmvad.starting_vpn + 1) * VMI_PS_4KB;
-    if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, dump_size, reason, extras, extras != nullptr))
+    if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, region.len_bytes, reason, extras, extras != nullptr, region.region_bytes))
     {
         PRINT_DEBUG("[MEMDUMP] Failed to dump memory\n");
         return false;

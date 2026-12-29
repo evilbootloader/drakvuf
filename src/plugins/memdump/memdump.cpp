@@ -115,16 +115,8 @@
 
 #define DUMP_NAME_PLACEHOLDER "(not configured)"
 
-// A request above this is answered with a record and no file. Every size
-// that reaches dump_memory_region is the guest's in the end -- a syscall
-// argument on Linux, NtWriteVirtualMemory's buffer length on Windows, a VAD
-// or VMA the sample laid out -- so without a ceiling a sample that asks
-// mprotect for a terabyte has this root process allocate a pointer per page,
-// 2^28 of them, and write a zero page to the dump directory for every page
-// that does not map, before the kernel has even refused the call. A larger
-// region is lost but for its record, which carries the size that was asked for:
-// itself a finding about the sample.
-#define DUMP_MAX_BYTES (64ULL << 20)
+// A region above DUMP_MAX_BYTES of a process that had its share of them (dump_budget.h) has a record and no file. The
+// record carries the size that was asked for: itself a finding about the sample.
 #define DUMP_NAME_REFUSED "(not dumped: size above ceiling)"
 
 // Past what all dumps of a trace may take (dump_budget.h) there is the record and no file, as above
@@ -132,6 +124,8 @@
 
 // A call on memory that is not mapped, or not touched yet
 #define DUMP_NAME_ABSENT "(not dumped: no page of it is in memory)"
+
+#define DUMP_NAME_FAILED "(not dumped: its file could not be written)"
 
 static void unmap_pages(void* const* pages, size_t count)
 {
@@ -155,6 +149,8 @@ static void save_file_metadata(const proc_data_t* proc,
     const char* file_path,
     const char* data_file_name,
     size_t dump_size,
+    size_t region_size,
+    size_t absent_pages,
     addr_t dump_address,
     const char* method,
     const char* dump_reason,
@@ -175,6 +171,8 @@ static void save_file_metadata(const proc_data_t* proc,
     json_object_object_add(jobj, "DumpReason", json_object_new_string(dump_reason ? dump_reason : ""));
     json_object_object_add(jobj, "DumpAddress", json_object_new_string_fmt("0x%" PRIx64, dump_address));
     json_object_object_add(jobj, "DumpSize", json_object_new_string_fmt("0x%" PRIx64, dump_size));
+    json_object_object_add(jobj, "RegionSize", json_object_new_string_fmt("0x%" PRIx64, region_size));
+    json_object_object_add(jobj, "AbsentPages", json_object_new_int64(absent_pages));
     json_object_object_add(jobj, "PID", json_object_new_int(proc->pid));
     json_object_object_add(jobj, "PPID", json_object_new_int(proc->ppid));
     json_object_object_add(jobj, "ProcessName", json_object_new_string(proc->name ? proc->name : ""));
@@ -208,7 +206,8 @@ bool dump_memory_region(
     size_t len_bytes,
     const char* reason,
     extras_t* extras,
-    bool print_extras)
+    bool print_extras,
+    size_t region_bytes)
 {
     char* metafile = nullptr;
     char* file = nullptr;
@@ -226,10 +225,15 @@ bool dump_memory_region(
     addr_t intra_page_offset;
     size_t num_pages;
     size_t kept_pages;
+    unsigned failures = 0;
+    // What was asked for. len_bytes is what is dumped of it.
+    region_bytes = std::max(region_bytes, len_bytes);
+    const bool cut = region_bytes > DUMP_MAX_BYTES;
+    std::optional<fmt::Nval<size_t>> absent_pages;
 
     GChecksum* checksum = nullptr;
 
-    size_t tmp_len_bytes = len_bytes;
+    size_t tmp_len_bytes;
 
     std::optional<fmt::Nval<decltype(extras->write_virtual_memory_extras.target_pid)>> target_pid;
     std::optional<fmt::Xval<decltype(extras->write_virtual_memory_extras.base_address)>> write_addr;
@@ -241,10 +245,10 @@ bool dump_memory_region(
     const proc_data_t* proc = drakvuf_get_os_type(drakvuf) == VMI_OS_WINDOWS ?
         &info->attached_proc_data : &info->proc_data;
 
-    if (len_bytes > DUMP_MAX_BYTES)
+    if (cut && !plugin->budget.may_cut(proc->pid))
     {
-        PRINT_DEBUG("[MEMDUMP] Refusing a %zu byte dump at 0x%" PRIx64 " (%s): above the %llu byte ceiling\n",
-            len_bytes, dump_addr, reason, (unsigned long long)DUMP_MAX_BYTES);
+        PRINT_DEBUG("[MEMDUMP] Refusing a %zu byte dump at 0x%" PRIx64 " (%s): above the %zu byte ceiling\n",
+            len_bytes, dump_addr, reason, DUMP_MAX_BYTES);
         display_file = DUMP_NAME_REFUSED;
         goto printout;
     }
@@ -259,19 +263,30 @@ bool dump_memory_region(
     aligned_addr = ctx->addr & ~(VMI_PS_4KB - 1);
     intra_page_offset = ctx->addr & (VMI_PS_4KB - 1);
 
+    if (cut)
+        len_bytes = std::min(len_bytes, DUMP_MAX_BYTES - intra_page_offset);
     num_pages = (intra_page_offset + len_bytes + VMI_PS_4KB - 1) / VMI_PS_4KB;
 
-    ctx->addr = aligned_addr;
-
     access_ptrs = (void**)g_malloc(num_pages * sizeof(void*));
-
-    if (VMI_SUCCESS != vmi_mmap_guest(vmi, ctx, num_pages, PROT_READ, access_ptrs))
-        goto done;
+    map_region([&](size_t first, size_t count, void** pages)
+    {
+        ctx->addr = aligned_addr + first * VMI_PS_4KB;
+        return VMI_SUCCESS == vmi_mmap_guest(vmi, ctx, count, PROT_READ, pages);
+    }, 0, num_pages, access_ptrs, failures);
+    ctx->addr = aligned_addr;
 
     if (len_bytes && !dump_budget::present(access_ptrs, num_pages))
     {
         display_file = DUMP_NAME_ABSENT;
         goto printout;
+    }
+
+    // The beginning of a region that is mostly reserved is what is there of it
+    if (cut)
+    {
+        while (!access_ptrs[num_pages - 1])
+            num_pages--;
+        len_bytes = std::min(len_bytes, num_pages * VMI_PS_4KB - intra_page_offset);
     }
 
     kept_pages = plugin->budget.room_for(access_ptrs, num_pages);
@@ -286,20 +301,22 @@ bool dump_memory_region(
             goto printout;
         }
         len_bytes = num_pages * VMI_PS_4KB - intra_page_offset;
-        tmp_len_bytes = len_bytes;
     }
+    tmp_len_bytes = len_bytes;
+    absent_pages = fmt::Nval<size_t>(std::count(access_ptrs, access_ptrs + num_pages, nullptr));
 
     checksum = g_checksum_new(G_CHECKSUM_SHA256);
 
     if (asprintf(&tmp_file_path, "%s/dump.tmp", plugin->memdump_dir) < 0)
-        goto done;
-
-    fp = fopen(tmp_file_path, "w");
+        tmp_file_path = nullptr;
+    else
+        fp = fopen(tmp_file_path, "w");
 
     if (!fp)
     {
         unmap_pages(access_ptrs, num_pages);
-        goto done;
+        display_file = DUMP_NAME_FAILED;
+        goto printout;
     }
     for (size_t i = 0; i < num_pages; i++)
     {
@@ -327,8 +344,13 @@ bool dump_memory_region(
     unmap_pages(access_ptrs, num_pages);
 
     // A page that is not in memory may be the last
-    if (fflush(fp) || ftruncate(fileno(fp), len_bytes))
-        PRINT_DEBUG("[MEMDUMP] Failed to write %s\n", tmp_file_path);
+    if (fflush(fp) || ferror(fp) || ftruncate(fileno(fp), len_bytes))
+    {
+        fclose(fp);
+        unlink(tmp_file_path);
+        display_file = DUMP_NAME_FAILED;
+        goto printout;
+    }
     fclose(fp);
 
     chk_str = g_checksum_get_string(checksum);
@@ -353,12 +375,17 @@ bool dump_memory_region(
     if (access(file_path, F_OK) != 0)
         plugin->budget.take(access_ptrs, num_pages);
     if (rename(tmp_file_path, file_path) != 0)
-        goto done;
+    {
+        display_file = DUMP_NAME_FAILED;
+        goto printout;
+    }
+    if (cut)
+        plugin->budget.count_cut(proc->pid);
 
     if (asprintf(&metafile, "%s/memdump.%06d", plugin->memdump_dir, sequence_number) < 0)
         goto done;
 
-    save_file_metadata(proc, metafile, file, len_bytes, dump_addr, info->trap->name, reason, sequence_number, extras);
+    save_file_metadata(proc, metafile, file, len_bytes, region_bytes, absent_pages->value, dump_addr, info->trap->name, reason, sequence_number, extras);
 
     ret = true;
 
@@ -368,9 +395,11 @@ printout:
                 keyval("DumpReason", fmt::Qstr(reason)),
                 keyval("DumpPID", fmt::Nval(proc->pid)),
                 keyval("DumpAddr", fmt::Xval(dump_addr, false)),
-                keyval("DumpSize", fmt::Xval(len_bytes)),
+                keyval("DumpSize", fmt::Xval(ret ? len_bytes : region_bytes)),
                 keyval("DumpFilename", fmt::Qstr(display_file)),
-                keyval("DumpsCount", fmt::Nval(sequence_number))
+                keyval("DumpsCount", fmt::Nval(sequence_number)),
+                keyval("RegionSize", fmt::Xval(region_bytes)),
+                keyval("AbsentPages", absent_pages)
             );
         if (print_extras && extras->type == ControlTransferExtras)
         {
@@ -436,9 +465,6 @@ bool inspect_stack_ptr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, memdump* pl
         if (!drakvuf_find_mmvad(drakvuf, info->attached_proc_data.base_addr, stack_val, &mmvad))
             continue;
 
-        addr_t begin = mmvad.starting_vpn << 12;
-        size_t len = (mmvad.ending_vpn - mmvad.starting_vpn + 1) << 12;
-
         page_info_t p_info = {};
 
         if (vmi_pagetable_lookup_extended(vmi, info->regs->cr3, stack_val, &p_info) != VMI_SUCCESS)
@@ -476,10 +502,11 @@ bool inspect_stack_ptr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, memdump* pl
         {
             PRINT_DEBUG("[MEMDUMP] VX stack entry %llx\n", (unsigned long long) stack_val);
 
-            ctx.addr = begin;
+            const vad_region region(mmvad, stack_val);
+            ctx.addr = region.begin;
 
-            if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, len, "Stack heuristic",
-                    nullptr, false))
+            if (!dump_memory_region(drakvuf, vmi, info, plugin, &ctx, region.len_bytes, "Stack heuristic",
+                    nullptr, false, region.region_bytes))
             {
                 PRINT_DEBUG("[MEMDUMP] Failed to save memory dump - internal error\n");
             }

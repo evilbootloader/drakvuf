@@ -108,6 +108,7 @@
 #include <vector>
 #include <list>
 
+#include "dump_budget.h"
 #include "module_list.h"
 
 
@@ -191,6 +192,29 @@ sptr_type_t check_module_linked(drakvuf_t drakvuf,
     drakvuf_trap_info_t* info,
     addr_t dll_base);
 
+// What a VAD describes, and where its dump begins: at its start, or at the page that the call was about when not all of
+// it is dumped
+struct vad_region
+{
+    addr_t begin;
+    size_t len_bytes;       // from there on
+    size_t region_bytes;    // of all of it
+
+    vad_region(const mmvad_info_t& mmvad, addr_t wanted)
+        : begin(mmvad.starting_vpn * VMI_PS_4KB)
+        , len_bytes((mmvad.ending_vpn - mmvad.starting_vpn + 1) * VMI_PS_4KB)
+        , region_bytes(len_bytes)
+    {
+        const addr_t page = wanted & ~(VMI_PS_4KB - 1);
+        if (region_bytes > DUMP_MAX_BYTES && page > begin && page - begin < region_bytes)
+        {
+            len_bytes -= page - begin;
+            begin = page;
+        }
+    }
+};
+
+// region_bytes: of what the memory is a part of, where that is more than len_bytes
 bool dump_memory_region(
     drakvuf_t drakvuf,
     vmi_instance_t vmi,
@@ -200,7 +224,8 @@ bool dump_memory_region(
     size_t len_bytes,
     const char* reason,
     extras_t* extras,
-    bool print_extras);
+    bool print_extras,
+    size_t region_bytes = 0);
 
 bool inspect_stack_ptr(
     drakvuf_t drakvuf,
