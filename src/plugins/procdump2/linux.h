@@ -108,6 +108,7 @@
 #include "plugins/plugins_ex.h"
 #include "helpers/exclude_matcher.h"
 #include "linux_private.h"
+#include "dump_history.h"
 #include "linux_coredump.h"
 #include "private2.h"
 
@@ -126,11 +127,12 @@ private:
     std::array<size_t, procdump2_ns::__LINUX_OFFSET_MAX> offsets;
     std::array<size_t, procdump2_ns::__LIST_OFFSET_MAX> list_offsets;
     std::array<size_t, procdump2_ns::__TREE_OFFSET_MAX> tree_offsets;
+    std::array<size_t, procdump2_ns::__TIME_OFFSET_MAX> time_offsets{};
 
     std::unique_ptr<libhook::SyscallHook> exit_hook;
 
     uint64_t procdumps_count{0};
-    std::set<vmi_pid_t> finished;
+    process_list finished;
 
     // A process as one of its threads leads to it
     struct linux_process
@@ -147,7 +149,7 @@ private:
     vmi_pid_t dump_process_on_finish{0};
     bool dump_new_processes_on_finish{0};
     // Used only with dump_new_processes_on_finish
-    std::vector<vmi_pid_t> running_processes_on_start;
+    process_list running_processes_on_start;
     const std::filesystem::path procdump_dir;
     dump_compression_t const dump_compression;
     bool use_maple_tree{false};
@@ -168,7 +170,8 @@ private:
     void start_dump_process(const linux_process& process, bool reason);
     bool read_mm(addr_t task, addr_t* mm);
 
-    bool is_process_handled(vmi_pid_t pid);
+    bool is_process_handled(vmi_pid_t pid, addr_t task);
+    process_key key_of(addr_t task);
     void dump_zero_page(std::shared_ptr<linux_procdump_task_t> task);
     void read_vm(drakvuf_t drakvuf, vmi_instance_t vmi, const vm_area_info& vm_area, std::shared_ptr<linux_procdump_task_t> task);
     void dump_process(drakvuf_t drakvuf, std::shared_ptr<linux_procdump_task_t> task);
@@ -182,7 +185,7 @@ private:
     void print_dump_failure(addr_t process_base, const std::string& message);
     void print_dump_info(std::shared_ptr<linux_procdump_task_t> task);
     void save_file_metadata(std::shared_ptr<linux_procdump_task_t> task);
-    std::vector<vmi_pid_t> get_running_processes();
+    std::vector<std::pair<vmi_pid_t, addr_t>> get_running_processes();
 
     event_response_t acct_collect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t do_exit_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);

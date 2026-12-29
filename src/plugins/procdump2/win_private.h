@@ -111,6 +111,7 @@
 #include <string>
 #include <unordered_set>
 
+#include "dump_history.h"
 #include "writer.h"
 
 using namespace std::string_literals;
@@ -329,6 +330,7 @@ public:
     addr_t    referenced_process_base{0};
     string    target_process_name;
     vmi_pid_t target_process_pid{0};
+    process_key target_process_key{};
     const char* dump_reason;
 
     const uint8_t TARGET_RESUSPEND_COUNT_MAX{3};

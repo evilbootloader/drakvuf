@@ -113,6 +113,7 @@
 
 #include "plugins/plugins_ex.h"
 #include "helpers/exclude_matcher.h"
+#include "dump_history.h"
 #include "private2.h"
 #include "win_private.h"
 
@@ -146,10 +147,9 @@ private:
      * and 0xffffffff. Thus we should avoid to dumping process's memory on
      * second call.
      *
-     * // FIXME Hook process creation and remove from finished list reused PIDs.
      * // TODO Move this long description into README at the end of development.
      */
-    std::set<vmi_pid_t> finished;
+    procdump2_ns::process_list finished;
     /* Set of used working threads.
      *
      * This set is used in dispatcher routines to check if current thread is
@@ -159,11 +159,11 @@ private:
      * // TODO Move this long description into README at the end of development.
      */
     std::set<uint32_t> working_threads;
-    /* List of PIDs of running processes on plugin start.
+    /* Running processes on plugin start.
      *
      * Used only with procdump_new_processes_on_finish.
      */
-    std::vector<vmi_pid_t> running_processes_on_start;
+    procdump2_ns::process_list running_processes_on_start;
     const exclude_matcher exclude;
 
     bool is_plugin_enabled = false;
@@ -185,6 +185,7 @@ private:
 
     size_t object_header_size{0};
     std::array<size_t, procdump2_ns::__OFFSET_MAX> offsets{};
+    addr_t create_time_offset{0};
 
     /* Minidump info */
     // TODO Move to function
@@ -297,7 +298,8 @@ private:
     bool is_active_process(vmi_pid_t);
     std::shared_ptr<procdump2_ns::win_procdump2_ctx> get_active_task(drakvuf_trap_info_t*);
     bool is_pending_process(vmi_pid_t);
-    bool is_handled_process(vmi_pid_t);
+    bool is_handled_process(vmi_pid_t, addr_t process_base);
+    procdump2_ns::process_key key_of(addr_t process_base);
     bool is_host_process(addr_t process);
     bool is_plugin_active();
     void collect_regions(std::shared_ptr<procdump2_ns::win_procdump2_ctx> ctx);
@@ -311,7 +313,7 @@ private:
     void save_file_metadata(std::shared_ptr<procdump2_ns::win_procdump2_ctx>, proc_data_t*);
     bool start_copy_memory(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     void start_dump_process(vmi_pid_t);
-    std::vector<vmi_pid_t> get_running_processes();
+    std::vector<std::pair<vmi_pid_t, addr_t>> get_running_processes();
     bool is_host_for_task(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     bool dispatch_wakeup(drakvuf_trap_info_t*, std::map<vmi_pid_t, std::shared_ptr<procdump2_ns::win_procdump2_ctx>>& tasks_list);
     bool is_timeouted();

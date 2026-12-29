@@ -303,5 +303,19 @@ static const char* tree_offset_names[__TREE_OFFSET_MAX][2] =
     [MAPLE_RANGE_SLOT] = {"maple_range_64", "slot"},
 };
 
+enum
+{
+    TASK_STRUCT_GROUP_LEADER,
+    TASK_STRUCT_START_TIME,
+    __TIME_OFFSET_MAX,
+};
+
+// When a process was created
+static const char* time_offset_names[__TIME_OFFSET_MAX][2] =
+{
+    [TASK_STRUCT_GROUP_LEADER] = {"task_struct", "group_leader"},
+    [TASK_STRUCT_START_TIME] = {"task_struct", "start_time"},
+};
+
 }
 #endif

@@ -116,7 +116,7 @@ using namespace procdump2_ns;
 
 static void process_visitor(drakvuf_t drakvuf, addr_t process, void* visitor_ctx)
 {
-    auto ctx = reinterpret_cast<std::vector<vmi_pid_t>*>(visitor_ctx);
+    auto ctx = reinterpret_cast<std::vector<std::pair<vmi_pid_t, addr_t>>*>(visitor_ctx);
 
     vmi_pid_t pid = 0;
     if (!drakvuf_get_process_pid(drakvuf, process, &pid))
@@ -125,14 +125,14 @@ static void process_visitor(drakvuf_t drakvuf, addr_t process, void* visitor_ctx
         return;
     }
 
-    ctx->push_back(pid);
+    ctx->emplace_back(pid, process);
 }
 
-std::vector<vmi_pid_t> linux_procdump::get_running_processes()
+std::vector<std::pair<vmi_pid_t, addr_t>> linux_procdump::get_running_processes()
 {
-    std::vector<vmi_pid_t> pids;
-    drakvuf_enumerate_processes(drakvuf, process_visitor, &pids);
-    return pids;
+    std::vector<std::pair<vmi_pid_t, addr_t>> processes;
+    drakvuf_enumerate_processes(drakvuf, process_visitor, &processes);
+    return processes;
 }
 
 void linux_procdump::save_file_metadata(std::shared_ptr<linux_procdump_task_t> task)
@@ -766,7 +766,7 @@ void linux_procdump::dump_process(drakvuf_t drakvuf, std::shared_ptr<linux_procd
     start_copy_memory(drakvuf, vmi, task, vma_list);
     save_file_metadata(task);
     print_dump_info(task);
-    this->finished.insert(task->process_data.pid);
+    this->finished.add(task->process_data.pid, key_of(task->process_base));
 }
 
 void linux_procdump::start_dump_process(vmi_pid_t pid, bool reason)
@@ -843,9 +843,26 @@ void linux_procdump::start_dump_process(const linux_process& process, bool reaso
     dump_process(drakvuf, task);
 }
 
-bool linux_procdump::is_process_handled(vmi_pid_t pid)
+bool linux_procdump::is_process_handled(vmi_pid_t pid, addr_t task)
 {
-    return this->finished.find(pid) != this->finished.end();
+    return this->finished.has(pid, key_of(task));
+}
+
+/* The time of the main thread, whichever thread `task` is. A thread that calls execve takes the
+ * place of the main one and its time, but not its task_struct: the address says nothing here.
+ */
+process_key linux_procdump::key_of(addr_t task)
+{
+    addr_t leader = 0;
+    uint64_t start_time = 0;
+    if (this->time_offsets[TASK_STRUCT_START_TIME])
+    {
+        auto vmi = vmi_lock_guard(drakvuf);
+        if (VMI_SUCCESS != vmi_read_addr_va(vmi, task + this->time_offsets[TASK_STRUCT_GROUP_LEADER], 0, &leader) ||
+            VMI_SUCCESS != vmi_read_64_va(vmi, leader + this->time_offsets[TASK_STRUCT_START_TIME], 0, &start_time))
+            start_time = 0;
+    }
+    return { 0, start_time };
 }
 
 /*
@@ -873,7 +890,7 @@ event_response_t linux_procdump::acct_collect_cb(drakvuf_t drakvuf, drakvuf_trap
     }
 
     this->without_main_thread.erase(pid);
-    if (!is_process_handled(pid))
+    if (!is_process_handled(pid, process.task))
         start_dump_process(process, 1);
 
     return VMI_EVENT_RESPONSE_NONE;
@@ -889,7 +906,7 @@ event_response_t linux_procdump::do_exit_cb(drakvuf_t drakvuf, drakvuf_trap_info
     if (drakvuf_get_process_live_threads(drakvuf, info->proc_data.base_addr, &live) && live > 1)
         return VMI_EVENT_RESPONSE_NONE;
 
-    if (!is_process_handled(info->proc_data.pid))
+    if (!is_process_handled(info->proc_data.pid, info->proc_data.base_addr))
         start_dump_process(info->proc_data.pid, 1);
 
     return VMI_EVENT_RESPONSE_NONE;
@@ -943,8 +960,16 @@ linux_procdump::linux_procdump(drakvuf_t drakvuf, const procdump2_config* config
         throw -1;
     }
 
+    // Without them a process that has the PID of an earlier one is taken for it
+    if (!drakvuf_get_kernel_struct_members_array_rva(drakvuf, time_offset_names, this->time_offsets.size(), this->time_offsets.data()))
+    {
+        PRINT_DEBUG("[PROCDUMP] Failed to get the offset of the start time of a task\n");
+        this->time_offsets = {};
+    }
+
     if (dump_new_processes_on_finish)
-        running_processes_on_start = get_running_processes();
+        for (auto& [pid, task] : get_running_processes())
+            running_processes_on_start.add(pid, key_of(task));
 }
 
 bool linux_procdump::stop_impl()
@@ -958,27 +983,23 @@ bool linux_procdump::stop_impl()
     // As the Windows side (start_dump_processes_on_stop): the injected
     // process, and with --procdump-new-processes-on-finish the processes
     // started since the plugin was. One that exited was dumped then, or is gone.
-    std::vector<vmi_pid_t> pids;
-    if (dump_process_on_finish)
-        pids.push_back(dump_process_on_finish);
+    std::vector<std::pair<vmi_pid_t, addr_t>> processes;
+    addr_t injected = 0;
+    if (dump_process_on_finish && drakvuf_get_process_by_pid(drakvuf, dump_process_on_finish, &injected, nullptr))
+        processes.emplace_back(dump_process_on_finish, injected);
     if (dump_new_processes_on_finish)
-    {
-        for (auto pid : get_running_processes())
-        {
-            auto it = std::find(running_processes_on_start.begin(), running_processes_on_start.end(), pid);
-            if (it == running_processes_on_start.end() && pid != dump_process_on_finish)
-                pids.push_back(pid); // pid is a new process
-        }
-    }
+        for (auto& [pid, task] : get_running_processes())
+            if (pid != dump_process_on_finish && !running_processes_on_start.has(pid, key_of(task)))
+                processes.emplace_back(pid, task);
 
     // Still running without their main thread, by which they would be found
     for (const auto& [pid, process] : this->without_main_thread)
         if (dump_new_processes_on_finish || pid == dump_process_on_finish)
-            if (std::find(running_processes_on_start.begin(), running_processes_on_start.end(), pid) == running_processes_on_start.end() && !is_process_handled(pid))
+            if (!running_processes_on_start.has(pid, key_of(process.task)) && !is_process_handled(pid, process.task))
                 start_dump_process(process, 0);
 
-    for (auto pid : pids)
-        if (!is_process_handled(pid))
+    for (auto& [pid, task] : processes)
+        if (!is_process_handled(pid, task))
             start_dump_process(pid, 0);
 
     return true;

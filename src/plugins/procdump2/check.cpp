@@ -136,6 +136,24 @@ START_TEST(test_waiting_dump_has_no_file)
 }
 END_TEST
 
+START_TEST(test_process_is_more_than_its_pid)
+{
+    process_list dumped;
+    const process_key first{ 0xffffe00000100000, 100 };
+    ck_assert(!dumped.has(1000, first));
+    dumped.add(1000, first);
+    ck_assert(dumped.has(1000, first));
+    ck_assert(!dumped.has(1001, first));
+
+    // The next one with its PID, in another object or in the same
+    ck_assert(!dumped.has(1000, { 0xffffe00000200000, 200 }));
+    const process_key second{ first.first, 200 };
+    ck_assert(!dumped.has(1000, second));
+    dumped.add(1000, second);
+    ck_assert(dumped.has(1000, second));
+}
+END_TEST
+
 // A process's page tables, made up out of the pages it has used
 struct fake_tables
 {
@@ -321,6 +339,7 @@ static Suite* procdump2_suite(void)
     tcase_add_test(tc_core, test_whole_dump_is_a_success);
     tcase_add_test(tc_core, test_cut_dump_is_no_success);
     tcase_add_test(tc_core, test_waiting_dump_has_no_file);
+    tcase_add_test(tc_core, test_process_is_more_than_its_pid);
     tcase_add_test(tc_core, test_regions_of_an_ordinary_process);
     tcase_add_test(tc_core, test_large_region_is_dumped_where_it_is_used);
     tcase_add_test(tc_core, test_empty_regions_do_not_keep_the_code_out);

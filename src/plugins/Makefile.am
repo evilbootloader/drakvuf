@@ -306,6 +306,7 @@ if PLUGIN_PROCDUMP2
 sources += procdump2/procdump2.cpp
 sources += procdump2/procdump2.h
 sources += procdump2/private2.h
+sources += procdump2/dump_history.h
 sources += procdump2/dump_limits.h
 sources += procdump2/win.cpp
 sources += procdump2/win.h

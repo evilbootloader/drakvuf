@@ -178,7 +178,8 @@ win_procdump2::win_procdump2(drakvuf_t drakvuf, const procdump2_config* config,
         config->disable_kideliverapc_hook);
 
     if (config->dump_new_processes_on_finish)
-        running_processes_on_start = get_running_processes();
+        for (auto& [pid, process_base] : get_running_processes())
+            running_processes_on_start.add(pid, key_of(process_base));
 }
 
 win_procdump2::~win_procdump2()
@@ -254,6 +255,7 @@ void win_procdump2::start_dump_process(vmi_pid_t pid)
             dump_compression,
             "FinishAnalysis");
     g_free(proc_name);
+    ctx->target_process_key = key_of(process_base);
     ctx->need_suspend = true;
     ctx->target.restored = true;
 
@@ -357,7 +359,7 @@ event_response_t win_procdump2::terminate_process_cb(drakvuf_t,
         return VMI_EVENT_RESPONSE_NONE;
 
     /* The host process could become a target one. So dispatch wake up first. */
-    if (is_handled_process(info->attached_proc_data.pid))
+    if (is_handled_process(info->attached_proc_data.pid, info->attached_proc_data.base_addr))
         return VMI_EVENT_RESPONSE_NONE;
 
     if ( dispatch_new(info) )
@@ -592,6 +594,7 @@ bool win_procdump2::dispatch_new(drakvuf_trap_info_t* info)
                 procdump_dir,
                 dump_compression,
                 "TerminateProcess");
+        ctx->target_process_key = key_of(target_process_base);
 
         this->pending[target_process_pid] = ctx;
 
@@ -1194,9 +1197,8 @@ bool win_procdump2::dispatch_new_get_target_info(drakvuf_trap_info_t* info,
      * - Target process would be suspended with the plug-in.
      */
     // TODO Check that target process would be suspended.
-    // TODO Hook process creation and remove from finished list reused PIDs.
     if (is_active_process(target_process_pid) ||
-        is_handled_process(target_process_pid))
+        is_handled_process(target_process_pid, target_process_base))
     {
         PROCDUMP2_DEBUG(info, "Skip active or finished process %d (%s)",
             target_process_pid, target_process_name.data()
@@ -1658,7 +1660,7 @@ void win_procdump2::finish_task(drakvuf_trap_info_t* info,
     else
         print_dump_failure(ctx->target_process_base(), ctx->target_process_pid, "The file of the dump could not be created");
 
-    this->finished.insert(ctx->target_process_pid);
+    this->finished.add(ctx->target_process_pid, ctx->target_process_key);
     if (ctx->pool)
         pools->free(ctx->pool);
     this->active.erase(ctx->target_process_pid);
@@ -1770,9 +1772,21 @@ std::shared_ptr<procdump2_ns::win_procdump2_ctx> win_procdump2::get_active_task(
     return nullptr;
 }
 
-bool win_procdump2::is_handled_process(vmi_pid_t pid)
+bool win_procdump2::is_handled_process(vmi_pid_t pid, addr_t process_base)
 {
-    return this->finished.find(pid) != this->finished.end();
+    return this->finished.has(pid, key_of(process_base));
+}
+
+process_key win_procdump2::key_of(addr_t process_base)
+{
+    uint64_t create_time = 0;
+    if (this->create_time_offset)
+    {
+        vmi_lock_guard vmi(drakvuf);
+        if (VMI_SUCCESS != vmi_read_64_va(vmi, process_base + this->create_time_offset, 0, &create_time))
+            create_time = 0;
+    }
+    return { process_base, create_time };
 }
 
 bool win_procdump2::is_host_process(addr_t process)
@@ -2068,7 +2082,7 @@ void win_procdump2::check_stack_marker(
 
 static void process_visitor(drakvuf_t drakvuf, addr_t process, void* visitor_ctx)
 {
-    auto ctx = reinterpret_cast<std::vector<vmi_pid_t>*>(visitor_ctx);
+    auto ctx = reinterpret_cast<std::vector<std::pair<vmi_pid_t, addr_t>>*>(visitor_ctx);
 
     vmi_pid_t pid = 0;
     if (!drakvuf_get_process_pid(drakvuf, process, &pid))
@@ -2077,14 +2091,14 @@ static void process_visitor(drakvuf_t drakvuf, addr_t process, void* visitor_ctx
         return;
     }
 
-    ctx->push_back(pid);
+    ctx->emplace_back(pid, process);
 }
 
-std::vector<vmi_pid_t> win_procdump2::get_running_processes()
+std::vector<std::pair<vmi_pid_t, addr_t>> win_procdump2::get_running_processes()
 {
-    std::vector<vmi_pid_t> pids;
-    drakvuf_enumerate_processes(drakvuf, process_visitor, &pids);
-    return pids;
+    std::vector<std::pair<vmi_pid_t, addr_t>> processes;
+    drakvuf_enumerate_processes(drakvuf, process_visitor, &processes);
+    return processes;
 }
 
 bool win_procdump2::is_host_for_task(drakvuf_trap_info_t* info, std::shared_ptr<win_procdump2_ctx> ctx)
@@ -2132,6 +2146,9 @@ void win_procdump2::init_symbols(const char* hal_profile_path)
         PRINT_DEBUG("[PROCDUMP] Failed to get kernel structs\n");
         throw -1;
     }
+    // Without it a process is told from an earlier one with its PID by its object only
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_EPROCESS", "CreateTime", &this->create_time_offset))
+        PRINT_DEBUG("[PROCDUMP] No _EPROCESS.CreateTime\n");
     // The last member of `nt!_OBJECT_HEADER` is part of `nt!_EPROCESS`. So
     // one should exclude it from `sizeof(struct _OBJECT_HEADER)`.
     this->object_header_size -= quad_size;
@@ -2272,29 +2289,17 @@ void win_procdump2::start_dump_processes_on_stop()
     // order, which is the order of creation: the oldest is dumped first
     // (dispatcher).
 
-    std::vector<vmi_pid_t> pids;
-    if (dump_process_on_finish)
-        pids.push_back(dump_process_on_finish);
+    std::vector<std::pair<vmi_pid_t, addr_t>> processes;
+    addr_t process_base = 0;
+    if (dump_process_on_finish && drakvuf_get_process_by_pid(drakvuf, dump_process_on_finish, &process_base, nullptr))
+        processes.emplace_back(dump_process_on_finish, process_base);
     if (dump_new_processes_on_finish)
-    {
-        auto running_processes_on_finish = get_running_processes();
-        for (auto pid : running_processes_on_finish)
-        {
-            auto it = std::find(running_processes_on_start.begin(), running_processes_on_start.end(), pid);
-            if (it == running_processes_on_start.end())
-                pids.push_back(pid); // pid is a new process
-        }
-    }
+        for (auto& [pid, base] : get_running_processes())
+            if (!running_processes_on_start.has(pid, key_of(base)))
+                processes.emplace_back(pid, base);
 
-    // Filter out dead or 'dump already in progress' PIDs
-    auto new_end = std::remove_if(pids.begin(), pids.end(), [this](vmi_pid_t pid)
-    {
-        return is_pending_process(pid) ||
-            is_active_process(pid) ||
-            is_handled_process(pid);
-    });
-    pids.erase(new_end, pids.end());
-
-    for (auto pid : pids)
-        this->start_dump_process(pid);
+    // Leave out dead or 'dump already in progress' processes
+    for (auto& [pid, base] : processes)
+        if (!is_pending_process(pid) && !is_active_process(pid) && !is_handled_process(pid, base))
+            this->start_dump_process(pid);
 }
