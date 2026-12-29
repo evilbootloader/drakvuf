@@ -105,8 +105,11 @@
 #ifndef FILEDELETE_PRIVATE_H
 #define FILEDELETE_PRIVATE_H
 
+#include <algorithm>
+#include <cstring>
 #include <map>
 #include <optional>
+#include <vector>
 
 #include "../plugin_utils.h"
 
@@ -626,6 +629,62 @@ struct createfile_result_t : public PluginResult
     bool del; // FILE_DELETE_ON_CLOSE flag
 };
 
+/*
+ * Some pages of a write's buffer as they are at the call. The buffer is copied to the file
+ * at the return, and another thread of the guest can have changed it after the kernel read
+ * it: what is not the same at both ends may not be what the file has. Which pages, the
+ * guest cannot know, but for the first and the last one.
+ */
+class buffer_sample
+{
+public:
+    static constexpr size_t MAX_PAGES = 8;
+
+    // read(address, to, size) is false for what is not there, random(n) is below n
+    template<typename Read, typename Random>
+    void take(addr_t str, size_t len, Read&& read, Random&& random)
+    {
+        if (!len)
+            return;
+
+        const size_t in_page = str & (VMI_PS_4KB - 1);
+        const size_t last = (in_page + len - 1) / VMI_PS_4KB;
+        const auto take_page = [&](size_t page)
+        {
+            const size_t from = page ? page * VMI_PS_4KB - in_page : 0;
+            const size_t to = std::min<size_t>(len, (page + 1) * VMI_PS_4KB - in_page);
+            auto [it, is_new] = pages.try_emplace(page, to - from);
+            if (is_new && !read(str + from, it->second.data(), to - from))
+                it->second.clear();
+        };
+
+        take_page(0);
+        take_page(last);
+        if (last < MAX_PAGES)
+            for (size_t page = 1; page < last; page++)
+                take_page(page);
+        else
+            while (pages.size() < MAX_PAGES)
+                take_page(1 + random(last - 1));
+    }
+
+    // Whether a page of the buffer, counted from its first one, is as it was. One that was not
+    // there at the call may have been anything.
+    bool same(size_t page, const uint8_t* data, size_t size) const
+    {
+        const auto it = pages.find(page);
+        return it == pages.end() || (it->second.size() == size && !memcmp(it->second.data(), data, size));
+    }
+
+    size_t bytes() const
+    {
+        return pages.size() * VMI_PS_4KB;
+    }
+
+private:
+    std::map<size_t, std::vector<uint8_t>> pages;
+};
+
 struct writefile_result_t : public PluginResult
 {
     writefile_result_t()
@@ -646,6 +705,7 @@ struct writefile_result_t : public PluginResult
     // The task when the call was made, it may extract the file at the return
     addr_t file_obj;
     uint64_t task_number;
+    buffer_sample at_call;
 };
 
 struct eof_result_t : public PluginResult

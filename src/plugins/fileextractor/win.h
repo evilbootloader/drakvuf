@@ -208,7 +208,7 @@ private:
     event_response_t createfile_ret_cb(drakvuf_t, drakvuf_trap_info_t*);
     void createfile_cb_impl(drakvuf_t, drakvuf_trap_info_t*, addr_t handle, bool, bool);
     void follow_to_return(drakvuf_trap_info_t*, pending_returns<std::unique_ptr<libhook::ReturnHook>>&,
-        std::unique_ptr<libhook::ReturnHook>);
+        std::unique_ptr<libhook::ReturnHook>, size_t held = 0);
 
     /* Dispatchers */
     // TODO Maybe remove "response" in flavor of "error"?
@@ -293,7 +293,7 @@ private:
     void defer_write(vmi_instance_t, drakvuf_trap_info_t*, task_t&);
     void apply_deferred_writes(drakvuf_trap_info_t*, task_t&);
     void finish_deferred_close(drakvuf_trap_info_t*, task_t&);
-    void hook_write_return(drakvuf_trap_info_t*, task_t&, uint64_t str, uint64_t len, std::optional<uint64_t> byteoffset);
+    void hook_write_return(vmi_instance_t, drakvuf_trap_info_t*, task_t&, uint64_t str, uint64_t len, std::optional<uint64_t> byteoffset);
     std::optional<uint64_t> get_write_position(vmi_instance_t, drakvuf_trap_info_t*, const task_t&, addr_t write_offset_addr);
     task_t* close_cb_get_task(drakvuf_trap_info_t*);
     task_t* get_task_for_delete(vmi_instance_t, drakvuf_trap_info_t*,

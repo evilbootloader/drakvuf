@@ -189,6 +189,82 @@ START_TEST(test_calls_of_an_ended_process_go)
 }
 END_TEST
 
+// A buffer in the guest, a page of which may not be there
+struct guest_buffer
+{
+    addr_t at;
+    std::vector<uint8_t> data;
+    size_t gone = SIZE_MAX;
+    size_t reads = 0;
+
+    buffer_sample sample()
+    {
+        buffer_sample taken;
+        taken.take(at, data.size(), [&](addr_t from, uint8_t* to, size_t size)
+        {
+            reads++;
+            ck_assert(from >= at && from + size <= at + data.size());
+            ck_assert_uint_eq(from >> 12, (from + size - 1) >> 12);
+            memcpy(to, data.data() + (from - at), size);
+            return (from >> 12) - (at >> 12) != gone;
+        }, [](size_t below)
+        {
+            return static_cast<size_t>(rand()) % below;
+        });
+        return taken;
+    }
+
+    // As the pages of it are gone through at the return
+    bool same(const buffer_sample& taken) const
+    {
+        bool same = true;
+        size_t from = 0;
+        for (size_t page = 0; from < data.size(); page++)
+        {
+            const size_t size = std::min(data.size() - from, page ? size_t{4096} : 4096 - (at & 4095));
+            same = taken.same(page, data.data() + from, size) && same;
+            from += size;
+        }
+        return same;
+    }
+};
+
+START_TEST(test_changed_buffer_is_seen)
+{
+    const addr_t places[] = { 0x10000, 0x10ff0 };
+    const size_t sizes[] = { 1, 16, 17, 4096, 20000, 3 << 20 };
+    for (addr_t at : places)
+        for (size_t size : sizes)
+        {
+            guest_buffer buffer{ at, std::vector<uint8_t>(size, 'a') };
+            const auto taken = buffer.sample();
+            ck_assert_uint_le(buffer.reads, buffer_sample::MAX_PAGES);
+            ck_assert(buffer.same(taken));
+
+            // The first byte, the last one, and all of what is between
+            buffer.data.front() = 'b';
+            ck_assert(!buffer.same(taken));
+            buffer.data.front() = 'a';
+            buffer.data.back() = 'b';
+            ck_assert(!buffer.same(taken));
+            buffer.data.back() = 'a';
+            ck_assert(buffer.same(taken));
+            if (size > 3 * 4096)
+            {
+                std::fill(buffer.data.begin() + 4096, buffer.data.end() - 4096, 'b');
+                ck_assert(!buffer.same(taken));
+            }
+        }
+
+    // Not there at the call
+    guest_buffer buffer{ 0x10000, std::vector<uint8_t>(20000), 2 };
+    ck_assert(!buffer.same(buffer.sample()));
+    // Nothing is written
+    buffer.data.clear();
+    ck_assert(buffer.same(buffer.sample()));
+}
+END_TEST
+
 static Suite* fileextractor_suite(void)
 {
     Suite* s = suite_create("fileextractor");
@@ -200,6 +276,7 @@ static Suite* fileextractor_suite(void)
     tcase_add_test(tc_core, test_calls_that_return_leave_nothing);
     tcase_add_test(tc_core, test_calls_that_never_return_have_a_limit);
     tcase_add_test(tc_core, test_calls_of_an_ended_process_go);
+    tcase_add_test(tc_core, test_changed_buffer_is_seen);
     suite_add_tcase(s, tc_core);
     return s;
 }

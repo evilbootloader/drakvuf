@@ -195,10 +195,10 @@ void win_fileextractor::createfile_cb_impl(drakvuf_t,
 
 void win_fileextractor::follow_to_return(drakvuf_trap_info_t* info,
     pending_returns<std::unique_ptr<libhook::ReturnHook>>& calls,
-    std::unique_ptr<libhook::ReturnHook> hook)
+    std::unique_ptr<libhook::ReturnHook> hook, size_t held)
 {
     auto params = libhook::GetTrapParams<PluginResult>(hook->trap_);
-    if (const size_t lost = calls.add(make_hook_id(info, params->target_rsp), std::move(hook)))
+    if (const size_t lost = calls.add(make_hook_id(info, params->target_rsp), std::move(hook), held))
         fmt::print(this->format, "fileextractor", drakvuf, nullptr,
             keyval("Event", fmt::Rstr("calls_dropped")),
             keyval("Calls", fmt::Nval(lost)),
@@ -470,7 +470,7 @@ event_response_t win_fileextractor::writefile_cb(drakvuf_t,
             free_resources(info, *task);
             task->extracted = true;
             apply_deferred_writes(info, *task);
-            hook_write_return(info, *task, task->first_str, task->first_len, task->first_offset);
+            hook_write_return(vmi, info, *task, task->first_str, task->first_len, task->first_offset);
             // The handle is gone, so the first write fails in the guest
             if (task->close_deferred)
                 finish_deferred_close(info, *task);
@@ -479,7 +479,7 @@ event_response_t win_fileextractor::writefile_cb(drakvuf_t,
     // file update
     else
     {
-        hook_write_return(info, *task, str, len, get_write_position(vmi, info, *task, offset));
+        hook_write_return(vmi, info, *task, str, len, get_write_position(vmi, info, *task, offset));
     }
 
     PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] On NtWriteFile handled\n"
@@ -511,7 +511,7 @@ std::optional<uint64_t> win_fileextractor::get_write_position(vmi_instance_t vmi
     return currentbyteoffset;
 }
 
-void win_fileextractor::hook_write_return(drakvuf_trap_info_t* info,
+void win_fileextractor::hook_write_return(vmi_instance_t vmi, drakvuf_trap_info_t* info,
     task_t& task, uint64_t str, uint64_t len, std::optional<uint64_t> byteoffset)
 {
     if (!byteoffset)
@@ -536,8 +536,21 @@ void win_fileextractor::hook_write_return(drakvuf_trap_info_t* info,
     params->byteoffset = *byteoffset;
     params->file_obj = task.file_obj;
     params->task_number = task.number;
+    params->at_call.take(str, len, [&](addr_t from, uint8_t* to, size_t size)
+    {
+        ACCESS_CONTEXT(ctx,
+            .translate_mechanism = VMI_TM_PROCESS_DTB,
+            .dtb = info->regs->cr3,
+            .addr = from
+        );
+        return VMI_SUCCESS == vmi_read(vmi, &ctx, size, to, nullptr);
+    }, [](size_t below)
+    {
+        return g_random_int() % below;
+    });
 
-    follow_to_return(info, writefile_ret_hooks, std::move(hook));
+    const size_t held = params->at_call.bytes();
+    follow_to_return(info, writefile_ret_hooks, std::move(hook), held);
 }
 
 // Another thread writes to the handle while an injected call of the task is in flight.
@@ -551,7 +564,7 @@ void win_fileextractor::defer_write(vmi_instance_t vmi, drakvuf_trap_info_t* inf
     uint32_t len = drakvuf_get_function_argument(drakvuf, info, 7);
     addr_t write_offset_addr = drakvuf_get_function_argument(drakvuf, info, 8);
 
-    hook_write_return(info, task, str, len, get_write_position(vmi, info, task, write_offset_addr));
+    hook_write_return(vmi, info, task, str, len, get_write_position(vmi, info, task, write_offset_addr));
 }
 
 void win_fileextractor::apply_deferred_writes(drakvuf_trap_info_t* info, task_t& task)
@@ -623,6 +636,8 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
     if (task_it != tasks.end() && task_it->second->number == params_copy.task_number)
         task = task_it->second.get();
 
+    bool same = true;
+    size_t page = 0;
     if (task && task->injection_in_flight())
     {
         if (!task->room_to_defer(len, this->deferred_total))
@@ -642,9 +657,10 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
         const bool read = read_mem_chunks(info->regs->cr3, str, byteoffset, len,
                 [&](uint64_t chunk_offset, const uint8_t* data, size_t chunk_size)
         {
+            same = params_copy.at_call.same(page++, data, chunk_size) && same;
             task->defer(chunk_offset, data, chunk_size, this->deferred_total);
         });
-        if (!read)
+        if (!read || !same)
             task->changed_unseen = true;
         PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] Deferred NtWriteFile return\n"
             , info->event_uid
@@ -663,12 +679,13 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
     const bool read = !stored || read_mem_chunks(info->regs->cr3, str, byteoffset, len,
             [&](uint64_t chunk_offset, const uint8_t* data, size_t chunk_size)
     {
+        same = params_copy.at_call.same(page++, data, chunk_size) && same;
         stored = stored && save_file_chunk_rb(idx, chunk_offset, data, chunk_size);
     });
     if (task && !stored)
         mark_incomplete(info, *task, WRITE_LOST);
-    // The kernel has it, and so has the file when it is closed
-    if (task && !read)
+    // The kernel has it, or had something else, and so has the file when it is closed
+    if (task && (!read || !same))
         task->changed_unseen = true;
 
     PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] On NtWriteFile return handled\n"
