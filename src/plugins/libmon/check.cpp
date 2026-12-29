@@ -1,6 +1,7 @@
 #include "module_map.hpp"
 
 #include <cstdlib>
+#include <vector>
 
 #include <check.h>
 
@@ -12,6 +13,11 @@ static bool resolves_to(const so_map_t& libs, addr_t addr, const char* expect)
     return found.has_value() && *found == expect;
 }
 
+static loaded_so library(const char* path, addr_t end)
+{
+    return { std::make_shared<const std::string>(path), end, "" };
+}
+
 // A plausible process layout: ld.so high, libc below it, and the main
 // executable at the usual PIE base. Extents are the real ones for a
 // Debian trixie glibc 2.41, from its PT_LOAD headers.
@@ -19,9 +25,9 @@ static so_map_t sample_layout()
 {
     return
     {
-        { 0x555555554000, { "/bin/cat",                              0x555555558000 } },
-        { 0x7ffff7c00000, { "/lib/x86_64-linux-gnu/libc.so.6",       0x7ffff7e21000 } },
-        { 0x7ffff7fc5000, { "/lib64/ld-linux-x86-64.so.2",           0x7ffff7ffc000 } },
+        { 0x555555554000, library("/bin/cat",                              0x555555558000) },
+        { 0x7ffff7c00000, library("/lib/x86_64-linux-gnu/libc.so.6",       0x7ffff7e21000) },
+        { 0x7ffff7fc5000, library("/lib64/ld-linux-x86-64.so.2",           0x7ffff7ffc000) },
     };
 }
 
@@ -71,7 +77,7 @@ START_TEST(test_resolve_unknown_extent)
     // falls back to a size cap rather than refusing to attribute anything.
     so_map_t libs
     {
-        { 0x7ffff7c00000, { "/lib/x86_64-linux-gnu/libc.so.6", 0 } },
+        { 0x7ffff7c00000, library("/lib/x86_64-linux-gnu/libc.so.6", 0) },
     };
 
     ck_assert(resolves_to(libs, 0x7ffff7c89d42, "/lib/x86_64-linux-gnu/libc.so.6"));
@@ -88,13 +94,38 @@ START_TEST(test_resolve_adjacent)
     // the boundary belongs to the second, not the first.
     so_map_t libs
     {
-        { 0x7ffff7c00000, { "first.so",  0x7ffff7d00000 } },
-        { 0x7ffff7d00000, { "second.so", 0x7ffff7e00000 } },
+        { 0x7ffff7c00000, library("first.so",  0x7ffff7d00000) },
+        { 0x7ffff7d00000, library("second.so", 0x7ffff7e00000) },
     };
 
     ck_assert(resolves_to(libs, 0x7ffff7cfffff, "first.so"));
     ck_assert(resolves_to(libs, 0x7ffff7d00000, "second.so"));
     ck_assert(!resolve_module_in(libs, 0x7ffff7e00000).has_value());
+}
+END_TEST
+
+START_TEST(test_forks_share_the_list)
+{
+    shared_so_map parent;
+    parent.own() = sample_layout();
+    const so_map_t* list = &*parent;
+
+    // A thousand children, one list
+    std::vector<shared_so_map> children(1000, parent);
+    for (const auto& child : children)
+        ck_assert(&*child == list);
+
+    // One of them loads a library: that is its own business, and the paths stay shared
+    children[7].own()[0x7ffff7000000] = library("late.so", 0x7ffff7001000);
+    ck_assert_uint_eq(children[7]->size(), 4);
+    ck_assert_uint_eq(parent->size(), 3);
+    ck_assert(&*parent == list && &*children[8] == list);
+    ck_assert(children[7]->at(0x7ffff7c00000).path == parent->at(0x7ffff7c00000).path);
+
+    // The last one that has the list changes it in place
+    children.clear();
+    parent.own().erase(0x7ffff7c00000);
+    ck_assert(&*parent == list);
 }
 END_TEST
 
@@ -107,6 +138,7 @@ static Suite* module_map_suite(void)
     tcase_add_test(tc_core, test_resolve_miss);
     tcase_add_test(tc_core, test_resolve_unknown_extent);
     tcase_add_test(tc_core, test_resolve_adjacent);
+    tcase_add_test(tc_core, test_forks_share_the_list);
     suite_add_tcase(s, tc_core);
 
     return s;

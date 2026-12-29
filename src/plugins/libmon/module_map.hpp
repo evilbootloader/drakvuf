@@ -7,6 +7,8 @@
 
 #include <libdrakvuf/libdrakvuf.h>
 
+#include "libusermode-linux/link_map.hpp"
+
 // Attributing an address to the library it lies in. Kept apart from libmon
 // itself because it is pure lookup over a snapshot, with no guest access, and
 // so is the one part of the plugin that can be tested directly.
@@ -16,12 +18,41 @@
 // PT_LOAD headers and is 0 when those could not be read.
 struct loaded_so
 {
-    std::string path;
+    so_path_t path;
     addr_t end;
+    std::string build_id;   // GNU build ID, empty if unknown
 };
 
 // Load address -> library, for one process.
 using so_map_t = std::map<addr_t, loaded_so>;
+
+// The same, shared by a process and the ones forked from it until one of them
+// loads or unloads a library: a fork costs the guest next to nothing, and a
+// copy of the list for each would not be so cheap here.
+class shared_so_map
+{
+public:
+    const so_map_t& operator*() const
+    {
+        return *map;
+    }
+
+    const so_map_t* operator->() const
+    {
+        return map.get();
+    }
+
+    // To change it: from here on it is this process's own
+    so_map_t& own()
+    {
+        if (map.use_count() > 1)
+            map = std::make_shared<so_map_t>(*map);
+        return *map;
+    }
+
+private:
+    std::shared_ptr<so_map_t> map = std::make_shared<so_map_t>();
+};
 
 // Fallback extent for a library whose program headers could not be read: no
 // library is this large, so an address further than this past a load address
@@ -44,7 +75,7 @@ inline std::optional<std::string> resolve_module_in(const so_map_t& loaded, addr
     if (addr >= end)
         return std::nullopt;
 
-    return candidate->second.path;
+    return *candidate->second.path;
 }
 
 #endif

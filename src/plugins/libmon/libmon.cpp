@@ -24,6 +24,17 @@ static constexpr unsigned DEFERRED_HIT_BUDGET = 16;
 // not be read: that reads the whole table.
 static constexpr gint64 RESOLVE_INTERVAL_US = 50 * 1000;
 
+// The hooks of one process and of all together, placed and waiting. The lists
+// have a few hundred entries for a process, so these are only reached by one
+// that makes its libraries up, or that forks without end. One takes about 150
+// bytes.
+static constexpr size_t MAX_HOOKS_PER_PROCESS = 2048;
+static constexpr size_t MAX_HOOKS = 262144;
+
+// The libraries whose symbols are remembered. A process can map any number of
+// files with a build ID of their own: past this the cache is started over.
+static constexpr size_t MAX_SYMBOL_TABLES = 4096;
+
 // resolve_symbols(): the library doesn't define the symbol
 static constexpr addr_t SYMBOL_ABSENT = ~(addr_t)0;
 
@@ -54,11 +65,11 @@ static void flush_translations(drakvuf_t drakvuf, addr_t dtb)
 
 libmon::libmon(drakvuf_t drakvuf, const libmon_config* c, output_format_t output)
     : pluginex(drakvuf, output)
-    , returns(*this, return_tracker_mode::user, "libmon return",
+    , returns(*this, "libmon", return_tracker_mode::user, "libmon return",
           [this](drakvuf_t drakvuf_, drakvuf_trap_info_t* info, pending_call& call)
 {
     flush_translations(drakvuf_, info->regs->cr3);
-    this->print_call(drakvuf_, info, *call.config, call.so_path, call.ret_addr, call.arguments, info->regs->rax);
+    this->print_call(drakvuf_, info, *call.config, *call.so_path, call.ret_addr, call.arguments, info->regs->rax);
 },
 // On several vCPU threads at once, unlike the other callbacks of libmon,
 // which are serialized because they share its state (`libs`, the hooks). This
@@ -115,11 +126,7 @@ true)
     // nothing" and "guest did nothing" looking identical.
     this->rendezvous->set_status_callback([this](vmi_pid_t pid, const char* reason)
     {
-        fmt::print(m_output_format, "libmon", this->drakvuf, nullptr,
-            keyval("Event", fmt::Rstr("not_tracked")),
-            keyval("PID", fmt::Nval(pid)),
-            keyval("Reason", fmt::Qstr(std::string(reason)))
-        );
+        this->print_not_tracked(pid, reason);
     });
 
     // Last, with the callbacks in place, since this reports the libraries those
@@ -160,7 +167,7 @@ std::optional<std::string> libmon::resolve_module(vmi_pid_t pid, addr_t addr) co
     if (proc == this->libs.end())
         return std::nullopt;
 
-    return resolve_module_in(proc->second.loaded, addr);
+    return resolve_module_in(*proc->second.loaded, addr);
 }
 
 #ifdef DRAKVUF_DEBUG
@@ -227,7 +234,36 @@ bool libmon::in_mapped_file(vmi_pid_t pid, addr_t addr) const
     if (addr >= proc->second.exe_start && addr < proc->second.exe_end)
         return true;
 
-    return resolve_module_in(proc->second.loaded, addr).has_value();
+    return resolve_module_in(*proc->second.loaded, addr).has_value();
+}
+
+void libmon::print_not_tracked(vmi_pid_t pid, const char* reason) const
+{
+    fmt::print(m_output_format, "libmon", this->drakvuf, nullptr,
+        keyval("Event", fmt::Rstr("not_tracked")),
+        keyval("PID", fmt::Nval(pid)),
+        keyval("Reason", fmt::Qstr(std::string(reason)))
+    );
+}
+
+size_t libmon::hooks_of(vmi_pid_t pid) const
+{
+    size_t count = 0;
+    for (auto it = this->hooked_keys.lower_bound({ pid, 0 }); it != this->hooked_keys.end() && it->first == pid; ++it)
+        count++;
+    for (const auto* waiting : { &this->deferred, &this->cold })
+        if (auto it = waiting->find(pid); it != waiting->end())
+            count += it->second.size();
+    return count;
+}
+
+bool libmon::room_for_hooks(vmi_pid_t pid, size_t count) const
+{
+    size_t total = this->hooked_keys.size();
+    for (const auto* waiting : { &this->deferred, &this->cold })
+        for (const auto& [other, hooks] : *waiting)
+            total += hooks.size();
+    return total + count <= MAX_HOOKS && this->hooks_of(pid) + count <= MAX_HOOKS_PER_PROCESS;
 }
 
 std::string libmon::read_build_id(drakvuf_t drakvuf, addr_t proc_base, addr_t so_base)
@@ -290,6 +326,9 @@ std::vector<addr_t> libmon::resolve_symbols(drakvuf_t drakvuf, addr_t proc_base,
     bool complete = drakvuf_exportsyms_to_va_at_base(drakvuf, proc_base, so_base,
             names.data(), names.size(), found.data());
 
+    if (this->symbol_offsets.size() >= MAX_SYMBOL_TABLES && !this->symbol_offsets.count(build_id))
+        this->symbol_offsets.clear();
+
     for (size_t k = 0; k < lookup.size(); k++)
     {
         size_t i = lookup[k];
@@ -337,16 +376,25 @@ void libmon::on_so_discovered(drakvuf_t drakvuf, drakvuf_trap_info_t* info, cons
         }
     }
 
-    proc.loaded[so.base] = loaded_so{ so.path, span ? so.base + span : 0 };
-    proc.build_ids[so.base] = build_id;
+    proc.loaded.own()[so.base] = loaded_so{ so.path, span ? so.base + span : 0, build_id };
+
+    if (proc.hooks_full)
+        return;
 
     std::vector<const plugin_target_config_entry_t*> entries;
-    this->visit_wanted(so.path, [&](const plugin_target_config_entry_t& entry)
+    this->visit_wanted(*so.path, [&](const plugin_target_config_entry_t& entry)
     {
         entries.push_back(&entry);
     });
     if (entries.empty())
         return;
+
+    if (!this->room_for_hooks(so.pid, entries.size()))
+    {
+        proc.hooks_full = true;
+        this->print_not_tracked(so.pid, "too many hooks: libraries it loads from now on are not hooked");
+        return;
+    }
 
     auto vas = this->resolve_symbols(drakvuf, so.proc_base, so.base, build_id, entries);
 
@@ -357,7 +405,7 @@ void libmon::on_so_discovered(drakvuf_t drakvuf, drakvuf_trap_info_t* info, cons
 
         if (va == SYMBOL_ABSENT)
         {
-            PRINT_DEBUG("[LIBMON] pid %d: %s doesn't define %s\n", so.pid, so.path.c_str(),
+            PRINT_DEBUG("[LIBMON] pid %d: %s doesn't define %s\n", so.pid, so.path->c_str(),
                 entry.function_name.c_str());
             continue;
         }
@@ -375,7 +423,7 @@ void libmon::on_so_discovered(drakvuf_t drakvuf, drakvuf_trap_info_t* info, cons
         if (!this->within_library(drakvuf, so.pid, so.proc_base, so.base, va))
         {
             PRINT_DEBUG("[LIBMON] pid %d: %s!%s at 0x%lx is not in %s, not hooked\n", so.pid,
-                entry.dll_name.c_str(), entry.function_name.c_str(), va, so.path.c_str());
+                entry.dll_name.c_str(), entry.function_name.c_str(), va, so.path->c_str());
             continue;
         }
 
@@ -498,7 +546,7 @@ void libmon::hook_executable(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_p
 {
     const addr_t proc_base = exe.proc_base;
     const addr_t dtb = exe.dtb;
-    const std::string& path = exe.path;
+    const auto path = std::make_shared<const std::string>(exe.path);
 
     // Offsets count from the page of the program headers: the one address of
     // the executable known before it has run, fixed or randomised alike, and
@@ -506,11 +554,12 @@ void libmon::hook_executable(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_p
     addr_t exe_base = exe.base;
     if (!exe_base)
     {
-        fmt::print(m_output_format, "libmon", drakvuf, nullptr,
-            keyval("Event", fmt::Rstr("not_tracked")),
-            keyval("PID", fmt::Nval(pid)),
-            keyval("Reason", fmt::Qstr(std::string("no AT_PHDR: the executable's own hooks are not placed")))
-        );
+        this->print_not_tracked(pid, "no AT_PHDR: the executable's own hooks are not placed");
+        return;
+    }
+    if (!this->room_for_hooks(pid, entries.size()))
+    {
+        this->print_not_tracked(pid, "too many hooks: the executable's own hooks are not placed");
         return;
     }
 
@@ -522,8 +571,7 @@ void libmon::hook_executable(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_p
     // and within_library() fall back to the cap. No build ID either: no other
     // process is asked for its pages. Not replaced when the dynamic linker
     // has since been seen to list it.
-    proc.loaded.try_emplace(exe_base, loaded_so{ path, 0 });
-    proc.build_ids.try_emplace(exe_base, "");
+    proc.loaded.own().try_emplace(exe_base, loaded_so{ path, 0, "" });
 
     auto& cold = this->cold[pid];
     for (auto entry : entries)
@@ -535,7 +583,7 @@ void libmon::hook_executable(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_p
         if (entry->expect.empty() && !this->within_library(drakvuf, pid, proc_base, exe_base, va))
         {
             PRINT_DEBUG("[LIBMON] pid %d: %s at 0x%lx is not in %s, not hooked\n", pid,
-                entry->function_name.c_str(), va, path.c_str());
+                entry->function_name.c_str(), va, path->c_str());
             continue;
         }
         cold.push_back(deferred_hook{ entry, path, exe_base, proc_base, dtb, va, 0, "" });
@@ -692,6 +740,12 @@ void libmon::on_fork(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t par
     child.dtb = dtb;
     this->libs[pid] = std::move(child);
 
+    if (!this->room_for_hooks(pid, this->hooks_of(parent_pid)))
+    {
+        this->print_not_tracked(pid, "too many hooks: the parent's are not passed on to this child");
+        return;
+    }
+
     // A fork shares the parent's frames, so its breakpoints are the child's:
     // the same ones, answering for one pid more
     for (auto& [pa, shared] : this->pa_hooks)
@@ -756,7 +810,7 @@ event_response_t libmon::cr3_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 }
 
 bool libmon::place_hook(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid, addr_t dtb,
-    const plugin_target_config_entry_t& entry, const std::string& so_path,
+    const plugin_target_config_entry_t& entry, const so_path_t& so_path,
     addr_t so_base, addr_t va, std::optional<addr_t> pa)
 {
     auto key = std::make_pair(pid, va);
@@ -794,7 +848,7 @@ bool libmon::place_hook(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t 
     fmt::print(m_output_format, "libmon", drakvuf, nullptr,
         keyval("Event", fmt::Rstr("hook_placed")),
         keyval("PID", fmt::Nval(pid)),
-        keyval("Library", fmt::Estr(so_path)),
+        keyval("Library", fmt::Estr(*so_path)),
         keyval("Function", fmt::Qstr(entry.function_name)),
         keyval("Address", fmt::Xval(va))
     );
@@ -819,8 +873,8 @@ bool libmon::within_library(drakvuf_t drakvuf, vmi_pid_t pid, addr_t proc_base,
     auto proc = this->libs.find(pid);
     if (proc == this->libs.end())
         return false;
-    auto so = proc->second.loaded.find(so_base);
-    if (so == proc->second.loaded.end())
+    auto so = proc->second.loaded->find(so_base);
+    if (so == proc->second.loaded->end())
         return false;
     addr_t end = so->second.end ? so->second.end : so_base + MODULE_SPAN_CAP;
     return va >= so_base && va < end;
@@ -843,9 +897,9 @@ std::optional<addr_t> libmon::find_shared_pa(drakvuf_t drakvuf, vmi_pid_t pid,
         if (other_pid == pid)
             continue;
 
-        for (const auto& [other_base, build_id] : other.build_ids)
+        for (const auto& [other_base, library] : *other.loaded)
         {
-            if (build_id != target.build_id)
+            if (library.build_id != target.build_id)
                 continue;
 
             // The donor's own mapping must hold the address: the target's
@@ -911,7 +965,7 @@ void libmon::flush_deferred(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pi
     {
         if (target->va == SYMBOL_ABSENT)
         {
-            PRINT_DEBUG("[LIBMON] pid %d: %s doesn't define %s\n", pid, target->so_path.c_str(),
+            PRINT_DEBUG("[LIBMON] pid %d: %s doesn't define %s\n", pid, target->so_path->c_str(),
                 target->config->function_name.c_str());
             target = targets.erase(target);
             continue;
@@ -920,7 +974,7 @@ void libmon::flush_deferred(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pi
         if (target->va && !this->within_library(drakvuf, pid, target->proc_base, target->so_base, target->va))
         {
             PRINT_DEBUG("[LIBMON] pid %d: %s at 0x%lx is not in %s, not hooked\n", pid,
-                target->config->function_name.c_str(), target->va, target->so_path.c_str());
+                target->config->function_name.c_str(), target->va, target->so_path->c_str());
             target = targets.erase(target);
             continue;
         }
@@ -1037,9 +1091,8 @@ void libmon::on_so_removed(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const s
     auto proc = this->libs.find(so.pid);
     if (proc != this->libs.end())
     {
-        proc->second.loaded.erase(so.base);
-        proc->second.build_ids.erase(so.base);
-        if (proc->second.loaded.empty())
+        proc->second.loaded.own().erase(so.base);
+        if (proc->second.loaded->empty())
             this->libs.erase(proc);
     }
 
@@ -1075,7 +1128,7 @@ void libmon::on_so_removed(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const s
     });
 
     PRINT_DEBUG("[LIBMON] pid %d: %s unloaded, dropped %u hook(s)\n",
-        so.pid, so.path.c_str(), dropped);
+        so.pid, so.path->c_str(), dropped);
 }
 
 // The pid's address space is gone (exit, or a further exec), so every VA we
@@ -1170,7 +1223,7 @@ void libmon::on_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const hooked_
 
     if (this->no_retval || config.no_retval)
     {
-        this->print_call(drakvuf, info, config, target.so_path, ret_addr, arguments, std::nullopt);
+        this->print_call(drakvuf, info, config, *target.so_path, ret_addr, arguments, std::nullopt);
         return;
     }
 
@@ -1190,7 +1243,7 @@ void libmon::on_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const hooked_
         PRINT_DEBUG("[LIBMON] pid %d: no return hook for %s, reporting at entry\n",
             info->proc_data.pid, config.function_name.c_str());
 
-        this->print_call(drakvuf, info, config, target.so_path, ret_addr, arguments, std::nullopt);
+        this->print_call(drakvuf, info, config, *target.so_path, ret_addr, arguments, std::nullopt);
     }
 }
 

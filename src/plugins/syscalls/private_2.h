@@ -165,6 +165,11 @@ public:
         // Where the result is when the hooked function returns, if not in rax:
         // pt_regs->ax for the Linux dispatchers, which return void
         addr_t result_va;
+
+        size_t heap_bytes() const
+        {
+            return 0;
+        }
     };
     return_tracker<pending_syscall> sysret_tracker;
 

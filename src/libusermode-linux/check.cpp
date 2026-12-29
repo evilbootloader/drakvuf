@@ -1,12 +1,14 @@
 #include "utils.hpp"
 #include "dl_rendezvous_abi.hpp"
 #include "ld_so_cache.hpp"
+#include "link_map.hpp"
 
 // plugin_target_config_entry_t holds unique_ptr<ArgumentPrinter>, which
 // utils.hpp only forward-declares; destroying one needs the complete type.
 #include "libusermode/printers/printers.hpp"
 
 #include <array>
+#include <cstring>
 #include <sstream>
 #include <string>
 
@@ -293,11 +295,149 @@ static Suite* ld_so_cache_suite(void)
     return s;
 }
 
+// A process's memory, made up: what is not written is not mapped
+struct fake_memory
+{
+    std::map<addr_t, std::array<char, VMI_PS_4KB>> pages;
+    size_t bytes_read = 0;
+
+    void write(addr_t va, const void* from, size_t size)
+    {
+        for (size_t i = 0; i < size; i++)
+        {
+            auto page = pages.try_emplace((va + i) >> 12).first;
+            page->second[(va + i) & (VMI_PS_4KB - 1)] = static_cast<const char*>(from)[i];
+        }
+    }
+
+    guest_read_t reader()
+    {
+        return [this](addr_t va, void* to, size_t size)
+        {
+            for (size_t i = 0; i < size; i++)
+            {
+                auto page = pages.find((va + i) >> 12);
+                if (page == pages.end())
+                    return false;
+                static_cast<char*>(to)[i] = page->second[(va + i) & (VMI_PS_4KB - 1)];
+            }
+            bytes_read += size;
+            return true;
+        };
+    }
+
+    void node(addr_t va, addr_t l_addr, addr_t l_name, addr_t l_next)
+    {
+        write(va + LINK_MAP_ADDR, &l_addr, sizeof(l_addr));
+        write(va + LINK_MAP_NAME, &l_name, sizeof(l_name));
+        write(va + LINK_MAP_NEXT, &l_next, sizeof(l_next));
+    }
+
+    void string(addr_t va, const std::string& s)
+    {
+        write(va, s.c_str(), s.size() + 1);
+    }
+};
+
+static constexpr addr_t NODES = 0x10000, NAMES = 0x4000000, LIBS = 0x7f0000000000;
+
+START_TEST(test_link_map_ordinary)
+{
+    fake_memory m;
+    m.string(NAMES, "");                                // the executable's entry has an empty name
+    m.string(NAMES + 0xff8, "/lib/libc.so.6");          // over a page boundary
+    m.string(NAMES + 0x2ff1, "/lib/libm.so.6");         // up to the last byte of a page, the next not mapped
+    m.node(NODES, 0x555555554000, NAMES, NODES + 0x40);
+    m.node(NODES + 0x40, LIBS, NAMES + 0xff8, NODES + 0x80);
+    m.node(NODES + 0x80, LIBS + 0x100000, NAMES + 0x2ff1, NODES + 0xc0);
+    m.node(NODES + 0xc0, LIBS + 0x200000, 0xdead000, 0);    // a name that cannot be read
+
+    link_map_t libs;
+    ck_assert(read_link_map(m.reader(), NODES, {}, libs) == link_map_status::ok);
+    ck_assert_uint_eq(libs.size(), 2);
+    ck_assert_str_eq(libs.at(LIBS)->c_str(), "/lib/libc.so.6");
+    ck_assert_str_eq(libs.at(LIBS + 0x100000)->c_str(), "/lib/libm.so.6");
+
+    // Known already: the same string, not another copy of it. At another address or renamed it is new.
+    link_map_t again;
+    ck_assert(read_link_map(m.reader(), NODES, libs, again) == link_map_status::ok);
+    ck_assert(again == libs);
+    m.string(NAMES + 0xff8, "/lib/libd.so.6");
+    link_map_t renamed;
+    ck_assert(read_link_map(m.reader(), NODES, libs, renamed) == link_map_status::ok);
+    ck_assert(renamed != libs);
+    ck_assert(renamed.at(LIBS + 0x100000) == libs.at(LIBS + 0x100000));
+
+    // Nothing of a list that cannot be read to its end
+    m.node(NODES + 0xc0, LIBS + 0x200000, 0, 0xdead000);
+    link_map_t part;
+    ck_assert(read_link_map(m.reader(), NODES, {}, part) == link_map_status::unreadable);
+}
+END_TEST
+
+// Every entry names one string of 128 KiB, the most vmi_read_str() returns
+START_TEST(test_link_map_endless_names)
+{
+    fake_memory m;
+    m.string(NAMES, std::string(128 * 1024, 'x'));
+    m.string(NAMES + 0x100000, "/lib/libc.so.6");
+    for (addr_t i = 0; i < 1000; i++)
+        m.node(NODES + i * 0x40, LIBS + i * 0x1000, NAMES, NODES + (i + 1) * 0x40);
+    m.node(NODES + 1000 * 0x40, LIBS + 0x10000000, NAMES + 0x100000, 0);
+
+    // None is a path. What follows them is still seen, so they hide nothing.
+    link_map_t libs;
+    ck_assert(read_link_map(m.reader(), NODES, {}, libs) == link_map_status::ok);
+    ck_assert_uint_eq(libs.size(), 1);
+    ck_assert(libs.count(LIBS + 0x10000000));
+    ck_assert_uint_le(m.bytes_read, 1001 * (PATH_MAX + 24));
+
+    // The longest path there can be is one
+    m.string(NAMES, std::string(PATH_MAX - 1, 'x'));
+    m.node(NODES, LIBS, NAMES, 0);
+    link_map_t longest;
+    ck_assert(read_link_map(m.reader(), NODES, {}, longest) == link_map_status::ok);
+    ck_assert_uint_eq(longest.at(LIBS)->size(), PATH_MAX - 1);
+}
+END_TEST
+
+START_TEST(test_link_map_limits)
+{
+    // Paths that are possible one by one and too much together
+    fake_memory m;
+    m.string(NAMES, std::string(PATH_MAX - 1, 'x'));
+    for (addr_t i = 0; i < 1000; i++)
+        m.node(NODES + i * 0x40, LIBS + i * 0x1000, NAMES, i < 999 ? NODES + (i + 1) * 0x40 : 0);
+    link_map_t libs;
+    ck_assert(read_link_map(m.reader(), NODES, {}, libs) == link_map_status::too_large);
+    ck_assert_uint_le(libs.size() * PATH_MAX, LINK_MAP_MAX_NAME_BYTES + PATH_MAX);
+
+    // A list that goes round ends
+    m.string(NAMES, "/lib/a.so");
+    m.node(NODES, LIBS, NAMES, NODES);
+    link_map_t cyclic;
+    ck_assert(read_link_map(m.reader(), NODES, {}, cyclic) == link_map_status::ok);
+    ck_assert_uint_eq(cyclic.size(), 1);
+}
+END_TEST
+
+static Suite* link_map_suite(void)
+{
+    Suite* s = suite_create("link_map");
+    TCase* tc_core = tcase_create("Core");
+    tcase_add_test(tc_core, test_link_map_ordinary);
+    tcase_add_test(tc_core, test_link_map_endless_names);
+    tcase_add_test(tc_core, test_link_map_limits);
+    suite_add_tcase(s, tc_core);
+    return s;
+}
+
 int main(void)
 {
     SRunner* sr = srunner_create(so_matching_suite());
     srunner_add_suite(sr, glibc_abi_suite());
     srunner_add_suite(sr, ld_so_cache_suite());
+    srunner_add_suite(sr, link_map_suite());
 
     srunner_run_all(sr, CK_NORMAL);
     int number_failed = srunner_ntests_failed(sr);

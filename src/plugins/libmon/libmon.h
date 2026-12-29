@@ -56,7 +56,7 @@ private:
         // Points into wanted_hooks or one of added_hooks, none of which
         // changes once hooks point into it, so the entry never moves.
         const plugin_target_config_entry_t* config;
-        std::string so_path;
+        so_path_t so_path;
         // The library's load address, not the hook's. Identifies which
         // library to tear down on dlclose, where the path cannot: a library
         // can be unloaded and another mapped at a different base under the
@@ -82,8 +82,8 @@ private:
     {
         addr_t proc_base = 0;   // task_struct
         addr_t dtb = 0;         // its page tables
-        so_map_t loaded;        // load address -> library
-        std::map<addr_t, std::string> build_ids;   // load address -> GNU build ID, empty if unknown
+        shared_so_map loaded;
+        bool hooks_full = false;    // it has all the hooks it can have, which has been reported
         // The executable, which the dynamic linker lists without a name
         addr_t exe_start = 0;
         addr_t exe_end = 0;
@@ -98,7 +98,7 @@ private:
     struct deferred_hook
     {
         const plugin_target_config_entry_t* config;
-        std::string so_path;
+        so_path_t so_path;
         addr_t so_base;         // link_map.l_addr, to retry resolution
         addr_t proc_base;       // task_struct, ditto
         addr_t dtb;             // to test residency without the process running
@@ -112,9 +112,14 @@ private:
     struct pending_call
     {
         const plugin_target_config_entry_t* config;
-        std::string so_path;
+        so_path_t so_path;      // shared with the library's other calls and hooks
         std::vector<uint64_t> arguments;
         addr_t ret_addr;
+
+        size_t heap_bytes() const
+        {
+            return arguments.capacity() * sizeof(uint64_t);
+        }
     };
 
     void on_so_discovered(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const so_view_t& so);
@@ -181,8 +186,17 @@ private:
     // address to breakpoint that frame directly, for a page the target itself
     // has not faulted in.
     bool place_hook(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid, addr_t dtb,
-        const plugin_target_config_entry_t& entry, const std::string& so_path,
+        const plugin_target_config_entry_t& entry, const so_path_t& so_path,
         addr_t so_base, addr_t va, std::optional<addr_t> pa = std::nullopt);
+
+    // Whether there is room for so many hooks more in a process, placed or
+    // waiting. How many it gets is the guest's to choose: a link_map can list
+    // one library a thousand times, and a fork passes all of them on.
+    bool room_for_hooks(vmi_pid_t pid, size_t count) const;
+    size_t hooks_of(vmi_pid_t pid) const;
+
+    // Says that a process, or a part of it, is not followed
+    void print_not_tracked(vmi_pid_t pid, const char* reason) const;
 
     // Find the physical frame backing a library page through some other
     // process that has it resident. Library text is file-backed and shared,

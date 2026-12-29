@@ -274,7 +274,7 @@ bool syscalls_base::read_syscalls_filter(const char* filter_file)
 
 syscalls_base::syscalls_base(drakvuf_t drakvuf, const syscalls_config* config, output_format_t output)
     : pluginex(drakvuf, output)
-    , sysret_tracker(*this, return_tracker_mode::kernel, "sysret",
+    , sysret_tracker(*this, "syscalls", return_tracker_mode::kernel, "sysret",
           [this](drakvuf_t drakvuf_, drakvuf_trap_info_t* info, pending_syscall& call)
 {
     this->kernel_sysret(drakvuf_, info, call);

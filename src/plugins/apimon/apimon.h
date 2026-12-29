@@ -163,6 +163,15 @@ struct apimon_call
     addr_t ret_addr;
     addr_t caller;
     std::optional<std::string> module_name;
+
+    size_t heap_bytes() const
+    {
+        size_t bytes = target_name.capacity() + clsid.capacity() + args.capacity() * sizeof(apimon_argument)
+            + raw.capacity() * sizeof(uint64_t) + (module_name ? module_name->capacity() : 0);
+        for (const auto& arg : args)
+            bytes += arg.text.capacity();
+        return bytes;
+    }
 };
 
 // A module's .pdata, or when it could not be read, since when

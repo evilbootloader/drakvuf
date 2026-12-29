@@ -13,6 +13,7 @@
 #include "plugins/plugins_ex.h"
 
 #include "ld_so_cache.hpp"
+#include "link_map.hpp"
 
 // One shared object mapped into a guest process, as reported to consumers.
 struct so_view_t
@@ -21,7 +22,7 @@ struct so_view_t
     addr_t proc_base;   // task_struct, for drakvuf_exportsym_to_va_at_base()
     addr_t dtb;         // its page tables, usable while another process runs
     addr_t base;        // link_map.l_addr
-    std::string path;   // link_map.l_name
+    so_path_t path;     // link_map.l_name
 
     // True when this process is the one currently executing, i.e. the
     // callback came from its own rendezvous breakpoint rather than from the
@@ -198,6 +199,13 @@ public:
     event_response_t wake_up_new_task_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
 private:
+    // The libraries a process was last seen with
+    struct known_libs
+    {
+        link_map_t libs;
+        size_t bytes = 0;       // about what they take here
+    };
+
     struct process_state
     {
         addr_t ld_base = 0;         // AT_BASE: where the interpreter is mapped
@@ -214,7 +222,9 @@ private:
         bool verified = false;      // this process's own r_brk agrees with where it was breakpointed
         bool needs_rearm = false;   // ... or disagreed, and the breakpoint must come back out
         bool abandoned = false;     // given up on; stop retrying and stop reporting it
-        std::map<addr_t, std::string> known_libs; // link_map base (l_addr) -> path (l_name), last known snapshot
+        bool oversized = false;     // its link_map was past a limit, which has been reported
+        // Never changed, only replaced: a forked child has its parent's
+        std::shared_ptr<const known_libs> known = std::make_shared<known_libs>();
 
         bool armed() const
         {
@@ -316,6 +326,9 @@ private:
     // in_context says whether the process being walked is the one running.
     void diff_link_map(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid,
         process_state& state, bool in_context);
+
+    // What the libraries of all tracked processes take here
+    size_t known_bytes() const;
 
     void report(vmi_pid_t pid, const char* reason);
 

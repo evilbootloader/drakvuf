@@ -1006,7 +1006,7 @@ addr_t apimon::find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t re
 
 apimon::apimon(drakvuf_t drakvuf, const apimon_config* c, output_format_t output)
     : pluginex(drakvuf, output)
-    , returns(*this, return_tracker_mode::user, "apimon return",
+    , returns(*this, "apimon", return_tracker_mode::user, "apimon return",
           [this](drakvuf_t drakvuf_, drakvuf_trap_info_t* info, apimon_call& call)
 {
     // The return may come on another vCPU than the call: its reader instance

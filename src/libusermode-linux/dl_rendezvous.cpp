@@ -1,3 +1,5 @@
+#include <set>
+
 #include <glib.h>
 
 #include <libdrakvuf/libdrakvuf.h>
@@ -11,6 +13,13 @@
 // starting up, so this has to be well clear of that to avoid giving up on a
 // heavy binary mid-start.
 static constexpr unsigned ARM_MAX_ATTEMPTS = 5000;
+
+// What the libraries of all processes may take here. A whole desktop guest has
+// about 3 MiB: 150 processes with 100 libraries each.
+static constexpr size_t KNOWN_MAX_BYTES = 64ULL << 20;
+
+// One library without its path: the map's node and the two shared pointers' blocks
+static constexpr size_t LIB_BYTES = 128;
 
 dl_rendezvous::dl_rendezvous(drakvuf_t drakvuf)
     : pluginex(drakvuf, OUTPUT_DEFAULT)
@@ -881,10 +890,23 @@ event_response_t dl_rendezvous::rendezvous_hook_cb(drakvuf_t drakvuf, drakvuf_tr
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+size_t dl_rendezvous::known_bytes() const
+{
+    // One that a fork shares is counted once
+    std::set<const known_libs*> seen;
+    size_t bytes = 0;
+    for (const auto& [pid, state] : this->procs)
+        if (seen.insert(state.known.get()).second)
+            bytes += state.known->bytes;
+    return bytes;
+}
+
 void dl_rendezvous::diff_link_map(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid,
     process_state& state, bool in_context)
 {
-    std::map<addr_t, std::string> current_libs;
+    const auto known = state.known;
+    auto current = std::make_shared<known_libs>();
+    link_map_status status;
 
     {
         auto vmi = vmi_lock_guard(drakvuf);
@@ -892,53 +914,42 @@ void dl_rendezvous::diff_link_map(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
             .translate_mechanism = VMI_TM_PROCESS_DTB,
             // Not info->regs->cr3: the running process is often another one,
             // on the retry tick and at adoption
-            .dtb = state.dtb,
-            .addr = state.r_debug_va + R_DEBUG_MAP
+            .dtb = state.dtb
         );
+        auto read = [&](addr_t va, void* to, size_t size)
+        {
+            ctx.addr = va;
+            return VMI_SUCCESS == vmi_read(vmi, &ctx, size, to, nullptr);
+        };
 
         addr_t node;
-        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &node))
+        if (!read(state.r_debug_va + R_DEBUG_MAP, &node, sizeof(node)))
             return;
-
-        // A partially-read snapshot is worse than none: it would report every
-        // not-yet-walked library as removed and then persist the truncated
-        // list, so a failed read abandons the whole update and leaves state
-        // untouched until the next RT_CONSISTENT hit.
-        for (int guard = 0; node && guard < 1024; guard++) // guard against a corrupt/cyclic list
-        {
-            addr_t l_addr, l_name_ptr, l_next;
-
-            ctx.addr = node + LINK_MAP_ADDR;
-            if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &l_addr))
-                return;
-
-            ctx.addr = node + LINK_MAP_NAME;
-            if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &l_name_ptr))
-                return;
-
-            ctx.addr = node + LINK_MAP_NEXT;
-            if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &l_next))
-                return;
-
-            if (l_name_ptr)
-            {
-                ctx.addr = l_name_ptr;
-                char* name = vmi_read_str(vmi, &ctx);
-                if (name && *name)
-                    current_libs.emplace(l_addr, name);
-                g_free(name);
-            }
-
-            node = l_next;
-        }
+        status = read_link_map(read, node, known->libs, current->libs);
     } // release vmi before calling out to consumers, which read guest memory
 
-    for (auto& [base, path] : current_libs)
+    // What is known stays until the next RT_CONSISTENT hit
+    if (status == link_map_status::unreadable)
+        return;
+
+    for (const auto& [base, path] : current->libs)
+        current->bytes += LIB_BYTES + path->capacity();
+
+    if (status == link_map_status::too_large ||
+        this->known_bytes() - (known.use_count() == 2 ? known->bytes : 0) + current->bytes > KNOWN_MAX_BYTES)
     {
-        if (state.known_libs.count(base))
+        if (!state.oversized)
+            this->report(pid, "its list of libraries is too large to follow; what it loads is not monitored");
+        state.oversized = true;
+        return;
+    }
+
+    for (auto& [base, path] : current->libs)
+    {
+        if (known->libs.count(base))
             continue;
 
-        PRINT_DEBUG("[DL_RENDEZVOUS] pid %d: lib_discovered base=0x%lx path=%s\n", pid, base, path.c_str());
+        PRINT_DEBUG("[DL_RENDEZVOUS] pid %d: lib_discovered base=0x%lx path=%s\n", pid, base, path->c_str());
 
         if (this->discovered_cb)
         {
@@ -947,12 +958,12 @@ void dl_rendezvous::diff_link_map(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
         }
     }
 
-    for (auto& [base, path] : state.known_libs)
+    for (auto& [base, path] : known->libs)
     {
-        if (current_libs.count(base))
+        if (current->libs.count(base))
             continue;
 
-        PRINT_DEBUG("[DL_RENDEZVOUS] pid %d: lib_removed base=0x%lx path=%s\n", pid, base, path.c_str());
+        PRINT_DEBUG("[DL_RENDEZVOUS] pid %d: lib_removed base=0x%lx path=%s\n", pid, base, path->c_str());
 
         if (this->removed_cb)
         {
@@ -961,7 +972,9 @@ void dl_rendezvous::diff_link_map(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
         }
     }
 
-    state.known_libs = std::move(current_libs);
+    // Unchanged, it stays the one a fork may share
+    if (current->libs != known->libs)
+        state.known = std::move(current);
 }
 
 event_response_t dl_rendezvous::do_exit_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)

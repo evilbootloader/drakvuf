@@ -115,6 +115,7 @@
 #include <glib.h>
 #include <libdrakvuf/libdrakvuf.h>
 #include "plugins/plugins_ex.h"
+#include "plugins/output_format.h"
 #include "plugins/helpers/vmi_lock_guard.h"
 
 /*
@@ -153,6 +154,10 @@ struct return_tracker_params : public call_result_t
     void* tracker = nullptr;
 };
 
+/*
+ * Payload: what to keep of a call until it returns. Its heap_bytes() says what
+ * it holds beyond its own size.
+ */
 template<typename Payload>
 class return_tracker
 {
@@ -162,13 +167,19 @@ public:
 
     // Calls a thread can have in progress, more are only left behind by calls that never return
     static constexpr size_t max_pending_per_thread = 64;
+    // Of all threads together, and what they hold. The guest chooses how many threads leave
+    // calls behind and how long an argument is, and an ended thread's calls stay until its process
+    // is gone. Past either limit the oldest calls are dropped, down to three quarters of it.
+    static constexpr size_t max_pending = 65536;
+    static constexpr size_t max_pending_bytes = 64ULL << 20;
     // User mode: how long a breakpoint no call returns through stays, and how many there can be
     static constexpr gint64 idle_us = 30 * G_USEC_PER_SEC;
     static constexpr size_t max_user_traps = 4096;
 
     // mt_safe: cb may run on several vCPU threads at once, otherwise it is serialized like other callbacks
-    return_tracker(pluginex& plugin, return_tracker_mode mode, const char* trap_name, return_cb_t cb, bool mt_safe = true)
-        : plugin{ plugin }, mode{ mode }, trap_name{ trap_name }, cb{ std::move(cb) }, mt_safe{ mt_safe },
+    return_tracker(pluginex& plugin, const char* plugin_name, return_tracker_mode mode, const char* trap_name,
+        return_cb_t cb, bool mt_safe = true)
+        : plugin{ plugin }, plugin_name{ plugin_name }, mode{ mode }, trap_name{ trap_name }, cb{ std::move(cb) }, mt_safe{ mt_safe },
           os{ drakvuf_get_os_type(plugin.drakvuf) }
     {
     }
@@ -205,9 +216,13 @@ public:
             return return_track_result::no_trap;
 
         std::vector<addr_t> dropped;
+        size_t lost = 0;
+        const size_t bytes = sizeof(pending_call) + payload.heap_bytes();
         {
             addr_t target_rsp = info->regs->rsp;
             std::lock_guard<std::mutex> lock(pending_mtx);
+            if (pending_count >= max_pending || pending_bytes + bytes > max_pending_bytes)
+                lost = drop_oldest(dropped);
             auto& calls = pending[thread_key(info)];
 
             // A call that entered at or below this stack position has been left without returning,
@@ -216,19 +231,29 @@ public:
             {
                 if (call.target_rsp > target_rsp)
                     return false;
-                dropped.push_back(call.ret_pa);
+                drop(call, dropped);
                 return true;
             }), calls.end());
 
             if (calls.size() >= max_pending_per_thread)
             {
-                dropped.push_back(calls.front().ret_pa);
+                drop(calls.front(), dropped);
                 calls.erase(calls.begin());
             }
 
-            calls.push_back(pending_call{ ret_pa, target_rsp, std::move(payload) });
+            calls.push_back(pending_call{ ret_pa, target_rsp, next_call++, bytes, std::move(payload) });
+            pending_count++;
+            pending_bytes += bytes;
         }
         release_traps(dropped);
+
+        // These calls are in no other record
+        if (lost)
+            fmt::print(plugin.m_output_format, plugin_name, drakvuf, nullptr,
+                keyval("Event", fmt::Rstr("calls_dropped")),
+                keyval("Calls", fmt::Nval(lost)),
+                keyval("Reason", fmt::Qstr(std::string("too many calls have not returned: the oldest are not reported")))
+            );
         return return_track_result::tracked;
     }
 
@@ -246,7 +271,7 @@ public:
                     continue;
                 }
                 for (const auto& call : it->second)
-                    dropped.push_back(call.ret_pa);
+                    drop(call, dropped);
                 it = pending.erase(it);
             }
         }
@@ -258,6 +283,8 @@ private:
     {
         addr_t ret_pa;
         addr_t target_rsp;      // stack pointer at entry, the return is matched against it
+        uint64_t number;        // in the order they entered
+        size_t bytes;
         Payload payload;
     };
 
@@ -270,6 +297,7 @@ private:
     };
 
     pluginex& plugin;
+    const char* const plugin_name;
     const return_tracker_mode mode;
     const char* const trap_name;
     const return_cb_t cb;
@@ -278,6 +306,9 @@ private:
 
     std::mutex pending_mtx;
     std::unordered_map<uint64_t, std::vector<pending_call>> pending; // key: pid << 32 | tid
+    size_t pending_count = 0;
+    size_t pending_bytes = 0;
+    uint64_t next_call = 0;
 
     std::mutex traps_mtx;
     std::unordered_map<addr_t, return_trap> traps;      // key: physical address
@@ -294,6 +325,45 @@ private:
     {
         const proc_data_t& proc = thread_proc(info);
         return (uint64_t)(uint32_t)proc.pid << 32 | proc.tid;
+    }
+
+    // A call that is about to be taken off its thread's. Call with pending_mtx held.
+    void drop(const pending_call& call, std::vector<addr_t>& dropped)
+    {
+        dropped.push_back(call.ret_pa);
+        pending_count--;
+        pending_bytes -= call.bytes;
+    }
+
+    // Room for more calls, a quarter of the limits so that this is rare. Call with pending_mtx held.
+    size_t drop_oldest(std::vector<addr_t>& dropped)
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> oldest;  // number, thread
+        oldest.reserve(pending_count);
+        for (const auto& [thread, calls] : pending)
+            for (const auto& call : calls)
+                oldest.emplace_back(call.number, thread);
+        std::sort(oldest.begin(), oldest.end());
+
+        size_t lost = 0;
+        for (const auto& [number, thread] : oldest)
+        {
+            if (pending_count <= max_pending / 4 * 3 && pending_bytes <= max_pending_bytes / 4 * 3)
+                break;
+
+            auto it = pending.find(thread);
+            auto& calls = it->second;
+            auto call = std::find_if(calls.begin(), calls.end(), [n = number](const pending_call& c)
+            {
+                return c.number == n;
+            });
+            drop(*call, dropped);
+            calls.erase(call);
+            if (calls.empty())
+                pending.erase(it);
+            lost++;
+        }
+        return lost;
     }
 
     // No level of the 64-bit page tables sets the no-execute bit. Other paging modes are taken as executable.
@@ -517,7 +587,7 @@ private:
             {
                 if (call.target_rsp > match_rsp)
                     return false;
-                dropped.push_back(call.ret_pa);
+                drop(call, dropped);
                 return true;
             }), calls.end());
 

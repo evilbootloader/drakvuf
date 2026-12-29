@@ -47,6 +47,8 @@ which is the function name. `hook_placed` reports each function hooked in a
 process, `executable` each program seen and `hooks_added` the lines the list
 gained while running. `not_tracked` says why a process was given up on, which is
 the only signal available in a release build where `PRINT_DEBUG` is compiled out.
+`calls_dropped` counts calls that are in no other record: too many had not
+returned (see Limitations).
 
 ## How it works
 
@@ -122,6 +124,16 @@ Several points are less obvious than they look:
 
 ## Limitations
 
+- What is kept of the guest is bounded, since `link_map`, the number of forks and
+  whether a call returns are the guest's to choose. A name in `link_map` that
+  does not end within `PATH_MAX` is passed over; a process whose names come to
+  more than 256 KiB is not followed further, and neither is one more once all
+  processes' lists take 64 MiB (`link_map.hpp`, `dl_rendezvous.cpp`). A process
+  has at most 2048 hooks and all together 262144 (`libmon.cpp`), and 65536 calls
+  can be waiting for their return (`return_tracker.h`, shared with apimon, there
+  also 64 MiB of printed arguments). Each limit says so in a `not_tracked` or
+  `calls_dropped` record. A forked child shares its parent's list until one of
+  them loads a library.
 - glibc and x86-64 only. musl's linker is not handled, and 32-bit `r_debug`
   and `link_map` layouts differ.
 - Statically linked binaries have no interpreter, so no `link_map` to observe:
