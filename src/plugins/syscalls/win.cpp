@@ -672,12 +672,14 @@ static win_syscalls::syscall_origin get_origin(drakvuf_t drakvuf, drakvuf_trap_i
         addr_t rsp = 0, parent = 0;
         {
             vmi_reader_guard vmi(drakvuf);
-            if (VMI_SUCCESS != vmi_read_addr_va(vmi, rspbase - 0x10, 0, &rsp) ||
-                VMI_SUCCESS != vmi_read_addr_va(vmi, rsp, pid, &parent))
-            {
-                PRINT_DEBUG("[SYSCALLS] Failed to resolve top of the stack\n");
-                parent = 0;
-            }
+            if (VMI_SUCCESS != vmi_read_addr_va(vmi, rspbase - 0x10, 0, &rsp))
+                rsp = 0;
+        }
+        // Not by the pid: that looks the process up in the guest's list, which a rootkit takes its own off
+        if (!rsp || read_user(drakvuf, info, rsp, &parent, sizeof(parent)) != sizeof(parent))
+        {
+            PRINT_DEBUG("[SYSCALLS] Failed to resolve top of the stack\n");
+            parent = 0;
         }
         origin.parent = resolve_frame(drakvuf, parent, process, pid, s);
     }
