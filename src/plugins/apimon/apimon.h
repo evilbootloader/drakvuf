@@ -216,7 +216,9 @@ public:
         drakvuf_t drakvuf, drakvuf_trap_info* info, const apimon_module& module);
     addr_t find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t ret_addr);
 
-    void usermode_print(drakvuf_trap_info*, const apimon_call&, std::optional<uint64_t> return_value);
+    // returned: false for a call whose return is not seen. It has no ReturnValue, and what it was
+    // to fill in is not in its Arguments.
+    void usermode_print(drakvuf_trap_info*, const apimon_call&, std::optional<uint64_t> return_value, bool returned = true);
 
     // One breakpoint per return address, shared by the calls returning there
     return_tracker<apimon_call> returns;

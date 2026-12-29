@@ -122,6 +122,13 @@ Several points are less obvious than they look:
   `dlopen` anywhere in the guest would be multiplied by the number of processes
   tracked.
 
+- A call whose return is not seen has a record all the same, with `ReturnValue`
+  `null`, the time it was made, and without what it was to fill in: one that was
+  left (an exception, another stack), one in progress when its process ended or
+  the trace did, and an `exec` that succeeded. The memory of a process that ran
+  another program is gone by then, so an `exec`'s arguments are printed when it
+  is entered; of another thread's call there is the address of a string alone.
+
 ## Limitations
 
 - What is kept of the guest is bounded, since `link_map`, the number of forks and
@@ -132,9 +139,9 @@ Several points are less obvious than they look:
   has at most 2048 hooks and all together 262144 (`libmon.cpp`). The path of an
   executable is kept once for all that run it, up to 64 KiB of one and 64 MiB of
   all; a process past that has no hooks of its own (`module_map.hpp`). 65536 calls
-  can be waiting for their return (`return_tracker.h`, shared with apimon, there
-  also 64 MiB of printed arguments). Each limit says so in a `not_tracked` or
-  `calls_dropped` record. A forked child shares its parent's list until one of
+  can be waiting for their return, with 64 MiB of printed arguments
+  (`return_tracker.h`, shared with apimon); past that the oldest are reported
+  without it. The other limits say so in a `not_tracked` record. A forked child shares its parent's list until one of
   them loads a library.
 - The breakpoints are on the page cache's pages. A process that writes to a
   library's code has a copy of the page from then on, without them. It is said

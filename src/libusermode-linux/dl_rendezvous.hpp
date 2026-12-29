@@ -34,7 +34,9 @@ struct so_view_t
 // The trap info is that of whatever event the change was seen on, of any
 // process, and null at startup: read the process through so_view_t's dtb.
 using so_event_cb = std::function<void(drakvuf_t, drakvuf_trap_info_t*, const so_view_t&)>;
-using proc_reset_cb = std::function<void(vmi_pid_t)>;
+// mapped: whether the address space is still there, at the exit of the last
+// thread and not after an exec
+using proc_reset_cb = std::function<void(vmi_pid_t, bool mapped)>;
 
 // A process and the file it is running, at its exec or, for one already
 // running at startup, when it is taken up. Every process, with an interpreter

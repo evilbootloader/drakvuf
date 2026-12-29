@@ -389,7 +389,7 @@ event_response_t dl_rendezvous::finalize_exec_cb(drakvuf_t drakvuf, drakvuf_trap
         this->procs.erase(previous);
     }
     if (this->reset_cb)
-        this->reset_cb(pid);
+        this->reset_cb(pid, false);
     if (this->exe_cb)
         this->exe_cb(drakvuf, info, pid, eprocess_base, info->regs->cr3,
             info->proc_data.name ? info->proc_data.name : "");
@@ -1076,7 +1076,7 @@ event_response_t dl_rendezvous::do_exit_cb(drakvuf_t drakvuf, drakvuf_trap_info_
     // processes with no interpreter (their executable) and the children a
     // process it hooked forked, and neither is in `procs`.
     if (this->reset_cb)
-        this->reset_cb(pid);
+        this->reset_cb(pid, true);
 
     auto it = this->procs.find(pid);
     if (it == this->procs.end())

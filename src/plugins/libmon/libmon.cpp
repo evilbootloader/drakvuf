@@ -81,7 +81,11 @@ libmon::libmon(drakvuf_t drakvuf, const libmon_config* c, output_format_t output
 // one of `added_hooks`, none of which changes once hooks point into it:
 // print_call must not go back to resolve_module, or anything else that reads
 // `libs`, while this is true.
-true)
+true,
+[this](drakvuf_t drakvuf_, drakvuf_trap_info_t* info, pending_call& call)
+{
+    this->print_lost_call(drakvuf_, info, call);
+})
     , no_retval(c->no_retval)
 {
     this->print_no_addr = c->print_no_addr;
@@ -106,9 +110,9 @@ true)
         this->on_so_removed(d, i, so);
     });
 
-    this->rendezvous->set_process_reset_callback([this](vmi_pid_t pid)
+    this->rendezvous->set_process_reset_callback([this](vmi_pid_t pid, bool mapped)
     {
-        this->on_process_reset(pid);
+        this->on_process_reset(pid, mapped);
     });
 
     this->rendezvous->set_executable_callback(
@@ -146,6 +150,9 @@ true)
 
 bool libmon::stop_impl()
 {
+    // Threads that wait in a call to the end of the trace
+    this->returns.forget_all();
+
     if (!this->stats_logged)
     {
         this->stats_logged = true;
@@ -1230,7 +1237,7 @@ void libmon::on_so_removed(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const s
 // The pid's address space is gone (exit, or a further exec), so every VA we
 // resolved in it is now meaningless: remove the breakpoints rather than
 // leaving them armed over whatever gets mapped there next.
-void libmon::on_process_reset(vmi_pid_t pid)
+void libmon::on_process_reset(vmi_pid_t pid, bool mapped)
 {
     this->executables.erase(pid);
 
@@ -1253,9 +1260,9 @@ void libmon::on_process_reset(vmi_pid_t pid)
     for (auto it = this->fault_returns.begin(); it != this->fault_returns.end(); )
         it = it->first.first == pid ? this->fault_returns.erase(it) : std::next(it);
 
-    // Drop any call still in flight: its return address belongs to an address
-    // space that no longer exists.
-    this->returns.forget_process(pid);
+    // Report any call still in flight without its return: the return address
+    // belongs to an address space that no longer exists.
+    this->returns.forget_process(pid, mapped);
 
     this->drop_hooks(pid, [](const hooked_function&)
     {
@@ -1333,8 +1340,14 @@ void libmon::on_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const hooked_
     if (ret_addr)
         this->count_return_page(drakvuf, info, ret_addr, transient);
 #endif
+    std::vector<std::string> printed;
+    if (config.function_name.rfind("exec", 0) == 0 || config.function_name == "fexecve")
+        for (size_t i = 0; i < arguments.size(); i++)
+            printed.push_back(print_argument(drakvuf, info, config.argument_printers, arguments, i, std::nullopt));
+
     auto result = ret_addr
-        ? this->returns.track(drakvuf, info, ret_addr, pending_call{ &config, target.so_path, arguments, ret_addr }, transient)
+        ? this->returns.track(drakvuf, info, ret_addr,
+            pending_call{ &config, target.so_path, arguments, ret_addr, std::move(printed) }, transient)
         : return_track_result::untranslated;
     if (result != return_track_result::tracked)
     {
@@ -1352,13 +1365,6 @@ void libmon::print_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     const plugin_target_config_entry_t& config, const std::string& so_path, addr_t ret_addr,
     const std::vector<uint64_t>& arguments, std::optional<uint64_t> return_value)
 {
-    // The output formatters emit the trap's name as Method, and both the hook
-    // and the return breakpoint are shared, so name a copy after the function.
-    drakvuf_trap_t trap = *info->trap;
-    trap.name = config.function_name.c_str();
-    drakvuf_trap_info_t call_info = *info;
-    call_info.trap = &trap;
-
     const auto& printers = config.argument_printers;
 
     std::vector<fmt::Rstr<std::string>> fmt_args;
@@ -1366,7 +1372,44 @@ void libmon::print_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
 
     // A buffer with the length its length argument, or the return value, says
     for (size_t i = 0; i < arguments.size() && i < printers.size(); i++)
-        fmt_args.push_back(fmt::Rstr(print_argument(drakvuf, &call_info, printers, arguments, i, return_value)));
+        fmt_args.push_back(fmt::Rstr(print_argument(drakvuf, info, printers, arguments, i, return_value)));
+
+    this->print_record(drakvuf, info, config, so_path, ret_addr, fmt_args, return_value);
+}
+
+void libmon::print_lost_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_call& call)
+{
+    const auto& printers = call.config->argument_printers;
+    const bool mapped = info->regs->cr3;
+    if (mapped)
+        flush_translations(drakvuf, info->regs->cr3);
+
+    // What the call was to fill in is left out. Of a pointer into an address
+    // space that is gone there is the address, as of one that cannot be read.
+    std::vector<fmt::Rstr<std::string>> fmt_args;
+    for (size_t i = 0; i < call.arguments.size() && i < printers.size(); i++)
+        if (i < call.printed.size())
+            fmt_args.push_back(fmt::Rstr(call.printed[i]));
+        else if (printers[i]->reads_output())
+            continue;
+        else if (mapped || dynamic_cast<const NarrowIntegerPrinter*>(printers[i].get()))
+            fmt_args.push_back(fmt::Rstr(print_argument(drakvuf, info, printers, call.arguments, i, std::nullopt)));
+        else
+            fmt_args.push_back(fmt::Rstr(printers[i]->ArgumentPrinter::print(drakvuf, info, call.arguments[i])));
+
+    this->print_record(drakvuf, info, *call.config, *call.so_path, call.ret_addr, fmt_args, std::nullopt);
+}
+
+void libmon::print_record(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
+    const plugin_target_config_entry_t& config, const std::string& so_path, addr_t ret_addr,
+    const std::vector<fmt::Rstr<std::string>>& fmt_args, std::optional<uint64_t> return_value)
+{
+    // The output formatters emit the trap's name as Method, and both the hook
+    // and the return breakpoint are shared, so name a copy after the function.
+    drakvuf_trap_t trap = *info->trap;
+    trap.name = config.function_name.c_str();
+    drakvuf_trap_info_t call_info = *info;
+    call_info.trap = &trap;
 
     std::optional<fmt::Xval<uint64_t>> fmt_retval;
     if (return_value)

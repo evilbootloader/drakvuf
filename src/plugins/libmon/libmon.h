@@ -117,10 +117,16 @@ private:
         so_path_t so_path;      // shared with the library's other calls and hooks
         std::vector<uint64_t> arguments;
         addr_t ret_addr;
+        // The exec functions: the arguments as printed at entry. One that
+        // succeeds does not return, and takes the memory they are in with it.
+        std::vector<std::string> printed;
 
         size_t heap_bytes() const
         {
-            return arguments.capacity() * sizeof(uint64_t);
+            size_t bytes = arguments.capacity() * sizeof(uint64_t) + printed.capacity() * sizeof(std::string);
+            for (const auto& text : printed)
+                bytes += text.capacity();
+            return bytes;
         }
     };
 
@@ -131,7 +137,8 @@ private:
     // the breakpoints have to come out with it.
     void on_so_removed(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const so_view_t& so);
 
-    void on_process_reset(vmi_pid_t pid);
+    // mapped: its address space is still there, at its exit and not at an exec
+    void on_process_reset(vmi_pid_t pid, bool mapped);
 
     // A process and what it runs, at exec or when taken up at startup: place
     // the hooks the list has for that file.
@@ -161,6 +168,11 @@ private:
     void print_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
         const plugin_target_config_entry_t& config, const std::string& so_path, addr_t ret_addr,
         const std::vector<uint64_t>& arguments, std::optional<uint64_t> return_value);
+    // A call whose return is not seen (return_tracker's lost_cb)
+    void print_lost_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_call& call);
+    void print_record(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
+        const plugin_target_config_entry_t& config, const std::string& so_path, addr_t ret_addr,
+        const std::vector<fmt::Rstr<std::string>>& fmt_args, std::optional<uint64_t> return_value);
 
     // Which library an address lies in, or nothing if it lies in none. Tested
     // against each library's PT_LOAD extent, so an address in the heap or in

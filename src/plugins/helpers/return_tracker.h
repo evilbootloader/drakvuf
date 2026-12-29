@@ -106,8 +106,10 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -165,6 +167,12 @@ public:
     // The return of a call, info is that of the return breakpoint
     using return_cb_t = std::function<void(drakvuf_t, drakvuf_trap_info_t*, Payload&)>;
 
+    // A call that will not be reported at its return: it was left without returning (an exception,
+    // another stack), its process ended or the trace did, or there were too many. Called without
+    // the tracker's locks. info has the process, the thread and the time of the call; its trap is
+    // no breakpoint, and of its registers there is CR3 alone, 0 once the address space is gone.
+    using lost_cb_t = std::function<void(drakvuf_t, drakvuf_trap_info_t*, Payload&)>;
+
     // Calls a thread can have in progress, more are only left behind by calls that never return
     static constexpr size_t max_pending_per_thread = 64;
     // Of all threads together, and what they hold. The guest chooses how many threads leave
@@ -178,9 +186,9 @@ public:
 
     // mt_safe: cb may run on several vCPU threads at once, otherwise it is serialized like other callbacks
     return_tracker(pluginex& plugin, const char* plugin_name, return_tracker_mode mode, const char* trap_name,
-        return_cb_t cb, bool mt_safe = true)
+        return_cb_t cb, bool mt_safe = true, lost_cb_t lost_cb = {})
         : plugin{ plugin }, plugin_name{ plugin_name }, mode{ mode }, trap_name{ trap_name }, cb{ std::move(cb) }, mt_safe{ mt_safe },
-          os{ drakvuf_get_os_type(plugin.drakvuf) }
+          lost_cb{ std::move(lost_cb) }, os{ drakvuf_get_os_type(plugin.drakvuf) }
     {
     }
 
@@ -193,8 +201,10 @@ public:
      * return. With parallel events this can run on several vCPU threads.
      * User mode: transient for a return address outside file-backed code, and
      * always for one in memory that is not executable.
+     * Of a call that is not tracked nothing more is said here: the payload is
+     * left to the caller, to report it without its return.
      */
-    return_track_result track(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t ret_addr, Payload payload,
+    return_track_result track(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t ret_addr, Payload&& payload,
         bool transient = false)
     {
         addr_t ret_pa = 0;
@@ -215,9 +225,10 @@ public:
         if (!reserve_trap(ret_pa, transient && mode == return_tracker_mode::user))
             return return_track_result::no_trap;
 
-        std::vector<addr_t> dropped;
+        dropped_calls dropped;
         size_t lost = 0;
-        const size_t bytes = sizeof(pending_call) + payload.heap_bytes();
+        auto origin = lost_cb ? std::make_unique<call_origin>(info, thread_proc(info)) : nullptr;
+        const size_t bytes = sizeof(pending_call) + payload.heap_bytes() + (origin ? sizeof(call_origin) + origin->name.capacity() : 0);
         {
             addr_t target_rsp = info->regs->rsp;
             std::lock_guard<std::mutex> lock(pending_mtx);
@@ -227,11 +238,13 @@ public:
 
             // A call that entered at or below this stack position has been left without returning,
             // for example by an exception. Calls further up are in progress, this one is nested in them.
-            calls.erase(std::remove_if(calls.begin(), calls.end(), [&](const pending_call& call)
+            // At the very same position and with the same return address it is the same call: a
+            // function that ended in a jump to this one, as kernel32's do to kernelbase's.
+            calls.erase(std::remove_if(calls.begin(), calls.end(), [&](pending_call& call)
             {
                 if (call.target_rsp > target_rsp)
                     return false;
-                drop(call, dropped);
+                drop(call, dropped, call.target_rsp != target_rsp || call.ret_pa != ret_pa);
                 return true;
             }), calls.end());
 
@@ -241,14 +254,14 @@ public:
                 calls.erase(calls.begin());
             }
 
-            calls.push_back(pending_call{ ret_pa, target_rsp, next_call++, bytes, std::move(payload) });
+            calls.push_back(pending_call{ ret_pa, target_rsp, next_call++, bytes, std::move(origin), std::move(payload) });
             pending_count++;
             pending_bytes += bytes;
         }
-        release_traps(dropped);
+        release(drakvuf, dropped);
 
         // These calls are in no other record
-        if (lost)
+        if (lost && !lost_cb)
             fmt::print(plugin.m_output_format, plugin_name, drakvuf, nullptr,
                 keyval("Event", fmt::Rstr("calls_dropped")),
                 keyval("Calls", fmt::Nval(lost)),
@@ -257,10 +270,10 @@ public:
         return return_track_result::tracked;
     }
 
-    // Drops the calls of a process that never returned
-    void forget_process(vmi_pid_t pid)
+    // Drops the calls of a process that never returned. mapped: its address space is still there.
+    void forget_process(vmi_pid_t pid, bool mapped = false)
     {
-        std::vector<addr_t> dropped;
+        dropped_calls dropped;
         {
             std::lock_guard<std::mutex> lock(pending_mtx);
             for (auto it = pending.begin(); it != pending.end();)
@@ -270,22 +283,64 @@ public:
                     ++it;
                     continue;
                 }
-                for (const auto& call : it->second)
+                for (auto& call : it->second)
                     drop(call, dropped);
                 it = pending.erase(it);
             }
         }
-        release_traps(dropped);
+        if (!mapped)
+            for (auto& call : dropped.lost)
+                call.origin->cr3 = 0;
+        release(plugin.drakvuf, dropped);
+    }
+
+    // At the end of the trace, before the plugin's breakpoints are removed: the calls still in progress
+    void forget_all()
+    {
+        dropped_calls dropped;
+        {
+            std::lock_guard<std::mutex> lock(pending_mtx);
+            for (auto& [thread, calls] : pending)
+                for (auto& call : calls)
+                    drop(call, dropped);
+            pending.clear();
+        }
+        release(plugin.drakvuf, dropped);
     }
 
 private:
+    // Whose a call is, for the record of one that does not return
+    struct call_origin
+    {
+        call_origin(const drakvuf_trap_info_t* info, const proc_data_t& proc)
+            : timestamp{ info->timestamp }, event_uid{ info->event_uid }, vcpu{ info->vcpu }, cr3{ info->regs->cr3 },
+              proc{ proc }, name{ proc.name ? proc.name : "" }
+        {
+        }
+
+        gint64 timestamp;
+        uint64_t event_uid;
+        unsigned int vcpu;
+        addr_t cr3;
+        proc_data_t proc;
+        std::string name;
+    };
+
     struct pending_call
     {
         addr_t ret_pa;
         addr_t target_rsp;      // stack pointer at entry, the return is matched against it
         uint64_t number;        // in the order they entered
         size_t bytes;
+        std::unique_ptr<call_origin> origin;    // where there is a lost_cb
         Payload payload;
+    };
+
+    // Taken off their threads: the return addresses of all, and the calls to report
+    struct dropped_calls
+    {
+        std::vector<addr_t> pas;
+        std::vector<pending_call> lost;
     };
 
     struct return_trap
@@ -302,6 +357,7 @@ private:
     const char* const trap_name;
     const return_cb_t cb;
     const bool mt_safe;
+    const lost_cb_t lost_cb;
     const os_t os;
 
     std::mutex pending_mtx;
@@ -328,15 +384,41 @@ private:
     }
 
     // A call that is about to be taken off its thread's. Call with pending_mtx held.
-    void drop(const pending_call& call, std::vector<addr_t>& dropped)
+    void drop(pending_call& call, dropped_calls& dropped, bool is_lost = true)
     {
-        dropped.push_back(call.ret_pa);
+        dropped.pas.push_back(call.ret_pa);
         pending_count--;
         pending_bytes -= call.bytes;
+        if (is_lost && lost_cb)
+            dropped.lost.push_back(std::move(call));
+    }
+
+    // Call without the locks
+    void release(drakvuf_t drakvuf, dropped_calls& dropped)
+    {
+        release_traps(dropped.pas);
+
+        for (auto& call : dropped.lost)
+        {
+            const auto& origin = *call.origin;
+            x86_registers_t regs{};
+            regs.cr3 = origin.cr3;
+            drakvuf_trap_t trap{};
+            drakvuf_trap_info_t info{};
+            info.timestamp = origin.timestamp;
+            info.event_uid = origin.event_uid;
+            info.vcpu = origin.vcpu;
+            info.proc_data = origin.proc;
+            info.proc_data.name = origin.name.c_str();
+            info.attached_proc_data = info.proc_data;
+            info.regs = &regs;
+            info.trap = &trap;
+            lost_cb(drakvuf, &info, call.payload);
+        }
     }
 
     // Room for more calls, a quarter of the limits so that this is rare. Call with pending_mtx held.
-    size_t drop_oldest(std::vector<addr_t>& dropped)
+    size_t drop_oldest(dropped_calls& dropped)
     {
         std::vector<std::pair<uint64_t, uint64_t>> oldest;  // number, thread
         oldest.reserve(pending_count);
@@ -554,11 +636,11 @@ private:
     }
 
     // The innermost call of the thread returning through this breakpoint, with the deeper ones dropped
-    std::optional<Payload> take(drakvuf_trap_info_t* info)
+    std::optional<Payload> take(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     {
         addr_t rsp = info->regs->rsp;
         std::optional<Payload> found;
-        std::vector<addr_t> dropped;
+        dropped_calls dropped;
         {
             std::lock_guard<std::mutex> lock(pending_mtx);
             auto it = pending.find(thread_key(info));
@@ -579,22 +661,23 @@ private:
             if (match == calls.end())
                 return {};
 
-            addr_t match_rsp = match->target_rsp;
+            const addr_t match_rsp = match->target_rsp;
+            const uint64_t number = match->number;
             found = std::move(match->payload);
 
             // Drop it, and the calls that entered deeper on the stack: their frames are gone
-            calls.erase(std::remove_if(calls.begin(), calls.end(), [&](const pending_call& call)
+            calls.erase(std::remove_if(calls.begin(), calls.end(), [&](pending_call& call)
             {
                 if (call.target_rsp > match_rsp)
                     return false;
-                drop(call, dropped);
+                drop(call, dropped, call.number != number);
                 return true;
             }), calls.end());
 
             if (calls.empty())
                 pending.erase(it);
         }
-        release_traps(dropped);
+        release(drakvuf, dropped);
         return found;
     }
 
@@ -607,7 +690,7 @@ private:
         auto tracker = static_cast<return_tracker<Payload>*>(params->tracker);
 
         // Returns of calls we didn't see entering, or of other threads, are ignored
-        auto payload = tracker->take(info);
+        auto payload = tracker->take(drakvuf, info);
         if (payload)
             tracker->cb(drakvuf, info, *payload);
 

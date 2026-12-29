@@ -373,7 +373,7 @@ std::map<std::string, std::string> ShellExecuteExW_hook(
 }
 
 
-void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call, std::optional<uint64_t> return_value)
+void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call, std::optional<uint64_t> return_value, bool returned)
 {
     const auto& module_name = call.module_name;
 
@@ -420,9 +420,10 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
     std::vector<fmt::Rstr<std::string>> fmt_args{};
     fmt_args.reserve(call.args.size());
     for (const auto& arg : call.args)
-        fmt_args.push_back(fmt::Rstr(arg.index
-                ? print_argument(drakvuf, info, *call.printers, call.raw, *arg.index, return_value)
-                : arg.text));
+        if (returned || !arg.index)
+            fmt_args.push_back(fmt::Rstr(arg.index
+                    ? print_argument(drakvuf, info, *call.printers, call.raw, *arg.index, return_value)
+                    : arg.text));
 
     // A BOOL: there is a key once the call has returned true
     if (return_value && static_cast<uint32_t>(*return_value) && call.target_name == "CryptGenKey")
@@ -437,6 +438,10 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
             for (auto& field : (*call.printers)[i]->fields(drakvuf, info, call.raw[i]))
                 fmt_args.push_back(fmt::Rstr(std::move(field)));
 
+    std::optional<fmt::Xval<uint64_t>> fmt_retval;
+    if (returned)
+        fmt_retval = fmt::Xval<uint64_t>(info->regs->rax);
+
     // capemon's caller: the first return address outside the system DLLs
     // (find_caller). FromModule stays the module of the return address
     // itself. No parentcaller, the next such address: no CAPE signature
@@ -445,7 +450,7 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
         keyval("Event", fmt::Rstr("api_called")),
         keyval("CLSID", clsid),
         keyval("Caller", fmt::Xval(call.caller)),
-        keyval("ReturnValue", fmt::Xval(info->regs->rax)),
+        keyval("ReturnValue", fmt_retval),
         keyval("FromModule", module_opt),
         keyval("Arguments", fmt_args)
     );
@@ -470,13 +475,8 @@ static event_response_t usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* i
         vmi_v2pcache_flush(vmi, info->regs->cr3);
     }
 
+    // 0 where the stack cannot be read, or the caller put it there: reported below
     addr_t ret_addr = drakvuf_get_function_return_address(drakvuf, info);
-
-    if (!ret_addr)
-    {
-        PRINT_DEBUG("[APIMON-USER] Failed to read return address from the stack.\n");
-        return VMI_EVENT_RESPONSE_NONE;
-    }
 
     const auto& printers = target->argument_printers;
 
@@ -616,8 +616,8 @@ static event_response_t usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* i
     // of a breakpoint pauses the VM to copy it again, which JIT code does a lot.
     auto result = plugin->returns.track(drakvuf, info, ret_addr, std::move(call), transient);
     if (result != return_track_result::tracked)
-        PRINT_DEBUG("[APIMON-USER] pid %d: no return breakpoint for %s at 0x%lx, not reported\n",
-            info->proc_data.pid, target->target_name.c_str(), ret_addr);
+        // The return address is the caller's to choose, one that is not mapped too
+        plugin->usermode_print(info, call, std::nullopt, false);
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -1034,7 +1034,11 @@ apimon::apimon(drakvuf_t drakvuf, const apimon_config* c, output_format_t output
     this->usermode_print(info, call, info->regs->rax);
 },
 // Like the hook callbacks, on several vCPU threads at once
-true)
+true,
+[this](drakvuf_t, drakvuf_trap_info_t* info, apimon_call& call)
+{
+    this->usermode_print(info, call, std::nullopt, false);
+})
 {
     if (!drakvuf_are_userhooks_supported(drakvuf))
     {
@@ -1080,6 +1084,8 @@ true)
 
 bool apimon::stop_impl()
 {
+    // Threads that wait in a call to the end of the trace
+    this->returns.forget_all();
     return drakvuf_stop_userhooks(drakvuf) && pluginex::stop_impl();
 }
 
