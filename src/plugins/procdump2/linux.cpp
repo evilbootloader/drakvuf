@@ -107,6 +107,7 @@
 #include <sys/stat.h>
 
 #include "linux.h"
+#include "dump_limits.h"
 
 #include "plugins/output_format.h"
 #include "plugins/plugin_utils.h"
@@ -669,39 +670,19 @@ std::vector<vm_area_info> linux_procdump::get_vmas_from_list(drakvuf_t drakvuf, 
 }
 
 /*
- * Whether the program has put anything there, in memory or swapped out. Go and Java programs reserve
- * hundreds of megabytes they never touch, and leaving those out is no gap. Where a table is missing
- * all it would cover is skipped, so a terabyte takes a few thousand lookups. Yes when it takes more.
- */
-static bool is_used(vmi_instance_t vmi, addr_t dtb, addr_t from, addr_t to)
-{
-    for (unsigned lookups = 0; from < to; lookups++)
-    {
-        page_info_t page = {};
-        if (lookups >= 65536 || VMI_SUCCESS == vmi_pagetable_lookup_extended(vmi, dtb, from, &page))
-            return true;
-
-        const auto& entries = page.x86_ia32e;
-        const addr_t covered = !entries.pml4e_value ? 512ULL << 30 : !entries.pdpte_value ? 1ULL << 30 :
-            !entries.pgd_value ? 2ULL << 20 : !entries.pte_value ? VMI_PS_4KB : 0;
-        if (!covered)
-            return true;    // not present, and not empty: swapped out
-        from = (from | (covered - 1)) + 1;
-    }
-    return false;
-}
-
-/*
  * A mapping costs a program nothing until it is used, and this one 8 bytes of memory and a page of
  * zeros on disk per page: a terabyte mapped in the guest was 2 GiB and a terabyte here. So a
  * mapping is dumped up to a size, and all of them up to another -- code and mapped files first,
  * or a sample would keep its own out of the dump with empty mappings at lower addresses.
- * True if something is left out that the program has used.
+ * True if something is left out that the program has used: Go and Java programs reserve hundreds of
+ * megabytes they never touch, and leaving those out is no gap.
  */
 static bool limit_size(vmi_instance_t vmi, addr_t dtb, std::vector<vm_area_info>& vma_list)
 {
-    constexpr uint64_t MAX_MAPPING_BYTES = 256ULL << 20;
-    constexpr uint64_t MAX_DUMP_BYTES = 2ULL << 30;
+    used_pages pages([&](addr_t addr, page_info_t* page)
+    {
+        return VMI_SUCCESS == vmi_pagetable_lookup_extended(vmi, dtb, addr, page);
+    });
 
     uint64_t left = MAX_DUMP_BYTES;
     bool cut = false;
@@ -712,7 +693,7 @@ static bool limit_size(vmi_instance_t vmi, addr_t dtb, std::vector<vm_area_info>
             if (code_or_file != ((vma.segment_flags & PF_X) || !vma.filename.empty()))
                 continue;
             const uint64_t size = std::min({ vma.size, MAX_MAPPING_BYTES, left });
-            cut = cut || (size < vma.size && is_used(vmi, dtb, vma.vm_start + size, vma.vm_end));
+            cut = cut || (size < vma.size && pages.next(vma.vm_start + size, vma.vm_end) != vma.vm_end);
             vma.size = size;
             left -= size;
         }

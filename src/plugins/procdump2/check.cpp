@@ -10,6 +10,7 @@
 #include <glib.h>
 
 #include <libdrakvuf/libdrakvuf.h>
+#include "dump_limits.h"
 #include "win_private.h"
 
 #include <check.h>
@@ -110,12 +111,150 @@ START_TEST(test_cut_dump_is_no_success)
 }
 END_TEST
 
+// A process's page tables, made up out of the pages it has used
+struct fake_tables
+{
+    std::set<addr_t> used;
+    size_t lookups = 0;
+
+    void use(addr_t from, size_t pages)
+    {
+        for (size_t i = 0; i < pages; i++)
+            used.insert(from + i * VMI_PS_4KB);
+    }
+
+    bool any(addr_t addr, uint64_t span) const
+    {
+        auto first = used.lower_bound(addr & ~(span - 1));
+        return first != used.end() && *first < (addr & ~(span - 1)) + span;
+    }
+
+    used_pages pages()
+    {
+        return used_pages([this](addr_t addr, page_info_t* page)
+        {
+            lookups++;
+            page->x86_ia32e.pml4e_value = any(addr, 512ULL << 30);
+            page->x86_ia32e.pdpte_value = any(addr, 1ULL << 30);
+            page->x86_ia32e.pgd_value = any(addr, 2ULL << 20);
+            page->x86_ia32e.pte_value = any(addr, VMI_PS_4KB);
+            return page->x86_ia32e.pte_value != 0;
+        });
+    }
+};
+
+static constexpr addr_t LOW = 0x10000000000, IMAGE = 0x7ff600000000;
+static constexpr uint64_t MiB = 1ULL << 20, GiB = 1ULL << 30;
+
+static dump_region reserved(addr_t start, uint64_t size)
+{
+    return { start, size, false, false, true };
+}
+
+START_TEST(test_regions_of_an_ordinary_process)
+{
+    fake_tables tables;
+    tables.use(LOW, 3);
+    std::vector<dump_region> regions
+    {
+        reserved(LOW, MiB),                             // a stack, a few pages of it in use
+        reserved(LOW + MiB, 64 * MiB),                  // never touched
+        { LOW + GiB, 16 * MiB, false, true, false },    // a file
+        { LOW + 2 * GiB, 4096, false, false, false },   // shared with another process
+        { IMAGE, 2 * MiB, true, true, false },
+    };
+    auto pages = tables.pages();
+    ck_assert(!limit_regions(regions, pages));
+
+    ck_assert_uint_eq(regions.size(), 4);
+    ck_assert_uint_eq(regions[0].start, IMAGE);
+    ck_assert_uint_eq(regions[1].start, LOW + 2 * GiB);
+    ck_assert_uint_eq(regions[2].start, LOW);
+    ck_assert_uint_eq(regions[2].size, MiB);            // as it is, with what was not touched
+    ck_assert_uint_eq(regions[3].start, LOW + GiB);
+}
+END_TEST
+
+START_TEST(test_large_region_is_dumped_where_it_is_used)
+{
+    // A payload in the middle of a reservation of 4 GiB, and the 2 TiB that control flow guard reserves
+    fake_tables tables;
+    const addr_t payload = LOW + 3 * GiB + 0x5000, guard = 0x7df500000000;
+    tables.use(payload, 40);
+    tables.use(guard + 700 * GiB, 1);
+    tables.use(guard + 1900 * GiB, 2);
+    std::vector<dump_region> regions{ reserved(LOW, 4 * GiB), { guard, 2048 * GiB, false, false, false } };
+    auto pages = tables.pages();
+
+    ck_assert(!limit_regions(regions, pages));
+    ck_assert_uint_eq(regions.size(), 3);
+    ck_assert_uint_eq(regions[0].start, guard + 700 * GiB);
+    ck_assert_uint_eq(regions[2].start, payload);
+    ck_assert_uint_eq(regions[2].size, 40 * VMI_PS_4KB);
+    ck_assert_uint_lt(tables.lookups, 20000);
+
+    // An image is one range, large or not
+    regions = { { IMAGE, 300 * MiB, true, true, false } };
+    ck_assert(!limit_regions(regions, pages));
+    ck_assert_uint_eq(regions.size(), 1);
+    ck_assert_uint_eq(regions[0].size, 300 * MiB);
+}
+END_TEST
+
+START_TEST(test_empty_regions_do_not_keep_the_code_out)
+{
+    // More than a dump holds, at lower addresses than the program and its payload, with a page in use in each
+    fake_tables tables;
+    std::vector<dump_region> regions;
+    for (int i = 0; i < 16; i++)
+    {
+        tables.use(LOW + i * 256 * MiB, 1);
+        regions.push_back(reserved(LOW + i * 256 * MiB, 256 * MiB));
+    }
+    regions.push_back(reserved(LOW + 64 * GiB, MiB));
+    tables.use(LOW + 64 * GiB, 256);
+    regions.push_back({ IMAGE, 2 * MiB, true, true, false });
+    auto pages = tables.pages();
+
+    ck_assert(limit_regions(regions, pages));
+    ck_assert_uint_eq(regions[0].start, IMAGE);
+    ck_assert_uint_eq(regions[1].start, LOW + 64 * GiB);
+    uint64_t total = 0;
+    for (const auto& region : regions)
+        total += region.size;
+    ck_assert_uint_eq(total, MAX_DUMP_BYTES);
+}
+END_TEST
+
+START_TEST(test_page_tables_without_end)
+{
+    // A table for each 2 MiB of 2 TiB, and nothing in it: 500 million lookups
+    size_t lookups = 0;
+    used_pages pages([&](addr_t, page_info_t* page)
+    {
+        lookups++;
+        page->x86_ia32e.pml4e_value = page->x86_ia32e.pdpte_value = page->x86_ia32e.pgd_value = 1;
+        return false;
+    });
+    std::vector<dump_region> regions{ reserved(LOW, 2048 * GiB), reserved(LOW + 4096 * GiB, 2048 * GiB) };
+
+    ck_assert(limit_regions(regions, pages));
+    ck_assert_uint_le(lookups, 1 << 20);
+    ck_assert_uint_eq(regions.size(), 1);
+    ck_assert_uint_eq(regions[0].size, MAX_DUMP_BYTES);
+}
+END_TEST
+
 static Suite* procdump2_suite(void)
 {
     Suite* s = suite_create("procdump2");
     TCase* tc_core = tcase_create("Core");
     tcase_add_test(tc_core, test_whole_dump_is_a_success);
     tcase_add_test(tc_core, test_cut_dump_is_no_success);
+    tcase_add_test(tc_core, test_regions_of_an_ordinary_process);
+    tcase_add_test(tc_core, test_large_region_is_dumped_where_it_is_used);
+    tcase_add_test(tc_core, test_empty_regions_do_not_keep_the_code_out);
+    tcase_add_test(tc_core, test_page_tables_without_end);
     suite_add_tcase(s, tc_core);
     return s;
 }

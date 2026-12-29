@@ -105,6 +105,7 @@
 #ifndef WIN_PROCDUMP2_PRIVATE_H
 #define WIN_PROCDUMP2_PRIVATE_H
 
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -164,12 +165,13 @@ private:
 
 struct vad_info2
 {
-    uint32_t type; // TODO Use backed file name instead of type?
+    addr_t start;
     uint64_t total_number_of_ptes;
     uint32_t idx;                       // index in prototype_ptes
     bool is_memory_mapped_file;
 };
-using vads_t = std::map<addr_t, vad_info2>;
+// In the order they are copied, which is that of the ranges in the MiniDump
+using vads_t = std::deque<vad_info2>;
 
 enum class procdump_stage
 {

@@ -121,6 +121,7 @@
 #include "win.h"
 #include "win_private.h"
 #include "win_minidump.h"
+#include "dump_limits.h"
 #include "plugins/output_format.h"
 #include "plugins/plugin_utils.h"
 
@@ -1650,12 +1651,10 @@ std::pair<addr_t, size_t> win_procdump2::get_memory_region(drakvuf_trap_info_t* 
         return std::make_pair(0, 0);
     }
 
-    auto it = ctx->vads.begin();
-    auto vad_start = it->first;
-    auto& vad = it->second;
+    auto& vad = ctx->vads.front();
     PROCDUMP2_DEBUG_CTX(info, ctx,
-        "VAD: start %#lx, type %#x, ptes %zu, idx %#x\n",
-        vad_start, vad.type, vad.total_number_of_ptes, vad.idx
+        "VAD: start %#lx, ptes %zu, idx %#x\n",
+        vad.start, vad.total_number_of_ptes, vad.idx
     );
 
     auto total_number_of_ptes = vad.total_number_of_ptes;
@@ -1679,12 +1678,12 @@ std::pair<addr_t, size_t> win_procdump2::get_memory_region(drakvuf_trap_info_t* 
         return std::make_pair(0, 0);
     }
 
-    addr_t start_addr = vad_start + vad.idx * VMI_PS_4KB;
+    addr_t start_addr = vad.start + vad.idx * VMI_PS_4KB;
     auto size = static_cast<size_t>(ptes_to_dump) * VMI_PS_4KB;
     ctx->is_current_memory_mapped_file = vad.is_memory_mapped_file;
 
     if (vad.idx + ptes_to_dump == total_number_of_ptes)
-        ctx->vads.erase(it);
+        ctx->vads.pop_front();
     else
         vad.idx += ptes_to_dump;
 
@@ -1746,41 +1745,56 @@ bool win_procdump2::is_host_process(addr_t process)
     return false;
 }
 
-static bool dump_mmvad(drakvuf_t drakvuf, mmvad_info_t* mmvad,
+static bool collect_mmvad(drakvuf_t drakvuf, mmvad_info_t* mmvad,
     void* callback_data)
 {
-    uint32_t vad_type = drakvuf_mmvad_type(drakvuf, mmvad);
-    auto ctx = static_cast<win_procdump2_ctx*>(callback_data);
-    addr_t vad_start = mmvad->starting_vpn * VMI_PS_4KB;
-    uint64_t len_pages = mmvad->ending_vpn - mmvad->starting_vpn + 1;
-    uint64_t len_bytes = len_pages * VMI_PS_4KB;
+    // Set in the kernel's MM_EXECUTE, MM_EXECUTE_READ, _READWRITE and _WRITECOPY, and in no other
+    constexpr uint64_t PROTECTION_EXECUTE = 2;
 
-    if (len_bytes > VMI_PS_1GB)
+    auto regions = static_cast<std::vector<dump_region>*>(callback_data);
+    regions->push_back(
     {
-        // TODO Usually this regions contains several committed pages.
-        // Save it with MiniDump
-        PRINT_DEBUG("[PROCDUMP] [%d:%d] "
-            "Warning: VAD (0x%lx; 0x%lx; 0x%lx; 0x%lx) "
-            "skipped on size 0x%lx, CommitCharge 0x%lx\n"
-            , ctx->target_process_pid, to_int(ctx->stage())
-            , mmvad->starting_vpn, mmvad->ending_vpn
-            , mmvad->flags, mmvad->flags1, len_bytes
-            , drakvuf_mmvad_commit_charge(drakvuf, mmvad, nullptr)
-        );
-        return false;
-    }
-
-    ctx->vads[vad_start] = {vad_type, len_pages, 0, mmvad->file_name_ptr > 0};
-    ctx->size += len_bytes;
-
+        mmvad->starting_vpn * VMI_PS_4KB,
+        (mmvad->ending_vpn - mmvad->starting_vpn + 1) * VMI_PS_4KB,
+        drakvuf_mmvad_type(drakvuf, mmvad) == VAD_TYPE_DLL || (drakvuf_mmvad_protection(drakvuf, mmvad) & PROTECTION_EXECUTE),
+        mmvad->file_name_ptr > 0,
+        drakvuf_mmvad_private_memory(drakvuf, mmvad)
+    });
     return false;
+}
+
+void win_procdump2::collect_regions(std::shared_ptr<win_procdump2_ctx> ctx)
+{
+    std::vector<dump_region> regions;
+    drakvuf_traverse_mmvad(drakvuf, ctx->target_process_base(), collect_mmvad, &regions);
+
+    addr_t dtb = 0;
+    const bool readable = drakvuf_get_page_mode(drakvuf) == VMI_PM_IA32E &&
+        drakvuf_get_process_dtb(drakvuf, ctx->target_process_base(), &dtb);
+
+    vmi_lock_guard vmi(drakvuf);
+    used_pages pages([&](addr_t addr, page_info_t* page)
+    {
+        // Without the process's tables everything counts as used
+        return !readable || VMI_SUCCESS == vmi_pagetable_lookup_extended(vmi, dtb, addr, page);
+    });
+    if (limit_regions(regions, pages))
+        ctx->missing = "the process has more memory than the limit for one dump (2 GiB)";
+
+    ctx->vads.clear();
+    ctx->size = 0;
+    for (const auto& region : regions)
+    {
+        ctx->vads.push_back({ region.start, region.size / VMI_PS_4KB, 0, region.is_file });
+        ctx->size += region.size;
+    }
 }
 
 bool win_procdump2::prepare_minidump(drakvuf_trap_info_t* info, std::shared_ptr<win_procdump2_ctx> ctx)
 {
     ctx->stage(procdump_stage::prepare_minidump);
     // Get virtual address space map of the process
-    drakvuf_traverse_mmvad(drakvuf, ctx->target_process_base(), dump_mmvad, ctx.get());
+    collect_regions(ctx);
     if (ctx->vads.empty())
         return false;
 
@@ -1794,10 +1808,10 @@ bool win_procdump2::prepare_minidump(drakvuf_trap_info_t* info, std::shared_ptr<
         csdversion = std::wstring(csdversion_us->contents[0], csdversion_us->contents[csdversion_us->length]);
 
     vector<struct mdmp_memory_descriptor64> memory_ranges;
-    for (auto vad: ctx->vads)
+    for (const auto& vad: ctx->vads)
     {
-        struct mdmp_memory_descriptor64 range(vad.first,
-            vad.second.total_number_of_ptes * VMI_PS_4KB);
+        struct mdmp_memory_descriptor64 range(vad.start,
+            vad.total_number_of_ptes * VMI_PS_4KB);
         memory_ranges.push_back(range);
     }
 
