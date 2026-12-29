@@ -345,6 +345,14 @@ static inline void drakvuf_reader_unlock(drakvuf_t drakvuf)
 // What stands for a name in the guest that is there and cannot be read
 #define UNREADABLE_NAME "[unreadable by DRAKVUF]"
 
+/*
+ * A counted string of Windows can have a NUL in it, a registry name for one, and the kernel takes the string with
+ * all that follows. Whoever prints it here takes it for a C string: so each NUL in the first `length` bytes of a
+ * UTF-8 one becomes the symbol for it.
+ */
+#define NUL_SYMBOL "\u2400"
+void show_nuls(unicode_string_t* us, size_t length);
+
 struct breakpoint
 {
     addr_t pa;

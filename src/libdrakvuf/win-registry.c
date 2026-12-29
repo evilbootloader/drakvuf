@@ -145,7 +145,7 @@ static char* key_name_to_utf8( uint8_t* name, size_t length, bool compressed )
         if ( VMI_SUCCESS != vmi_convert_str_encoding( &in, &out, "UTF-8" ) )
             return NULL;
 
-        // Also a NUL, which a key's name can have, and which would end it here
+        show_nuls( &out, out.length );
         for ( size_t i=0 ; i < out.length ; i++ )
         {
             if ( ( out.contents[ i ] < 32 ) || ( out.contents[ i ] == 127 ) )
@@ -155,14 +155,16 @@ static char* key_name_to_utf8( uint8_t* name, size_t length, bool compressed )
         return (char*)out.contents ;
     }
 
-    char* utf8 = (char*)g_try_malloc0( length * 2 + 1 );
+    char* utf8 = (char*)g_try_malloc0( length * strlen( NUL_SYMBOL ) + 1 );
     char* p = utf8 ;
 
     for ( size_t i=0 ; utf8 && i < length ; i++ )
     {
         const uint8_t c = name[ i ];
 
-        if ( ( c < 32 ) || ( c >= 127 && c < 160 ) )
+        if ( !c )
+            p = stpcpy( p, NUL_SYMBOL );
+        else if ( ( c < 32 ) || ( c >= 127 && c < 160 ) )
             *p++ = '?' ;
         else if ( c < 127 )
             *p++ = c ;

@@ -50,6 +50,7 @@ static struct
     size_t bytes;                   // those reads asked for
     addr_t cr3_va, cr3_pa;          // the one translation vmi_pagetable_lookup knows, by page
     addr_t ksym;                    // what every kernel symbol points to
+    size_t unicode_length;          // of the characters that stand for a UNICODE_STRING
 } guest;
 
 static void guest_reset(void)
@@ -356,6 +357,16 @@ char* vmi_read_str_va(vmi_instance_t vmi, addr_t vaddr, vmi_pid_t pid)
 {
     ACCESS_CONTEXT(ctx, .addr = vaddr);
     return vmi_read_str(vmi, &ctx);
+}
+
+unicode_string_t* vmi_read_unicode_str(vmi_instance_t vmi, const access_context_t* ctx)
+{
+    unicode_string_t* us = g_new0(unicode_string_t, 1);
+    us->length = guest.unicode_length;
+    us->contents = g_malloc0(us->length + 2);
+    us->encoding = "UTF-16LE";
+    va_read(ctx->addr, us->length, us->contents, NULL);
+    return us;
 }
 
 status_t vmi_read_addr_ksym(vmi_instance_t vmi, const char* sym, addr_t* value)

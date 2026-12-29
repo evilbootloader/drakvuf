@@ -939,6 +939,34 @@ char* drakvuf_read_ascii_str(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
     return note ? mark_cut(ret, length, note) : ret;
 }
 
+void show_nuls(unicode_string_t* us, size_t length)
+{
+    size_t nuls = 0;
+
+    for (size_t i = 0; i < length; i++)
+        nuls += !us->contents[i];
+    if (!nuls)
+        return;
+
+    uint8_t* longer = malloc(us->length + nuls * (strlen(NUL_SYMBOL) - 1) + 1);
+    if (!longer)
+        return;
+
+    uint8_t* out = longer;
+    for (size_t i = 0; i < us->length; i++)
+    {
+        if (i < length && !us->contents[i])
+            out = (uint8_t*)stpcpy((char*)out, NUL_SYMBOL);
+        else
+            *out++ = us->contents[i];
+    }
+    *out = 0;
+
+    free(us->contents);
+    us->contents = longer;
+    us->length = out - longer;
+}
+
 static unicode_string_t* _drakvuf_read_unicode_common(drakvuf_t drakvuf, const access_context_t* ctx)
 {
     vmi_instance_t vmi = drakvuf_vmi(drakvuf);
@@ -959,7 +987,10 @@ static unicode_string_t* _drakvuf_read_unicode_common(drakvuf_t drakvuf, const a
     vmi_free_unicode_str(us);
 
     if (VMI_SUCCESS == rc)
+    {
+        show_nuls(out, out->length);
         return out;
+    }
 
     g_free(out);
     return NULL;
@@ -1018,7 +1049,10 @@ static unicode_string_t* _drakvuf_read_unicode32_common(drakvuf_t drakvuf, const
     vmi_free_unicode_str(us);
 
     if (VMI_SUCCESS == rc)
+    {
+        show_nuls(out, out->length);
         return out;
+    }
 
     g_free(out);
     return NULL;
@@ -1132,6 +1166,12 @@ static unicode_string_t* _drakvuf_read_wchar_array(drakvuf_t drakvuf, const acce
         free(out);
         return NULL;
     }
+
+    // Here the length may count the NUL at the end
+    size_t shown = out->length;
+    while ( shown && !out->contents[shown - 1] )
+        shown--;
+    show_nuls(out, shown);
 
     if ( cut && out->contents )
     {

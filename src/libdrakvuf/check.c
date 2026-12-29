@@ -366,7 +366,7 @@ START_TEST(test_registry_path)
 
     // The longest name, one with characters that take two bytes in the guest, and one of code points below 256
     char* longest = g_strnfill(255, 'k');
-    char* expected = g_strdup_printf("\\REGISTRY\\\u0416\uFFFD?\u20AC\\\u00DCber?\\%s", longest);
+    char* expected = g_strdup_printf("\\REGISTRY\\\u0416\uFFFD\u2400\u20AC\\\u00DCber\u2400\\%s", longest);
     static const uint16_t wide[] = { 0x416, 0xD800, 0, 0x20AC };
     guest_key(0, longest, 255, true);
     guest_key(1, "\xDC" "ber\0", 5, true);
@@ -634,6 +634,46 @@ START_TEST(test_strings_of_windows)
 }
 END_TEST
 
+// The kernel takes a counted string by its length, whatever is in it: a value called "\0Run" is not the default one
+START_TEST(test_counted_string_with_a_nul)
+{
+    static const struct
+    {
+        uint16_t units[8];
+        size_t length;
+        const char* counted;    // read as a UNICODE_STRING
+        const char* array;      // and as characters whose number is known, where the NUL at the end may be one
+    } strings[] =
+    {
+        { { 0, 'R', 'u', 'n' }, 4, "\u2400Run", "\u2400Run" },
+        { { 'a', 0, 0, 0x20AC }, 4, "a\u2400\u2400\u20AC", "a\u2400\u2400\u20AC" },
+        { { 'R', 'u', 'n', 0 }, 4, "Run\u2400", "Run" },
+        { { 'R', 'u', 'n', 0 }, 3, "Run", "Run" },
+        { { 0 }, 1, "\u2400", "" },
+        { { 'x' }, 0, "", "" },
+    };
+    drakvuf_t drakvuf = reader_start();
+
+    for (size_t i = 0; i < G_N_ELEMENTS(strings); i++)
+    {
+        ACCESS_CONTEXT(ctx, .addr = 0x1000 * (i + 1));
+        guest_map(ctx.addr, strings[i].units, sizeof(strings[i].units));
+        guest.unicode_length = strings[i].length * 2;
+        unicode_string_t* us = drakvuf_read_unicode_common(drakvuf, &ctx);
+        ck_assert(us != NULL);
+        ck_assert_str_eq((char*)us->contents, strings[i].counted);
+        ck_assert_uint_eq(us->length, strlen(strings[i].counted));
+        vmi_free_unicode_str(us);
+
+        us = drakvuf_read_wchar_array(drakvuf, &ctx, strings[i].length);
+        ck_assert(us != NULL);
+        ck_assert_str_eq((char*)us->contents, strings[i].array);
+        vmi_free_unicode_str(us);
+    }
+    reader_stop(drakvuf);
+}
+END_TEST
+
 static char* guest_ascii(drakvuf_t drakvuf, addr_t addr)
 {
     x86_registers_t regs = { 0 };
@@ -722,6 +762,7 @@ int main(void)
     tcase_add_test(tc_core, test_strings_of_windows);
     tcase_add_test(tc_core, test_length_of_a_wide_string);
     tcase_add_test(tc_core, test_string_that_goes_on_where_nothing_is_mapped);
+    tcase_add_test(tc_core, test_counted_string_with_a_nul);
     suite_add_tcase(s, tc_core);
 
     SRunner* sr = srunner_create(s);
