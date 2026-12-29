@@ -634,6 +634,35 @@ START_TEST(test_strings_of_windows)
 }
 END_TEST
 
+// The length counts the NUL. Read in few pieces, of which none goes beyond the page the string ends on
+START_TEST(test_length_of_a_wide_string)
+{
+    static uint8_t pages[2 * VMI_PS_4KB];
+    drakvuf_t drakvuf = reader_start();
+    ACCESS_CONTEXT(ctx, .addr = 0x1000);
+
+    memset(pages, 'a', sizeof(pages));
+    guest_map(0x1000, pages, sizeof(pages));
+    ck_assert_uint_eq(drakvuf_wchar_string_length(drakvuf, &ctx), 0); // no end before memory that is not mapped
+
+    pages[sizeof(pages) - 2] = pages[sizeof(pages) - 1] = 0;
+    guest.reads = 0;
+    ck_assert_uint_eq(drakvuf_wchar_string_length(drakvuf, &ctx), VMI_PS_4KB);
+    ck_assert_uint_le(guest.reads, 2 * VMI_PS_4KB / 100);
+    ctx.addr = 0x1000 + sizeof(pages) - 2;
+    ck_assert_uint_eq(drakvuf_wchar_string_length(drakvuf, &ctx), 1);
+
+    // At an odd address, the NUL and a character before it on two pages
+    ctx.addr = 0x1001;
+    pages[VMI_PS_4KB - 1] = pages[VMI_PS_4KB] = 0;
+    ck_assert_uint_eq(drakvuf_wchar_string_length(drakvuf, &ctx), VMI_PS_4KB / 2);
+    pages[VMI_PS_4KB] = 'a';
+    pages[VMI_PS_4KB + 1] = pages[VMI_PS_4KB + 2] = 0;
+    ck_assert_uint_eq(drakvuf_wchar_string_length(drakvuf, &ctx), VMI_PS_4KB / 2 + 1);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 int main(void)
 {
     Suite* s = suite_create("libdrakvuf");
@@ -651,6 +680,7 @@ int main(void)
     tcase_add_test(tc_core, test_build_id_of_a_module);
     tcase_add_test(tc_core, test_environment_of_a_process);
     tcase_add_test(tc_core, test_strings_of_windows);
+    tcase_add_test(tc_core, test_length_of_a_wide_string);
     suite_add_tcase(s, tc_core);
 
     SRunner* sr = srunner_create(s);

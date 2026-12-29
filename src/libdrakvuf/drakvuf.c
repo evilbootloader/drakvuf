@@ -1051,18 +1051,23 @@ size_t drakvuf_wchar_string_length(drakvuf_t drakvuf, const access_context_t* ct
     access_context_t mutable_ctx = *ctx;
 
     size_t str_len = 0;
-    uint16_t wchar = 1;
-    for ( ; wchar && str_len < VMI_READ_STR_MAX ; str_len += 2 )
+    bool ended = false;
+    while ( !ended && str_len < VMI_READ_STR_MAX )
     {
+        uint16_t chars[64]; // every read walks the page tables, so not one for each character
         mutable_ctx.addr = ctx->addr + str_len;
-        if ( VMI_FAILURE == vmi_read_16(vmi, &mutable_ctx, &wchar) )
+
+        // Not beyond the page, the string may end with it and the next one need not be there. 0: one character on both
+        size_t count = MIN(sizeof(chars), VMI_PS_4KB - (mutable_ctx.addr & VMI_BIT_MASK(0, 11))) / 2 ?: 1;
+        if ( VMI_FAILURE == vmi_read(vmi, &mutable_ctx, count * 2, chars, NULL) )
         {
             str_len = 0;
-            goto end;
+            break;
         }
+        for ( size_t i = 0; i < count && !ended; i++, str_len += 2 )
+            ended = !chars[i];
     }
 
-end:
     drakvuf_reader_unlock(drakvuf);
     return (str_len / 2);
 }

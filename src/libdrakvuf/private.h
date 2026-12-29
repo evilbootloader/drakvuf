@@ -135,7 +135,9 @@
 #define LIBDRAKVUF_PRIVATE_GUARD
 
 /*
- * How often should the VMI caches be flushed?
+ * How often should the VMI caches be flushed? They hold what the kernel
+ * maps, PIDs and symbols: LibVMI walks the page tables for every read in the
+ * half of an address space that is the process's.
  *
  * TODO: develop intelligent cache-flush system that
  *       catches the events that actually make flushes
