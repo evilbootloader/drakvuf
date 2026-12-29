@@ -126,13 +126,16 @@ struct created_process
     process_parameters own;
 };
 
-// A process whose first thread was inserted and which has not told its command line since it runs
+// A process whose first thread was inserted, until that thread has run and the command line it found is known
 struct starting_process
 {
     addr_t process = 0;
+    // That thread, the one the kernel makes a program's main one
+    addr_t main_thread = 0;
+    bool main_runs = false;
     // The record of its creation is printed: its own record comes after that one
     bool announced = false;
-    // The thread it began to run in, 0 until then, and what it had in its memory at that moment
+    // The thread that began to run last, 0 until one did, and what the process had in its memory at that moment
     uint32_t tid = 0;
     process_parameters own;
 };

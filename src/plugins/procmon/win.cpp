@@ -302,8 +302,12 @@ static std::optional<fmt::Qstr<const char*>> printable_escaped(const std::option
 }
 
 /*
- * "ProcessStart": a record of the new process, not of a call. It is printed when its first thread is let
+ * "ProcessStart": a record of the new process, not of a call. It is printed when a thread of it is let
  * run, or once its creation is printed, whichever is later, and again if only a later try could read it.
+ *
+ * A creator that keeps the main thread suspended can let another one run first, with parameters that are
+ * only for show, and put the real ones there after. So until the main thread runs, every record is
+ * followed by another where the command line is a different one by then: the last is the program's.
  */
 static void print_process_start(win_procmon* f, drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid)
 {
@@ -330,7 +334,7 @@ static void print_process_start(win_procmon* f, drakvuf_t drakvuf, drakvuf_trap_
     );
     g_free(const_cast<char*>(proc_data.name));
 
-    if (child.own.command_line)
+    if (child.own.command_line && child.main_runs)
         f->starting.erase(it);
 }
 
@@ -345,11 +349,17 @@ static void retry_process_start(win_procmon* f, drakvuf_t drakvuf, drakvuf_trap_
         return;
 
     auto& child = it->second;
+    // Told already, and the main thread is still to run
+    if (child.tid && child.own.command_line)
+        return;
     child.own = read_own_parameters(f, drakvuf, child.process);
     // That it cannot be read is said once
     if (!child.own.command_line && child.tid)
         return;
 
+    // No thread was seen to begin, so the main one's was missed as well
+    if (!child.tid)
+        child.main_runs = true;
     child.tid = info->proc_data.tid;
     print_process_start(f, drakvuf, info, info->proc_data.pid);
 }
@@ -376,6 +386,7 @@ static event_response_t insert_thread_hook_cb(drakvuf_t drakvuf, drakvuf_trap_in
 
     starting_process child;
     child.process = process;
+    child.main_thread = drakvuf_get_function_argument(drakvuf, info, 1);
 
     auto creation = plugin->creating.find(info->proc_data.tid);
     if (creation != plugin->creating.end())
@@ -398,12 +409,21 @@ static event_response_t begin_thread_hook_cb(drakvuf_t drakvuf, drakvuf_trap_inf
     auto plugin = get_trap_plugin<win_procmon>(info);
 
     auto it = plugin->starting.find(info->proc_data.pid);
-    if (it == plugin->starting.end() || it->second.tid)
+    if (it == plugin->starting.end() || it->second.main_runs)
         return VMI_EVENT_RESPONSE_NONE;
 
     auto& child = it->second;
+    child.main_runs = drakvuf_get_current_thread(drakvuf, info) == child.main_thread;
+    auto own = read_own_parameters(plugin, drakvuf, child.process);
+    if (child.tid && own.command_line == child.own.command_line)
+    {
+        // As the last record has it, or will have it
+        if (child.main_runs && child.announced && own.command_line)
+            plugin->starting.erase(it);
+        return VMI_EVENT_RESPONSE_NONE;
+    }
     child.tid = info->proc_data.tid;
-    child.own = read_own_parameters(plugin, drakvuf, child.process);
+    child.own = std::move(own);
     // Else NtCreateUserProcess has not returned yet, and process_creation_return_hook prints it
     if (child.announced)
         print_process_start(plugin, drakvuf, info, info->proc_data.pid);
