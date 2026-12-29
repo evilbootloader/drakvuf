@@ -280,15 +280,24 @@ static dll_t* get_pending_dll(drakvuf_t drakvuf, drakvuf_trap_info* info, userho
     return nullptr;
 }
 
+// Another image than the one that was hooked at this address: no unmapping is
+// seen, only what is mapped there next
+static bool is_replaced(const dll_t& dll, const mmvad_info_t* mmvad)
+{
+    return dll.v.mmvad.prototype_pte && mmvad->prototype_pte && dll.v.mmvad.prototype_pte != mmvad->prototype_pte;
+}
+
 static bool is_already_hooked(drakvuf_t drakvuf, drakvuf_trap_info* info, userhook* plugin, const mmvad_info_t* mmvad)
 {
     proc_data_t proc_data = get_proc_data(drakvuf, info);
     if (auto it = plugin->loaded_dlls.find(proc_data.pid); it != plugin->loaded_dlls.end())
         for (auto const& dll_meta : it->second)
-            if (dll_meta.v.real_dll_base == mmvad->starting_vpn << 12)
+            if (dll_meta.v.real_dll_base == mmvad->starting_vpn << 12 && !is_replaced(dll_meta, mmvad))
                 return dll_meta.v.is_hooked;
     return false;
 }
+
+static void release_dll(drakvuf_t drakvuf, userhook* plugin, dll_t& dll);
 
 /**
  * Check if DLL is interesting, if so, build a "hooking context" of a DLL. Such context is needed,
@@ -311,6 +320,19 @@ static dll_t* create_dll_meta(drakvuf_t drakvuf, drakvuf_trap_info* info, userho
         PRINT_DEBUG("[USERHOOK] DLL %d!%llx is already hooked\n", proc_data.pid, (unsigned long long)vad_start);
         return nullptr;
     }
+
+    if (auto it = plugin->loaded_dlls.find(proc_data.pid); it != plugin->loaded_dlls.end())
+        for (auto dll = it->second.begin(); dll != it->second.end(); )
+        {
+            // One still being hooked is its thread's (get_pending_dll)
+            if (dll->v.real_dll_base != vad_start || !dll->v.is_hooked || !is_replaced(*dll, mmvad))
+            {
+                ++dll;
+                continue;
+            }
+            release_dll(drakvuf, plugin, *dll);
+            dll = it->second.erase(dll);
+        }
 
     dll_t dll_meta =
     {
@@ -638,6 +660,21 @@ static void release_shared_image(drakvuf_t drakvuf, userhook* plugin, const user
         drakvuf_remove_trap(drakvuf, data->trap, free_shared_trap);
     }
     plugin->shared_images.erase(it);
+}
+
+// The breakpoints of a view that is gone, its process or it alone
+static void release_dll(drakvuf_t drakvuf, userhook* plugin, dll_t& dll)
+{
+    for (auto& target : dll.targets)
+    {
+        if (target.state == HOOK_OK && !target.shared)
+        {
+            PRINT_DEBUG("[USERHOOK] Erased trap for pid %d %s\n", target.pid, target.target_name.c_str());
+            drakvuf_remove_trap(drakvuf, target.trap, wrap_delete);
+        }
+    }
+    if (dll.shares_image)
+        release_shared_image(drakvuf, plugin, image_key(dll));
 }
 
 bool is_pagetable_loaded(vmi_instance_t vmi, addr_t vaddr, addr_t process_dtb)
@@ -1171,17 +1208,7 @@ static event_response_t clean_process_address_space_hook_cb(drakvuf_t drakvuf, d
                 continue;
             }
 
-            for (auto& target : dll->targets)
-            {
-                if (target.state == HOOK_OK && !target.shared)
-                {
-                    PRINT_DEBUG("[USERHOOK] Erased trap for pid %d %s\n", process->first,
-                        target.target_name.c_str());
-                    drakvuf_remove_trap(drakvuf, target.trap, wrap_delete);
-                }
-            }
-            if (dll->shares_image)
-                release_shared_image(drakvuf, plugin, image_key(*dll));
+            release_dll(drakvuf, plugin, *dll);
             dll = dlls.erase(dll);
         }
 
