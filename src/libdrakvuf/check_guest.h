@@ -45,8 +45,10 @@ static struct
     struct va_block blocks[64];
     size_t n_blocks;
     uint64_t reads;                 // of virtual memory
+    uint64_t reads_max;             // they fail from here on, so that no walk lasts for ever
     size_t bytes;                   // those reads asked for
     addr_t cr3_va, cr3_pa;          // the one translation vmi_pagetable_lookup knows, by page
+    addr_t ksym;                    // what every kernel symbol points to
 } guest;
 
 static void guest_reset(void)
@@ -59,6 +61,7 @@ static void guest_reset(void)
         if (guest.remap[i])
             g_hash_table_destroy(guest.remap[i]);
     memset(&guest, 0, sizeof(guest));
+    guest.reads_max = 5000000;
     guest.frames = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     guest.no_memory = g_hash_table_new(g_direct_hash, g_direct_equal);
     for (int i = 0; i < GUEST_VIEWS; i++)
@@ -126,7 +129,7 @@ static status_t va_read(addr_t va, size_t count, void* buf, size_t* bytes_read)
 
     guest.reads++;
     guest.bytes += count;
-    while (done < count)
+    while (done < count && guest.reads < guest.reads_max)
     {
         const struct va_block* block = NULL;
         for (size_t i = 0; i < guest.n_blocks && !block; i++)
@@ -324,6 +327,17 @@ status_t vmi_read_32_va(vmi_instance_t vmi, addr_t vaddr, vmi_pid_t pid, uint32_
 status_t vmi_read_addr_va(vmi_instance_t vmi, addr_t vaddr, vmi_pid_t pid, addr_t* value)
 {
     return va_read(vaddr, sizeof(*value), value, NULL);
+}
+
+status_t vmi_read_addr_ksym(vmi_instance_t vmi, const char* sym, addr_t* value)
+{
+    *value = guest.ksym;
+    return VMI_SUCCESS;
+}
+
+win_ver_t vmi_get_winver(vmi_instance_t vmi)
+{
+    return VMI_OS_WINDOWS_7;
 }
 
 // ------------------------------------------------------------------ xen_helper

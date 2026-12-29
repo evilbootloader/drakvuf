@@ -545,8 +545,14 @@ bool win_get_object_type_index(drakvuf_t drakvuf, access_context_t* object_heade
     return true;
 }
 
-static bool enumerate_directory(drakvuf_t drakvuf, addr_t directory, void (*visitor_func)(drakvuf_t drakvuf, const object_info_t* object_info, void* visitor_ctx), void* visitor_ctx)
+// Directories in one another. \Sessions\1\AppContainerNamedObjects\<SID>\RPC Control is a deep one
+#define MAX_DIRECTORY_DEPTH 32
+
+static bool enumerate_directory(drakvuf_t drakvuf, addr_t directory, void (*visitor_func)(drakvuf_t drakvuf, const object_info_t* object_info, void* visitor_ctx), void* visitor_ctx, unsigned depth, unsigned* seen)
 {
+    if (depth > MAX_DIRECTORY_DEPTH)
+        return false;
+
     // There is only 37 _OBJECT_DIRECTORY_ENTRY entries in object directory:
     // 0: kd> dt nt!_OBJECT_DIRECTORY
     //    +0x000 HashBuckets      : [37] Ptr64 _OBJECT_DIRECTORY_ENTRY
@@ -560,6 +566,9 @@ static bool enumerate_directory(drakvuf_t drakvuf, addr_t directory, void (*visi
 
         while (true)
         {
+            if (++*seen > GUEST_LIST_MAX)
+                return false;
+
             addr_t object = 0;
             if (VMI_SUCCESS != vmi_read_addr_va(drakvuf_vmi(drakvuf), bucket + drakvuf->offsets[OBJECT_DIRECTORY_ENTRY_OBJECT], 0, &object) || !object)
                 break;
@@ -575,7 +584,7 @@ static bool enumerate_directory(drakvuf_t drakvuf, addr_t directory, void (*visi
 
             if (!strcmp((const char*)name->contents, "Directory"))
             {
-                enumerate_directory(drakvuf, object, visitor_func, visitor_ctx);
+                enumerate_directory(drakvuf, object, visitor_func, visitor_ctx, depth + 1, seen);
             }
             vmi_free_unicode_str(name);
 
@@ -593,7 +602,8 @@ bool win_enumerate_object_directory(drakvuf_t drakvuf, void (*visitor_func)(drak
     {
         return false;
     }
-    return enumerate_directory(drakvuf, root_directory_object, visitor_func, visitor_ctx);
+    unsigned seen = 0;
+    return enumerate_directory(drakvuf, root_directory_object, visitor_func, visitor_ctx, 0, &seen);
 }
 
 bool win_is_wow64(drakvuf_t drakvuf, drakvuf_trap_info_t* info)

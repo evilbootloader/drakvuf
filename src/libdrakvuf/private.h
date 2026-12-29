@@ -334,6 +334,12 @@ static inline void drakvuf_reader_unlock(drakvuf_t drakvuf)
         drakvuf_release_vmi(drakvuf);
 }
 
+/*
+ * Entries of a list in the guest a walk visits before it gives up: the list is the guest's, and one that
+ * does not come back to its head has no end. Far above what a guest has of processes, threads or objects.
+ */
+#define GUEST_LIST_MAX 65536
+
 struct breakpoint
 {
     addr_t pa;

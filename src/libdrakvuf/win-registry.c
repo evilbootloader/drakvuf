@@ -128,6 +128,8 @@
 #define KEY_VIRT_TARGET                 0x0100
 #define KEY_VIRTUAL_STORE               0x0200
 
+// The registry has no deeper keys. The chain of parents is guest memory and may have no end
+#define MAX_KEY_DEPTH                   512
 
 static char* win_reg_keycontrolblock_path( drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t p_key_control_block )
 {
@@ -204,8 +206,9 @@ static gchar* win_reg_keybody_path( drakvuf_t drakvuf, drakvuf_trap_info_t* info
     if ( ( vmi_status == VMI_SUCCESS ) && p_key_control_block )
     {
         GSList* key_path_list = NULL ;
+        unsigned depth = 0 ;
 
-        while ( ( vmi_status == VMI_SUCCESS ) && p_key_control_block )
+        while ( ( vmi_status == VMI_SUCCESS ) && p_key_control_block && depth++ < MAX_KEY_DEPTH )
         {
             char* key_path = win_reg_keycontrolblock_path( drakvuf, info, p_key_control_block );
             if ( !key_path )

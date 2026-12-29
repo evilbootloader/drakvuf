@@ -771,6 +771,7 @@ GHashTable* win_enum_threads(drakvuf_t drakvuf, addr_t process)
         return false;
     }
 
+    unsigned seen = 0;
     do
     {
         addr_t current_thread = current_list_entry - drakvuf->offsets[ETHREAD_THREADLISTENTRY] ;
@@ -786,7 +787,7 @@ GHashTable* win_enum_threads(drakvuf_t drakvuf, addr_t process)
             PRINT_DEBUG("Failed to read next pointer in loop at %"PRIx64"\n", current_list_entry);
             return false;
         }
-    } while (next_list_entry != list_head);
+    } while (next_list_entry != list_head && ++seen < GUEST_LIST_MAX);
 
     return threads;
 }
@@ -807,6 +808,7 @@ bool win_is_process_suspended(drakvuf_t drakvuf, addr_t process, bool* status)
         return false;
     }
 
+    unsigned seen = 0;
     do
     {
         addr_t current_thread = current_list_entry - drakvuf->offsets[ETHREAD_THREADLISTENTRY] ;
@@ -842,10 +844,10 @@ bool win_is_process_suspended(drakvuf_t drakvuf, addr_t process, bool* status)
             PRINT_DEBUG("Failed to read next pointer in loop at %"PRIx64"\n", current_list_entry);
             return false;
         }
-    } while (next_list_entry != list_head);
+    } while (next_list_entry != list_head && ++seen < GUEST_LIST_MAX);
 
     *status = true;
-    return true;
+    return seen < GUEST_LIST_MAX;
 }
 
 bool win_get_module_list(drakvuf_t drakvuf, addr_t eprocess_base, addr_t* module_list)
@@ -985,6 +987,7 @@ bool win_find_eprocess(drakvuf_t drakvuf, vmi_pid_t find_pid, const char* find_p
         return false;
     }
 
+    unsigned seen = 0;
     do
     {
         addr_t current_process = win_process_list_entry_to_process(drakvuf, current_list_entry);
@@ -996,7 +999,7 @@ bool win_find_eprocess(drakvuf_t drakvuf, vmi_pid_t find_pid, const char* find_p
             return false;
         }
 
-        char* procname = win_get_process_name(drakvuf, current_process, false);
+        char* procname = find_procname ? win_get_process_name(drakvuf, current_process, false) : NULL;
 
         if ((find_pid != ~0 && pid == find_pid) || (find_procname && procname && !strcasecmp(procname, find_procname)))
         {
@@ -1016,7 +1019,7 @@ bool win_find_eprocess(drakvuf_t drakvuf, vmi_pid_t find_pid, const char* find_p
             return false;
         }
 
-    } while (next_list_entry != list_head);
+    } while (next_list_entry != list_head && ++seen < GUEST_LIST_MAX);
 
     return false;
 }
@@ -1334,6 +1337,7 @@ bool win_enumerate_processes( drakvuf_t drakvuf, void (*visitor_func)(drakvuf_t 
         return false;
     }
 
+    unsigned seen = 0;
     do
     {
         addr_t eprocess = win_process_list_entry_to_process(drakvuf, current_list_entry);
@@ -1348,9 +1352,9 @@ bool win_enumerate_processes( drakvuf_t drakvuf, void (*visitor_func)(drakvuf_t 
             PRINT_DEBUG("Failed to read next pointer in loop at %"PRIx64"\n", current_list_entry);
             return false;
         }
-    } while (next_list_entry != list_head);
+    } while (next_list_entry != list_head && ++seen < GUEST_LIST_MAX);
 
-    return true;
+    return seen < GUEST_LIST_MAX;
 }
 
 bool win_enumerate_drivers( drakvuf_t drakvuf, process_const_module_visitor_t visitor_func, void* visitor_ctx )
@@ -1392,6 +1396,7 @@ bool win_enumerate_processes_with_module( drakvuf_t drakvuf, const char* module_
         return false;
     }
 
+    unsigned seen = 0;
     do
     {
         addr_t current_process = win_process_list_entry_to_process(drakvuf, current_list_entry);
@@ -1429,7 +1434,7 @@ bool win_enumerate_processes_with_module( drakvuf_t drakvuf, const char* module_
             PRINT_DEBUG("Failed to read next pointer in loop at %"PRIx64"\n", current_list_entry);
             return false;
         }
-    } while (next_list_entry != list_head);
+    } while (next_list_entry != list_head && ++seen < GUEST_LIST_MAX);
 
     return false;
 }

@@ -724,6 +724,7 @@ bool linux_enumerate_processes(drakvuf_t drakvuf, void (*visitor_func)(drakvuf_t
     addr_t current_list_entry = list_head;
     addr_t next_list_entry;
 
+    unsigned seen = 0;
     do
     {
         addr_t process_base = linux_process_list_entry_to_process(drakvuf, current_list_entry);
@@ -736,9 +737,9 @@ bool linux_enumerate_processes(drakvuf_t drakvuf, void (*visitor_func)(drakvuf_t
             return false;
         }
         current_list_entry = next_list_entry;
-    } while (list_head != next_list_entry);
+    } while (list_head != next_list_entry && ++seen < GUEST_LIST_MAX);
 
-    return true;
+    return seen < GUEST_LIST_MAX;
 }
 
 static bool linux_get_process_env_start_end(drakvuf_t drakvuf, addr_t process_base, addr_t* env_start, addr_t* env_end)
