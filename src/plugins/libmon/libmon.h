@@ -244,16 +244,7 @@ private:
     hook_list_tail list_tail;
     bool print_no_addr = false;
 
-    // Every process's executable, hooks or none: a list that grows may name
-    // one that is already running.
-    struct executable
-    {
-        addr_t proc_base;
-        addr_t dtb;
-        std::string path;
-        addr_t base;        // the page of its program headers, 0 when the kernel gave none
-    };
-    std::map<vmi_pid_t, executable> executables;
+    executables_t executables;
 
     // Says where a process's executable is: what a hook's offset counts from.
     // A second run's hooks are worked out from this run's memory with it

@@ -492,7 +492,7 @@ void libmon::reload_hooks(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     for (const auto& [pid, exe] : this->executables)
     {
         std::vector<const plugin_target_config_entry_t*> entries;
-        fresh.visit_hooks_for(exe.path, [&](const plugin_target_config_entry_t& entry)
+        fresh.visit_hooks_for(*exe.path, [&](const plugin_target_config_entry_t& entry)
         {
             if (entry.type == HOOK_BY_OFFSET)
                 entries.push_back(&entry);
@@ -507,8 +507,16 @@ void libmon::on_executable(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid
 {
     this->reload_hooks(drakvuf, info);
 
+    this->executables.erase(pid);
+    auto kept = executable_path(this->executables, path);
+    if (!kept)
+    {
+        this->print_not_tracked(pid, "the path of its executable is too long: the executable's own hooks are not placed");
+        return;
+    }
+
     addr_t phdr = drakvuf_get_auxv_value(drakvuf, proc_base, AUXV_AT_PHDR);
-    const auto& exe = this->executables[pid] = executable{ proc_base, dtb, path, phdr & ~(addr_t)(VMI_PS_4KB - 1) };
+    const auto& exe = this->executables[pid] = executable{ proc_base, dtb, kept, phdr & ~(addr_t)(VMI_PS_4KB - 1) };
     this->print_executable(pid, exe);
 
     // By offset only: an executable need not have a symbol table to resolve a
@@ -535,7 +543,7 @@ void libmon::print_executable(vmi_pid_t pid, const executable& exe, vmi_pid_t pa
         keyval("Event", fmt::Rstr("executable")),
         keyval("PID", fmt::Nval(pid)),
         // Estr: the path is the process's to choose, as a library's is
-        keyval("Path", fmt::Estr(exe.path)),
+        keyval("Path", fmt::Estr(*exe.path)),
         keyval("Base", fmt::Xval(exe.base)),
         keyval("Parent", forked_from)
     );
@@ -546,7 +554,7 @@ void libmon::hook_executable(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_p
 {
     const addr_t proc_base = exe.proc_base;
     const addr_t dtb = exe.dtb;
-    const auto path = std::make_shared<const std::string>(exe.path);
+    const auto& path = exe.path;
 
     // Offsets count from the page of the program headers: the one address of
     // the executable known before it has run, fixed or randomised alike, and

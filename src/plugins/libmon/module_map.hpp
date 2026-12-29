@@ -3,6 +3,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 
 #include <libdrakvuf/libdrakvuf.h>
@@ -53,6 +54,43 @@ public:
 private:
     std::shared_ptr<so_map_t> map = std::make_shared<so_map_t>();
 };
+
+// Every process's executable, hooks or none: a list that grows may name
+// one that is already running.
+struct executable
+{
+    addr_t proc_base;
+    addr_t dtb;
+    so_path_t path;     // shared with the other processes that run it
+    addr_t base;        // the page of its program headers, 0 when the kernel gave none
+};
+using executables_t = std::map<vmi_pid_t, executable>;
+
+// What the paths of all of them can take, each counted once. One is up to 256
+// names of 255 characters; one that a kernel module makes up can be 32 MiB.
+constexpr size_t MAX_EXECUTABLE_PATH = 65536;
+constexpr size_t MAX_EXECUTABLE_PATHS = 64ULL << 20;
+
+// `path` for one more process: the one that is kept of it already, or a new
+// one. nullptr when there is no room for it.
+inline so_path_t executable_path(const executables_t& executables, const std::string& path)
+{
+    if (path.size() > MAX_EXECUTABLE_PATH)
+        return nullptr;
+
+    size_t bytes = 0;
+    std::set<const std::string*> counted;
+    for (const auto& [pid, exe] : executables)
+    {
+        if (*exe.path == path)
+            return exe.path;
+        if (counted.insert(exe.path.get()).second)
+            bytes += exe.path->size();
+    }
+    if (bytes + path.size() > MAX_EXECUTABLE_PATHS)
+        return nullptr;
+    return std::make_shared<const std::string>(path);
+}
 
 // Fallback extent for a library whose program headers could not be read: no
 // library is this large, so an address further than this past a load address

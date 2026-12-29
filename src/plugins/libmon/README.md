@@ -129,7 +129,9 @@ Several points are less obvious than they look:
   does not end within `PATH_MAX` is passed over; a process whose names come to
   more than 256 KiB is not followed further, and neither is one more once all
   processes' lists take 64 MiB (`link_map.hpp`, `dl_rendezvous.cpp`). A process
-  has at most 2048 hooks and all together 262144 (`libmon.cpp`), and 65536 calls
+  has at most 2048 hooks and all together 262144 (`libmon.cpp`). The path of an
+  executable is kept once for all that run it, up to 64 KiB of one and 64 MiB of
+  all; a process past that has no hooks of its own (`module_map.hpp`). 65536 calls
   can be waiting for their return (`return_tracker.h`, shared with apimon, there
   also 64 MiB of printed arguments). Each limit says so in a `not_tracked` or
   `calls_dropped` record. A forked child shares its parent's list until one of

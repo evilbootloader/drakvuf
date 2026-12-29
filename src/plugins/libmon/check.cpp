@@ -129,6 +129,39 @@ START_TEST(test_forks_share_the_list)
 }
 END_TEST
 
+START_TEST(test_executables_share_the_path)
+{
+    executables_t executables;
+    auto run = [&](vmi_pid_t pid, const std::string& path)
+    {
+        auto kept = executable_path(executables, path);
+        if (kept)
+            executables[pid] = { 0, 0, kept, 0 };
+        return kept != nullptr;
+    };
+
+    // The same program again and again, by fork or by exec, is one path
+    ck_assert(run(1, "/usr/bin/sleep"));
+    ck_assert(run(2, "/usr/bin/cat"));
+    for (vmi_pid_t pid = 3; pid < 1000; pid++)
+        ck_assert(run(pid, "/usr/bin/sleep"));
+    ck_assert(executables[999].path == executables[1].path);
+    ck_assert(executables[999].path != executables[2].path);
+
+    // The longest there is, and one that is made up
+    ck_assert(run(1000, std::string(256 * 255, 'n')));
+    ck_assert(!run(1001, std::string(32 << 20, 'n')));
+
+    // As many of the longest as processes can have
+    size_t taken = 0;
+    for (vmi_pid_t pid = 2000; pid < 4000; pid++)
+        taken += run(pid, std::to_string(pid) + std::string(65000, 'n'));
+    ck_assert_uint_gt(taken, 1000);
+    ck_assert_uint_le(taken * 65000, MAX_EXECUTABLE_PATHS);
+    ck_assert(run(5000, "/usr/bin/cat"));
+}
+END_TEST
+
 static Suite* module_map_suite(void)
 {
     Suite* s = suite_create("libmon module map");
@@ -139,6 +172,7 @@ static Suite* module_map_suite(void)
     tcase_add_test(tc_core, test_resolve_unknown_extent);
     tcase_add_test(tc_core, test_resolve_adjacent);
     tcase_add_test(tc_core, test_forks_share_the_list);
+    tcase_add_test(tc_core, test_executables_share_the_path);
     suite_add_tcase(s, tc_core);
 
     return s;
