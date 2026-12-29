@@ -541,6 +541,15 @@ event_response_t linux_procmon::execve_ret_cb(drakvuf_t drakvuf, drakvuf_trap_in
 {
     auto params = libhook::GetTrapParams<execve_data>(info);
 
+    // An int: 0, or -errno. The exec failed then: the old program goes on, in
+    // its own memory, where bprm->p is an address it may have filled itself.
+    // Every record is a successful exec to those that read them
+    if (static_cast<int>(info->regs->rax))
+    {
+        this->ret_hooks.erase(make_hook_id(info, params->target_rsp));
+        return VMI_EVENT_RESPONSE_NONE;
+    }
+
     auto vmi = vmi_lock_guard(drakvuf);
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
