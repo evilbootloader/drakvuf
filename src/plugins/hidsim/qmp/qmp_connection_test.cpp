@@ -106,7 +106,7 @@
 /*
  * The QMP client against a server that does what QEMU's may: events between
  * replies, a reply in pieces, two in one read, a reply to a command given up
- * on. Standalone, like gui/screen_buttons_test.cpp:
+ * on, and none at all once the guest is gone. Standalone, like gui/screen_buttons_test.cpp:
  *
  *   g++ -std=c++17 -DQMP_REPLY_TIMEOUT_MS=300 -I. qmp/qmp_connection_test.cpp \
  *       qmp/qmp_connection.cpp $(pkg-config --cflags --libs json-c glib-2.0) -o qmp_test && ./qmp_test
@@ -198,8 +198,13 @@ int main()
     CHECK(screendump(&qc, &ok) == -1 && ok == -1);
 
     server.join();
-    close(sv[0]);
+
+    // The guest is off: a failure each time, and not the end of this process by SIGPIPE
+    CHECK(!qc.is_closed);
     close(sv[1]);
+    CHECK(screendump(&qc, &ok) == -1 && ok == -1 && qc.is_closed);
+    CHECK(screendump(&qc, &ok) == -1 && ok == -1);
+    close(sv[0]);
     if (failures)
         fprintf(stderr, "%d failed\n", failures);
     else

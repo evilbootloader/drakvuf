@@ -130,6 +130,8 @@ typedef struct qmp_connection
     struct sockaddr_un sa;
     char buf[BUF_SIZE];
     bool is_connected;
+    /* The server is gone (the guest was powered off): nothing is sent any more */
+    bool is_closed;
     /*
      * What the server has sent and no reply has used yet: QMP is lines of
      * JSON, a read returns any part of them, and the server also sends lines

@@ -707,8 +707,12 @@ static int run_random_injection(qmp_connection* qc, bool is_rand_clicks,
     bool to_button = false;
     int moves_next_click = gaussian_rand(CLK_MEAN, CLK_SIGMA);
 
-    /* Loops, until stopped */
-    while (!has_to_stop->load())
+    /* Loops, until stopped, or until there is no guest any more */
+    const auto goes_on = [&]()
+    {
+        return !has_to_stop->load() && !qc->is_closed;
+    };
+    while (goes_on())
     {
         frame_when_due();
 
@@ -763,11 +767,11 @@ static int run_random_injection(qmp_connection* qc, bool is_rand_clicks,
         translate(qc, &dim, (int)time_frame, ox, oy, dx, dy, &nx, &ny, [&]()
         {
             frame_when_due();
-            return !has_to_stop->load() && (to_button || !coords->load());
+            return goes_on() && (to_button || !coords->load());
         });
 
         /* Stopped on the way: a click would be somewhere else than meant */
-        if (has_to_stop->load())
+        if (!goes_on())
             break;
 
         ox = nx;
@@ -842,7 +846,7 @@ static int run_template_injection(qmp_connection* qc, FILE* f,
     sleep_sanitized = sleep > MAX_SLEEP ? MAX_SLEEP : sleep;
     usleep(sleep_sanitized);
 
-    while (!has_to_stop->load())
+    while (!has_to_stop->load() && !qc->is_closed)
     {
         /* Handles the special case of the first event */
         if (was_last)

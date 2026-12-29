@@ -118,6 +118,22 @@
 
 static int qmp_read_reply(qmp_connection* qc, unsigned long id, char** out);
 
+/*
+ * The guest decides when it powers off, and QEMU closes its end then. A write()
+ * to it is a SIGPIPE, which ends DRAKVUF and the records it has not written yet.
+ */
+static bool qmp_send(qmp_connection* qc, const char* data, size_t size)
+{
+    if (qc->is_closed)
+        return false;
+    if (send(qc->fd, data, size, MSG_NOSIGNAL) == (ssize_t)size)
+        return true;
+
+    fprintf(stderr, "Write to %s failed - %s\n", qc->sa.sun_path, strerror(errno));
+    qc->is_closed = true;
+    return false;
+}
+
 /* Checks, if the given string matches a success response */
 int qmp_check_result_str(const char* s, size_t n)
 {
@@ -165,6 +181,7 @@ int qmp_init_conn(qmp_connection* qc,  const char* path)
     g_snprintf(qc->sa.sun_path, sizeof(qc->sa.sun_path), "%s", path);
     qc->pending_len = 0;
     qc->last_id = 0;
+    qc->is_closed = false;
 
     /* Initializes connection */
     ret = connect(qc->fd, (struct sockaddr*) &qc->sa, sizeof(qc->sa));
@@ -189,14 +206,9 @@ int qmp_init_conn(qmp_connection* qc,  const char* path)
     memset(qc->buf, 0, sizeof(qc->buf));
 
     /* Exits capabilities negotiation mode */
-    ret = write(qc->fd, QMP_EXEC_CAPABILITIES, strlen(QMP_EXEC_CAPABILITIES));
-
-    if (ret == -1)
-    {
-        fprintf(stderr, "Write to %s failed - %s\n", qc->sa.sun_path,
-            strerror(errno));
+    if (!qmp_send(qc, QMP_EXEC_CAPABILITIES, strlen(QMP_EXEC_CAPABILITIES)))
         return -1;
-    }
+
     /* Check return value */
     ret = read(qc->fd, qc->buf, sizeof(qc->buf));
 
@@ -231,12 +243,8 @@ int qmp_communicate_json(qmp_connection* qc, struct json_object* in,
 
     /* One line per command */
     std::string line = std::string(json_object_to_json_string_ext(in, JSON_C_TO_STRING_PLAIN)) + "\n";
-    if (write(qc->fd, line.data(), line.size()) != (ssize_t)line.size())
-    {
-        fprintf(stderr, "Write to %s failed - %s\n", qc->sa.sun_path,
-            strerror(errno));
+    if (!qmp_send(qc, line.data(), line.size()))
         return -1;
-    }
 
     char* out_str = NULL;
     if (qmp_read_reply(qc, id, &out_str) != 0)
@@ -283,6 +291,7 @@ static int qmp_next_line(qmp_connection* qc, char** line)
         {
             fprintf(stderr, "Read from %s failed - %s\n", qc->sa.sun_path,
                 got < 0 ? strerror(errno) : "closed");
+            qc->is_closed = true;
             return -1;
         }
         qc->pending_len += got;
