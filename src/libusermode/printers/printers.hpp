@@ -204,7 +204,8 @@ public:
 class StringPrinterInterface : public ArgumentPrinter
 {
 protected:
-    virtual std::string getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const = 0;
+    // Nothing where it cannot be read
+    virtual std::optional<std::string> getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const = 0;
 public:
     using ArgumentPrinter::ArgumentPrinter;
 
@@ -214,7 +215,7 @@ public:
 class AsciiPrinter : public StringPrinterInterface
 {
 private:
-    std::string getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const;
+    std::optional<std::string> getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const;
 
 public:
     using StringPrinterInterface::StringPrinterInterface;
@@ -223,7 +224,7 @@ public:
 class WideStringPrinter : public StringPrinterInterface
 {
 private:
-    std::string getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const;
+    std::optional<std::string> getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const;
 
 public:
     using StringPrinterInterface::StringPrinterInterface;
@@ -357,7 +358,7 @@ public:
 class ClrStringPrinter : public StringPrinterInterface
 {
 private:
-    std::string getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const;
+    std::optional<std::string> getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const;
 
 public:
     using StringPrinterInterface::StringPrinterInterface;

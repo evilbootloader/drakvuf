@@ -155,6 +155,24 @@ uint64_t NarrowIntegerPrinter::value(drakvuf_t drakvuf, drakvuf_trap_info* info,
     return argument & ((1ULL << bits) - 1);
 }
 
+/*
+ * A string that cannot be read is told from an empty one: its argument is then
+ * printed as its address alone. That is a page that is not there, and no string
+ * at all where the API takes a resource's number or an atom for one.
+ */
+static std::optional<std::string> read_wide_string(drakvuf_t drakvuf, const access_context_t* ctx)
+{
+    vmi_reader_guard vmi(drakvuf);
+    // With the NUL: 0 where there is no reading as far as that
+    const size_t length = drakvuf_wchar_string_length(drakvuf, ctx);
+    auto str_obj = length ? drakvuf_read_wchar_array(drakvuf, ctx, length) : nullptr;
+    if (!str_obj)
+        return {};
+    std::string ret = str_obj->contents ? (char*)str_obj->contents : "";
+    vmi_free_unicode_str(str_obj);
+    return ret;
+}
+
 std::string StringPrinterInterface::print(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
 {
     ACCESS_CONTEXT(ctx,
@@ -162,32 +180,31 @@ std::string StringPrinterInterface::print(drakvuf_t drakvuf, drakvuf_trap_info* 
         .dtb = info->regs->cr3,
         .addr = argument
     );
-    std::string str = getBuffer(drakvuf, &ctx);
+    auto str = getBuffer(drakvuf, &ctx);
+    if (!str && argument)
+        return ArgumentPrinter::print(drakvuf, info, argument);
     std::stringstream stream;
     stream << name << "=";
     if (!config.print_no_addr)
         stream << "0x" << std::hex << argument << ":";
-    stream << "\"" << escape_str(str) << "\"";
+    stream << "\"" << escape_str(str.value_or("")) << "\"";
     return stream.str();
 }
 
-std::string AsciiPrinter::getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const
+std::optional<std::string> AsciiPrinter::getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const
 {
     vmi_reader_guard vmi(drakvuf);
     char* str = vmi_read_str(vmi, ctx);
-    std::string ret = str ? str : "";
+    if (!str)
+        return {};
+    std::string ret = str;
     g_free(str);
     return ret;
 }
 
-std::string WideStringPrinter::getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const
+std::optional<std::string> WideStringPrinter::getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const
 {
-    vmi_reader_guard vmi(drakvuf);
-    auto str_obj = drakvuf_read_wchar_string(drakvuf, ctx);
-    std::string ret = str_obj == NULL ? "" : (char*)str_obj->contents;
-    if (str_obj)
-        vmi_free_unicode_str(str_obj);
-    return ret;
+    return read_wide_string(drakvuf, ctx);
 }
 
 std::string Binary16StringPrinter::print(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
@@ -224,6 +241,19 @@ std::string UnicodePrinter::print(drakvuf_t drakvuf, drakvuf_trap_info* info, ui
     std::string str = str_us ? (char*)str_us->contents : "";
     if (str_us)
         vmi_free_unicode_str(str_us);
+    else if (argument)
+    {
+        // An empty one is read as none too
+        ACCESS_CONTEXT(ctx,
+            .translate_mechanism = VMI_TM_PROCESS_DTB,
+            .dtb = info->regs->cr3,
+            .addr = argument
+        );
+        uint16_t length = 0;
+        vmi_reader_guard vmi(drakvuf);
+        if (vmi_read_16(vmi, &ctx, &length) != VMI_SUCCESS || length)
+            return ArgumentPrinter::print(drakvuf, info, argument);
+    }
 
     std::stringstream stream;
     stream << name << "=";
@@ -415,14 +445,9 @@ std::string BufferPrinter::print_sized(drakvuf_t drakvuf, drakvuf_trap_info* inf
     return print_bytes(name, config, argument, data.data(), got);
 }
 
-std::string ClrStringPrinter::getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const
+std::optional<std::string> ClrStringPrinter::getBuffer(drakvuf_t drakvuf, const access_context_t* ctx) const
 {
-    vmi_reader_guard vmi(drakvuf);
-    auto str_obj = drakvuf_read_wchar_string(drakvuf, ctx);
-    std::string ret = str_obj == NULL ? "" : (char*)str_obj->contents;
-    if (str_obj)
-        vmi_free_unicode_str(str_obj);
-    return ret;
+    return read_wide_string(drakvuf, ctx);
 }
 
 std::string ClrStringPrinter::print(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
@@ -436,11 +461,14 @@ std::string ClrStringPrinter::print(drakvuf_t drakvuf, drakvuf_trap_info* info, 
         .dtb = info->regs->cr3,
         .addr = argument + (drakvuf_process_is32bit(drakvuf, info) ? 8 : 12)
     );
+    auto str = getBuffer(drakvuf, &ctx);
+    if (!str)
+        return ArgumentPrinter::print(drakvuf, info, argument);
     std::stringstream stream;
     stream << name << "=";
     if (!config.print_no_addr)
         stream << "0x" << std::hex << argument << ":";
-    stream << "\"" << escape_str(getBuffer(drakvuf, &ctx)) << "\"";
+    stream << "\"" << escape_str(*str) << "\"";
     return stream.str();
 }
 
