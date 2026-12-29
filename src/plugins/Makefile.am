@@ -114,6 +114,7 @@ sources += syscalls/linux.h
 sources += syscalls/win.cpp
 sources += syscalls/win.h
 sources += syscalls/origin.h
+sources += syscalls/module_cache.h
 sources += syscalls/private.h
 sources += syscalls/private_2.h
 endif
@@ -196,6 +197,7 @@ endif
 if PLUGIN_REGMON
 sources += regmon/regmon.cpp
 sources += regmon/regmon.h
+sources += regmon/value_text.h
 endif
 
 if PLUGIN_PROCMON
@@ -264,6 +266,8 @@ if PLUGIN_MEMDUMP
 sources += memdump/memdump.cpp
 sources += memdump/memdump.h
 sources += memdump/private.h
+sources += memdump/dump_budget.h
+sources += memdump/module_list.h
 sources += memdump/stack_util.cpp
 sources += memdump/userhook.cpp
 sources += memdump/win.cpp
@@ -299,6 +303,7 @@ if PLUGIN_PROCDUMP2
 sources += procdump2/procdump2.cpp
 sources += procdump2/procdump2.h
 sources += procdump2/private2.h
+sources += procdump2/dump_limits.h
 sources += procdump2/win.cpp
 sources += procdump2/win.h
 sources += procdump2/win_private.h
@@ -375,6 +380,7 @@ if PLUGIN_ROOTKITMON
 sources += rootkitmon/rootkitmon.cpp
 sources += rootkitmon/rootkitmon.h
 sources += rootkitmon/private.h
+sources += rootkitmon/guest_structs.h
 endif
 
 if PLUGIN_SPRAYMON
