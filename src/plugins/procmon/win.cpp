@@ -118,25 +118,32 @@ using namespace procmon_ns;
 namespace
 {
 
+// The CLIENT_ID a process or a thread is opened by. A member is nothing where it could not be read
+struct client_id_t
+{
+    addr_t addr = 0;
+    std::optional<uint32_t> process;
+    std::optional<uint32_t> thread;
+};
+
 struct open_process_result_t: public call_result_t
 {
-    open_process_result_t() : call_result_t(), process_handle_addr(), desired_access(), object_attributes_addr(), client_id{} {}
+    open_process_result_t() : call_result_t(), process_handle_addr(), desired_access(), object_attributes_addr() {}
 
     addr_t process_handle_addr;
     uint32_t desired_access;
     addr_t object_attributes_addr;
-    uint32_t client_id;
+    client_id_t client;
 };
 
 struct open_thread_result_t: public call_result_t
 {
-    open_thread_result_t() : call_result_t(), thread_handle_addr(), desired_access(), object_attributes_addr(), client_id(), unique_thread() {}
+    open_thread_result_t() : call_result_t(), thread_handle_addr(), desired_access(), object_attributes_addr() {}
 
     addr_t thread_handle_addr;
     uint32_t desired_access;
     addr_t object_attributes_addr;
-    uint32_t client_id;
-    uint32_t unique_thread;
+    client_id_t client;
 };
 
 struct process_creation_result_t: public call_result_t
@@ -782,6 +789,47 @@ static event_response_t terminate_process_hook_cb(drakvuf_t drakvuf, drakvuf_tra
     return terminate_process_hook(drakvuf, info, process_handle, exit_status);
 }
 
+/*
+ * Read as the call comes in, and what is not in memory then once more at its return: the caller can have
+ * the CLIENT_ID in a page it never touched, which the kernel brings in. What it cannot be read from even
+ * then is null in the record. 0 is no process, and stands for the caller.
+ */
+static void read_client_id(win_procmon* f, drakvuf_t drakvuf, drakvuf_trap_info_t* info, client_id_t& client)
+{
+    if (!client.addr || (client.process && client.thread))
+        return;
+
+    auto vmi = vmi_lock_guard(drakvuf);
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3,
+        .addr = client.addr
+    );
+    uint32_t value = 0;
+    if (!client.process && VMI_SUCCESS == vmi_read_32(vmi, &ctx, &value))
+        client.process = value ? value : info->attached_proc_data.pid;
+
+    ctx.addr = client.addr + f->offsets[CLIENT_ID_UNIQUE_THREAD];
+    if (!client.thread && VMI_SUCCESS == vmi_read_32(vmi, &ctx, &value))
+        client.thread = value;
+}
+
+static std::optional<fmt::Nval<uint32_t>> printable(const std::optional<uint32_t>& id)
+{
+    if (!id)
+        return {};
+    return fmt::Nval(*id);
+}
+
+static char* get_client_name(drakvuf_t drakvuf, const client_id_t& client)
+{
+    char* name = nullptr;
+    addr_t process = 0;
+    if (client.process && drakvuf_find_process(drakvuf, *client.process, nullptr, &process))
+        name = drakvuf_get_process_name(drakvuf, process, true);
+    return name ?: g_strdup("<UNKNOWN>");
+}
+
 static event_response_t open_process_return_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto plugin = get_trap_plugin<win_procmon>(info);
@@ -804,19 +852,14 @@ static event_response_t open_process_return_hook_cb(drakvuf_t drakvuf, drakvuf_t
 
     drakvuf_release_vmi(drakvuf);
 
-    char* name = nullptr;
-    addr_t client_process = 0;
-    if (drakvuf_find_process(drakvuf, params->client_id, nullptr, &client_process))
-        name = drakvuf_get_process_name(drakvuf, client_process, true);
-
-    if (!name)
-        name = g_strdup("<UNKNOWN>");
+    read_client_id(plugin, drakvuf, info, params->client);
+    char* name = get_client_name(drakvuf, params->client);
 
     fmt::print(plugin->m_output_format, "procmon", drakvuf, info,
         keyval("ProcessHandle", fmt::Xval(process_handle)),
         keyval("DesiredAccess", fmt::Xval(params->desired_access)),
         keyval("ObjectAttributes", fmt::Xval(params->object_attributes_addr)),
-        keyval("ClientID", fmt::Nval(params->client_id)),
+        keyval("ClientID", printable(params->client.process)),
         keyval("ClientName", fmt::Qstr(name))
     );
 
@@ -849,22 +892,10 @@ static event_response_t open_process_hook_cb(drakvuf_t drakvuf, drakvuf_trap_inf
     // POBJECT_ATTRIBUTES ObjectAttributes
     params->object_attributes_addr = drakvuf_get_function_argument(drakvuf, info, 3);
 
-    vmi_instance_t vmi = drakvuf_lock_and_get_vmi(drakvuf);
-    ACCESS_CONTEXT(ctx,
-        .translate_mechanism = VMI_TM_PROCESS_DTB,
-        .dtb = info->regs->cr3
-    );
-
     // PCLIENT_ID ClientId
-    params->client_id = 0;
-    ctx.addr = drakvuf_get_function_argument(drakvuf, info, 4);
-    if (VMI_SUCCESS != vmi_read_32(vmi, &ctx, (uint32_t*)&params->client_id))
-        PRINT_DEBUG("[PROCMON] Failed to read CLIENT_ID\n");
-
-    if (!params->client_id)
-        params->client_id = info->attached_proc_data.pid;
-
-    drakvuf_release_vmi(drakvuf);
+    params->client.addr = drakvuf_get_function_argument(drakvuf, info, 4);
+    params->client.thread = 0;      // not in the record, so not read
+    read_client_id(plugin, drakvuf, info, params->client);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
@@ -890,21 +921,16 @@ static event_response_t open_thread_return_hook_cb(drakvuf_t drakvuf, drakvuf_tr
 
     drakvuf_release_vmi(drakvuf);
 
-    char* name = nullptr;
-    addr_t client_process = 0;
-    if (drakvuf_find_process(drakvuf, params->client_id, nullptr, &client_process))
-        name = drakvuf_get_process_name(drakvuf, client_process, true);
-
-    if (!name)
-        name = g_strdup("<UNKNOWN>");
+    read_client_id(plugin, drakvuf, info, params->client);
+    char* name = get_client_name(drakvuf, params->client);
 
     fmt::print(plugin->m_output_format, "procmon", drakvuf, info,
         keyval("ThreadHandle", fmt::Xval(thread_handle)),
         keyval("DesiredAccess", fmt::Xval(params->desired_access)),
         keyval("ObjectAttributes", fmt::Xval(params->object_attributes_addr)),
-        keyval("ClientID", fmt::Nval(params->client_id)),
+        keyval("ClientID", printable(params->client.process)),
         keyval("ClientName", fmt::Qstr(name)),
-        keyval("UniqueThread", fmt::Nval(params->unique_thread))
+        keyval("UniqueThread", printable(params->client.thread))
     );
     g_free(name);
     plugin->destroy_trap(info->trap);
@@ -935,26 +961,9 @@ static event_response_t open_thread_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info
     // POBJECT_ATTRIBUTES ObjectAttributes
     params->object_attributes_addr = drakvuf_get_function_argument(drakvuf, info, 3);
 
-    vmi_instance_t vmi = drakvuf_lock_and_get_vmi(drakvuf);
-    ACCESS_CONTEXT(ctx,
-        .translate_mechanism = VMI_TM_PROCESS_DTB,
-        .dtb = info->regs->cr3
-    );
-
     // PCLIENT_ID ClientId
-    params->client_id = 0;
-    ctx.addr = drakvuf_get_function_argument(drakvuf, info, 4);
-    if (VMI_SUCCESS != vmi_read_32(vmi, &ctx, (uint32_t*)&params->client_id))
-        PRINT_DEBUG("[PROCMON] Failed to read CLIENT_ID\n");
-
-    ctx.addr += plugin->offsets[CLIENT_ID_UNIQUE_THREAD];
-    if (VMI_SUCCESS != vmi_read_32(vmi, &ctx, (uint32_t*)&params->unique_thread))
-        PRINT_DEBUG("[PROCMON] Failed to read CLIENT_ID.UniqueThread\n");
-
-    if (!params->client_id)
-        params->client_id = info->attached_proc_data.pid;
-
-    drakvuf_release_vmi(drakvuf);
+    params->client.addr = drakvuf_get_function_argument(drakvuf, info, 4);
+    read_client_id(plugin, drakvuf, info, params->client);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
