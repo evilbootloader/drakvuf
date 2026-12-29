@@ -117,6 +117,7 @@
 #include "origin.h"
 #include "linux.h"
 #include "linux_call.h"
+#include "traced_calls.h"
 #include "plugins/helpers/linux_compat_syscall.h"
 
 START_TEST(test_syscall_arg_type_parameters)
@@ -497,6 +498,55 @@ START_TEST(test_linux_x32_numbers)
 }
 END_TEST
 
+// A call that its tracer makes another before the kernel makes it
+START_TEST(test_linux_traced_calls)
+{
+    using namespace syscalls_ns;
+    constexpr uint64_t undone = -38;    // -ENOSYS
+    const call_registers getpid{ 39, undone, {} };
+    const call_registers openat{ 257, undone, { 0xffffff9c, 0x5000 } };
+    const call_registers other_path{ 257, undone, { 0xffffff9c, 0x6000 } };
+
+    traced_calls calls;
+    ck_assert(calls.enter(101, { .registers = getpid }));
+    ck_assert(!calls.written(101, getpid));                     // written as it was
+    ck_assert(!calls.written(102, openat));                     // a thread in no call
+    calls.about_to_write(101, getpid);
+    ck_assert(calls.written(101, openat)->number == 39);
+    ck_assert(calls.written(101, other_path)->args[1] == 0x5000);
+    ck_assert(!calls.written(101, other_path));
+
+    // A result of its own, written first, does not make it a call that was made
+    call_registers with_result = other_path;
+    with_result.result = 0;
+    calls.about_to_write(101, other_path);
+    ck_assert(!calls.written(101, with_result));
+    calls.about_to_write(101, with_result);
+    ck_assert(calls.written(101, getpid)->number == 257);
+
+    // The kernel's does: what is written then is no call
+    call_registers made = getpid;
+    made.result = 4711;
+    calls.about_to_write(101, made);
+    ck_assert(!calls.written(101, openat) && !calls.find(101));
+
+    // The upper half of the number is not the kernel's to look at
+    ck_assert(getpid.same_call({ 0x700000000 | 39, 0, {} }));
+
+    ck_assert(sets_registers(6) && sets_registers(13) && sets_registers(0x4205) && sets_registers(0x4212));
+    // PTRACE_POKEDATA, PTRACE_GETREGS, PTRACE_SYSCALL, PTRACE_GETREGSET
+    ck_assert(!sets_registers(5) && !sets_registers(12) && !sets_registers(24) && !sets_registers(0x4204));
+
+    // As many as are kept, and one more: said, and started over
+    traced_calls many;
+    for (uint32_t tid = 0; tid < traced_calls::MAX; tid++)
+        ck_assert(many.enter(tid, { .registers = getpid }));
+    ck_assert(many.enter(7, { .registers = openat }));
+    ck_assert(!many.enter(traced_calls::MAX, { .registers = getpid }));
+    ck_assert(!many.find(7) && many.find(traced_calls::MAX));
+}
+END_TEST
+
 Suite* linux_compat_suite(void)
 {
     Suite* s = suite_create("32-bit Linux syscalls as x86-64 ones");
@@ -505,6 +555,7 @@ Suite* linux_compat_suite(void)
     tcase_add_test(tc, test_linux_compat_arguments);
     tcase_add_test(tc, test_linux_every_number_has_a_call);
     tcase_add_test(tc, test_linux_x32_numbers);
+    tcase_add_test(tc, test_linux_traced_calls);
     suite_add_tcase(s, tc);
     return s;
 }

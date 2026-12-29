@@ -164,7 +164,9 @@ public:
         const char* name;       // nullptr for a call no table has
         // Where the result is when the hooked function returns, if not in rax:
         // pt_regs->ax for the Linux dispatchers, which return void
-        addr_t result_va;
+        addr_t result_va = 0;
+        // Linux: the thread whose registers this ptrace call writes, 0 for any other call
+        uint32_t writes_registers_of = 0;
 
         size_t heap_bytes() const
         {
@@ -173,8 +175,7 @@ public:
     };
     return_tracker<pending_syscall> sysret_tracker;
 
-    bool track_syscall_return(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t ret_addr,
-        uint64_t num, const char* module, const char* name, addr_t result_va = 0);
+    bool track_syscall_return(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t ret_addr, const pending_syscall& call);
     // Drops the calls of a process' threads that never returned
     void forget_process_syscalls(vmi_pid_t pid);
     void kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_syscall& call);

@@ -109,6 +109,7 @@ sources =
 if PLUGIN_SYSCALLS
 sources += syscalls/syscalls.cpp
 sources += syscalls/syscalls.h
+sources += syscalls/traced_calls.h
 sources += syscalls/linux.cpp
 sources += syscalls/linux.h
 sources += syscalls/linux_call.h

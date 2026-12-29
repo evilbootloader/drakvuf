@@ -734,7 +734,7 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     if (s->sysret_mode == sysret_mode_t::KERNEL)
     {
         //Every syscall returns to the caller of the Nt function, the system service dispatcher for most
-        s->track_syscall_return(drakvuf, info, ret_addr, w->num, w->type, info->trap->name);
+        s->track_syscall_return(drakvuf, info, ret_addr, { w->num, w->type, info->trap->name });
         return VMI_EVENT_RESPONSE_NONE;
     }
 
@@ -893,7 +893,7 @@ event_response_t win_syscalls::dispatcher_cb(drakvuf_t drakvuf, drakvuf_trap_inf
 
     // The call KiSystemServiceCopyEnd makes, or one of the two the kernel's syscall tracing makes
     // instead, returns into KiSystemServiceExit with rsp back where it is now and the status in rax
-    this->track_syscall_return(drakvuf, info, this->dispatcher_exit, target.num, type, target.name);
+    this->track_syscall_return(drakvuf, info, this->dispatcher_exit, { target.num, type, target.name });
     return VMI_EVENT_RESPONSE_NONE;
 }
 

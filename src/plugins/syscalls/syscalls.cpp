@@ -237,11 +237,9 @@ void syscalls_base::kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
 }
 
 // The call returns to ret_addr, the caller of the hooked function
-bool syscalls_base::track_syscall_return(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t ret_addr,
-    uint64_t num, const char* module, const char* name, addr_t result_va)
+bool syscalls_base::track_syscall_return(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t ret_addr, const pending_syscall& call)
 {
-    return return_track_result::tracked ==
-        this->sysret_tracker.track(drakvuf, info, ret_addr, pending_syscall{ num, module, name, result_va });
+    return return_track_result::tracked == this->sysret_tracker.track(drakvuf, info, ret_addr, call);
 }
 
 void syscalls_base::forget_process_syscalls(vmi_pid_t pid)

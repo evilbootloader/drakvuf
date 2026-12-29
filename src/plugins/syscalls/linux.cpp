@@ -443,7 +443,8 @@ static std::optional<std::string> read_thread_name(drakvuf_t drakvuf, drakvuf_tr
     return std::string(comm);
 }
 
-void linux_syscalls::print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* entry_info, const syscalls_ns::linux_call& call, std::vector<uint64_t> arguments, const syscall_origin& origin)
+void linux_syscalls::print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* entry_info, const syscalls_ns::linux_call& call, std::vector<uint64_t> arguments, const syscall_origin& origin,
+    const std::string& replaces)
 {
     const syscall_t* sc = call.sc;
     // Name the trap after the syscall so Method shows it. The dispatcher hooks are shared by all
@@ -480,6 +481,8 @@ void linux_syscalls::print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* entry
     // any other call is as it was
     if (call.x32)
         fmt_args.push_back(keyval("ABI", fmt::Rstr("x32")));
+    if (!replaces.empty())
+        fmt_args.push_back(keyval("Replaces", fmt::Rstr(replaces)));
 
     char* tmp = drakvuf_get_process_name(drakvuf, info->proc_data.base_addr, false);
     std::string thread_name = tmp ?: "";
@@ -542,6 +545,147 @@ void linux_syscalls::print_kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t*
     if (!call.name)
         info->trap->name = unknown.c_str();
     this->print_sysret(drakvuf, info, call.num, this->syscall_result(drakvuf, info, call.result_va));
+
+    if (!this->tracing)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(this->traced_mtx);
+        this->traced.leave(info->proc_data.tid);
+    }
+    if (call.writes_registers_of)
+        this->registers_written(drakvuf, info, call.writes_registers_of);
+}
+
+// In one read: they lie next to each other in pt_regs
+bool linux_syscalls::read_call_registers(drakvuf_t drakvuf, addr_t pt_regs_addr, call_registers& out)
+{
+    static const linux_pt_regs wanted[] =
+    {
+        PT_REGS_ORIG_RAX, PT_REGS_RAX, PT_REGS_RDI, PT_REGS_RSI, PT_REGS_RDX, PT_REGS_R10, PT_REGS_R8, PT_REGS_R9
+    };
+    size_t first = this->regs[wanted[0]], last = first;
+    for (auto reg : wanted)
+    {
+        first = std::min(first, this->regs[reg]);
+        last = std::max(last, this->regs[reg]);
+    }
+
+    std::array<uint8_t, 256> bytes;
+    const size_t size = last - first + sizeof(uint64_t);
+    if (size > bytes.size())
+        return false;
+    {
+        vmi_reader_guard vmi(drakvuf);
+        if (VMI_SUCCESS != vmi_read_va(vmi, pt_regs_addr + first, 0, size, bytes.data(), nullptr))
+            return false;
+    }
+    const auto at = [&](linux_pt_regs reg)
+    {
+        uint64_t value;
+        memcpy(&value, &bytes[this->regs[reg] - first], sizeof(value));
+        return value;
+    };
+    out.number = at(wanted[0]);
+    out.result = at(wanted[1]);
+    for (size_t i = 0; i < out.args.size(); i++)
+        out.args[i] = at(wanted[i + 2]);
+    return true;
+}
+
+// At the entry of a call: keeps it, once some program has called ptrace. The thread whose registers
+// it writes, 0 when it writes nobody's.
+uint32_t linux_syscalls::follow_tracing(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const linux_call& call, const std::vector<uint64_t>& arguments,
+    addr_t pt_regs_addr, addr_t ret_addr, addr_t result_va)
+{
+    uint32_t tid = 0;
+    call_registers now;
+    if (call.sc == &linuxsc::ptrace)
+    {
+        this->tracing = true;
+        if (arguments.size() > 1 && sets_registers(static_cast<uint32_t>(arguments[0])))
+            tid = static_cast<uint32_t>(arguments[1]);
+    }
+    if (tid)
+    {
+        std::optional<traced_call> tracee;
+        {
+            std::lock_guard<std::mutex> lock(this->traced_mtx);
+            tracee = this->traced.find(tid);
+        }
+        if (tracee && this->read_call_registers(drakvuf, tracee->pt_regs, now))
+        {
+            std::lock_guard<std::mutex> lock(this->traced_mtx);
+            this->traced.about_to_write(tid, now);
+        }
+    }
+
+    // A 32-bit call is hooked where its number is final
+    if (!result_va || strcmp(call.type, SYSCALL_TYPE_LINUX_X64) || !this->read_call_registers(drakvuf, pt_regs_addr, now))
+        return tid;
+
+    bool room = true;
+    {
+        std::lock_guard<std::mutex> lock(this->traced_mtx);
+        room = this->traced.enter(info->proc_data.tid,
+                traced_call{ info->proc_data.base_addr, pt_regs_addr, info->regs->cr3, info->regs->rsp, ret_addr, now });
+    }
+    if (!room)
+        fmt::print(this->m_output_format, "syscall_fail", drakvuf, nullptr,
+            keyval("Message", fmt::Qstr(std::string("too many threads are in a call: what a tracer makes of the calls of those before is not seen")))
+        );
+    return tid;
+}
+
+// A tracer has written the registers of thread `tid`. Is that in a call that has not been made yet,
+// and is it another call now, that one is printed: it is what the kernel makes.
+void linux_syscalls::registers_written(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t tid)
+{
+    std::optional<traced_call> tracee;
+    {
+        std::lock_guard<std::mutex> lock(this->traced_mtx);
+        tracee = this->traced.find(tid);
+    }
+    call_registers now;
+    if (!tracee || !this->read_call_registers(drakvuf, tracee->pt_regs, now))
+        return;
+    std::optional<call_registers> before;
+    {
+        std::lock_guard<std::mutex> lock(this->traced_mtx);
+        before = this->traced.written(tid, now);
+    }
+    if (!before)
+        return;
+
+    // The thread's event, not the tracer's, in whose call this runs
+    proc_data_t data = {};
+    drakvuf_get_process_data(drakvuf, tracee->task, &data);
+    data.base_addr = tracee->task;
+    data.tid = tid;
+    x86_registers_t tracee_regs = *info->regs;
+    tracee_regs.cr3 = tracee->cr3;
+    tracee_regs.rsp = tracee->rsp;
+    drakvuf_trap_info_t tracee_info = *info;
+    tracee_info.regs = &tracee_regs;
+    tracee_info.proc_data = tracee_info.attached_proc_data = data;
+
+    const auto call = find_linux_call(static_cast<uint32_t>(now.number), false);
+    if (this->filter.empty() || this->filter.count(call.name()))
+    {
+        this->print_syscall(drakvuf, &tracee_info, call,
+            this->build_arguments_buffer(drakvuf, &tracee_info, tracee->pt_regs, call.sc, call.type),
+            this->get_origin(drakvuf, &tracee_info, tracee->pt_regs, call.type),
+            find_linux_call(static_cast<uint32_t>(before->number), false).name());
+
+        // In place of the call that was printed first, which returns to the same place
+        const pending_syscall pending
+        {
+            call.num, info->trap->breakpoint.module, call.unknown.empty() ? call.sc->display_name : nullptr,
+            tracee->pt_regs + this->regs[PT_REGS_RAX]
+        };
+        if (tracee->ret_addr)
+            this->track_syscall_return(drakvuf, &tracee_info, tracee->ret_addr, pending);
+    }
+    g_free(const_cast<char*>(data.name));
 }
 
 /*
@@ -619,16 +763,23 @@ event_response_t linux_syscalls::linux_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
 
     if (this->sysret_mode == sysret_mode_t::KERNEL)
     {
-        // exit and exit_group don't return
-        if (strcmp(call.name(), "exit") && strcmp(call.name(), "exit_group"))
+        // exit and exit_group don't return, but a tracer can make a call of them that does
+        const bool returns = strcmp(call.name(), "exit") && strcmp(call.name(), "exit_group");
+        const bool traces = this->tracing || call.sc == &linuxsc::ptrace;
+        if (!returns && !traces)
+            return VMI_EVENT_RESPONSE_NONE;
+
+        // Where the hooked function returns to, for do_syscall_64 a fixed spot in entry_SYSCALL_64
+        const addr_t ret_addr = drakvuf_get_function_return_address(drakvuf, info);
+        pending_syscall pending
         {
-            // Where the hooked function returns to, for do_syscall_64 a fixed spot in entry_SYSCALL_64
-            addr_t ret_addr = drakvuf_get_function_return_address(drakvuf, info);
-            if (ret_addr)
-                this->track_syscall_return(drakvuf, info, ret_addr, call.num,
-                    info->trap->breakpoint.module, call.unknown.empty() ? call.sc->display_name : nullptr,
-                    this->result_va_of(info, pt_regs_addr));
-        }
+            call.num, info->trap->breakpoint.module, call.unknown.empty() ? call.sc->display_name : nullptr,
+            this->result_va_of(info, pt_regs_addr)
+        };
+        if (traces)
+            pending.writes_registers_of = this->follow_tracing(drakvuf, info, call, arguments, pt_regs_addr, ret_addr, pending.result_va);
+        if (returns && ret_addr)
+            this->track_syscall_return(drakvuf, info, ret_addr, pending);
         return VMI_EVENT_RESPONSE_NONE;
     }
 

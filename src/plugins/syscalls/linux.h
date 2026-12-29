@@ -104,8 +104,11 @@
 #ifndef SYSCALLS_LINUX_H
 #define SYSCALLS_LINUX_H
 
+#include <atomic>
+
 #include "private.h"
 #include "private_2.h"
+#include "traced_calls.h"
 
 namespace syscalls_ns
 {
@@ -163,8 +166,24 @@ public:
     std::optional<std::string> resolve_module(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t mm, addr_t addr);
     syscall_origin get_origin(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t pt_regs_addr, const char* syscall_type);
 
-    // Print information
-    void print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::linux_call& call, std::vector<uint64_t> arguments, const syscall_origin& origin);
+    /*
+     * What a tracer makes of a call the thread is stopped in (traced_calls.h). Only the kernel sysret
+     * mode has the returns this needs, and only a 64-bit call is printed before its registers are
+     * final. Nothing is kept or read until some program calls ptrace.
+     * KNOWN GAP: ptrace is given the thread's number in the tracer's PID namespace. In another one
+     * than the guest's own that is no number here, or another thread's, and the call is not looked at.
+     */
+    std::atomic<bool> tracing{ false };
+    std::mutex traced_mtx;
+    syscalls_ns::traced_calls traced;
+    bool read_call_registers(drakvuf_t drakvuf, addr_t pt_regs_addr, syscalls_ns::call_registers& out);
+    uint32_t follow_tracing(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::linux_call& call, const std::vector<uint64_t>& arguments,
+        addr_t pt_regs_addr, addr_t ret_addr, addr_t result_va);
+    void registers_written(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t tid);
+
+    // Print information. `replaces`: the name of the call this one was made of
+    void print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::linux_call& call, std::vector<uint64_t> arguments, const syscall_origin& origin,
+        const std::string& replaces = {});
     void print_kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_syscall& call) override;
     // The syscall's result when the hooked function returns: read from result_va, or rax when 0
     uint64_t syscall_result(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t result_va);
