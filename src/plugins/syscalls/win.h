@@ -113,6 +113,7 @@
 
 #include "private.h"
 #include "private_2.h"
+#include "in_progress.h"
 
 class win_syscalls : public syscalls_base
 {
@@ -124,6 +125,12 @@ public:
     // Modules by pid, shared by the syscall callbacks of all vCPU threads
     std::mutex procs_mtx;
     syscalls_ns::module_cache procs;
+    // By pid. ANY_PROCESS: unmapped in a process that is not known.
+    static constexpr addr_t ANY_PROCESS = ~0ULL;
+    syscalls_ns::unmaps_in_progress unmaps;
+    void next_call(drakvuf_trap_info_t* info);
+    void follow_unmap(drakvuf_trap_info_t* info, const syscalls_ns::syscall_t* sc, const std::vector<uint64_t>& args, privilege_mode_t mode,
+        std::optional<vmi_pid_t> target);
 
     addr_t image_path_name;
     std::string win32k_profile;
@@ -268,11 +275,13 @@ public:
     addr_t process_object_table = 0;    // _EPROCESS.ObjectTable
     addr_t handle_table_next = 0;       // _HANDLE_TABLE.NextHandleNeedingPool
     bool handle_table_known = false;
-    void add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::syscall_t* sc,
+    // The process the handle is open on, nothing where none was read
+    std::optional<vmi_pid_t> add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::syscall_t* sc,
         const std::vector<uint64_t>& args, std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>>& out);
 
-    // object_name: printed as the name of the object in place of the one in the caller's memory
-    void print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int nr, const char* module, const syscalls_ns::syscall_t* sc, std::vector<uint64_t> args, const syscall_origin& origin,
+    // object_name: printed as the name of the object in place of the one in the caller's memory.
+    // Returns what add_handle_target does.
+    std::optional<vmi_pid_t> print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int nr, const char* module, const syscalls_ns::syscall_t* sc, std::vector<uint64_t> args, const syscall_origin& origin,
         const std::string& object_name = {});
 
     win_syscalls(drakvuf_t drakvuf, const syscalls_config* config, output_format_t output);

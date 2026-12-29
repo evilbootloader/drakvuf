@@ -111,6 +111,7 @@ sources += syscalls/syscalls.cpp
 sources += syscalls/syscalls.h
 sources += syscalls/traced_calls.h
 sources += syscalls/linux.cpp
+sources += syscalls/in_progress.h
 sources += syscalls/linux.h
 sources += syscalls/linux_call.h
 sources += syscalls/win.cpp

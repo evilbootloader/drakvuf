@@ -117,6 +117,7 @@
 #include "origin.h"
 #include "linux.h"
 #include "linux_call.h"
+#include "in_progress.h"
 #include "traced_calls.h"
 #include "plugins/helpers/linux_compat_syscall.h"
 
@@ -620,12 +621,97 @@ START_TEST(test_module_cache_has_a_limit)
 }
 END_TEST
 
+START_TEST(test_module_cache_forgets_what_is_unmapped)
+{
+    syscalls_ns::module_cache cache;
+    cache.add(100, { "a", 0x10000, 0x5000 });
+    cache.add(100, { "b", 0x20000, 0x1000 });
+    cache.add(200, { "a", 0x10000, 0x5000 });
+    const size_t one = cache.held() / 3;
+
+    cache.forget_at(100, 0x15000);      // the first address past it
+    ck_assert(cache.held() == 3 * one);
+    cache.forget_at(100, 0x12345);
+    ck_assert(!cache.find(100, 0x10000) && cache.find(100, 0x20000) && cache.find(200, 0x10000));
+    ck_assert(cache.held() == 2 * one);
+    cache.forget_at({}, 0x10000);
+    ck_assert(!cache.find(200, 0x10000) && cache.held() == one);
+}
+END_TEST
+
+START_TEST(test_unmaps_in_progress)
+{
+    using namespace syscalls_ns;
+    unmaps_in_progress unmaps;
+    ck_assert(unmaps.may_keep(unmaps.begun(), { 100, 0x10000, 0x15000 }));
+
+    // One thread unmaps, another looks up what is there
+    const auto before = unmaps.begun();
+    unmaps.begin(1, { 100, 0x12000, 0x12001 });
+    ck_assert(!unmaps.may_keep(before, { 100, 0x90000, 0x91000 }));     // begun during the lookup
+    ck_assert(!unmaps.may_keep(unmaps.begun(), { 100, 0x10000, 0x15000 }));
+    ck_assert(unmaps.may_keep(unmaps.begun(), { 200, 0x10000, 0x15000 }));
+    ck_assert(unmaps.may_keep(unmaps.begun(), { 100, 0x12001, 0x15000 }));
+    ck_assert(unmaps.may_keep(unmaps.begun(), { 100, 0x10000, 0x12000 }));
+
+    ck_assert(unmaps.end(2).empty());
+    ck_assert(unmaps.end(1).size() == 1);
+    ck_assert(unmaps.may_keep(unmaps.begun(), { 100, 0x10000, 0x15000 }));
+    ck_assert(!unmaps.may_keep(before, { 100, 0x10000, 0x15000 }));
+
+    // With more threads than are kept nothing is remembered: that hides nothing
+    for (uint32_t tid = 0; tid < unmaps_in_progress::MAX; tid++)
+        unmaps.begin(tid, { 1, 0, 1 });
+    ck_assert(unmaps.may_keep(unmaps.begun(), { 100, 0x10000, 0x15000 }));
+    unmaps.begin(unmaps_in_progress::MAX, { 1, 0, 1 });
+    ck_assert(!unmaps.may_keep(unmaps.begun(), { 100, 0x10000, 0x15000 }));
+}
+END_TEST
+
+START_TEST(test_linux_unmapping_calls)
+{
+    using namespace syscalls_ns;
+    using range = std::pair<addr_t, addr_t>;
+    const range everything{ 0, ~0ULL };
+    const auto of = [](uint64_t nr, bool ia32, std::vector<uint64_t> args)
+    {
+        return unmapped_by(find_linux_call(nr, ia32).sc, args);
+    };
+
+    ck_assert(of(11, false, { 0x1000, 0x2000 }) == range(0x1000, 0x3000));
+    ck_assert(of(11, false, { 0x1000, ~0ULL }) == range(0x1000, ~0ULL));
+    ck_assert(of(91, true, { 0x1000, 0x2000 }) == range(0x1000, 0x3000));
+    // mmap: MAP_PRIVATE | MAP_FIXED, and a hint alone
+    ck_assert(of(9, false, { 0x1000, 0x2000, 7, 0x12, 3, 0 }) == range(0x1000, 0x3000));
+    ck_assert(of(192, true, { 0x1000, 0x2000, 7, 0x12, 3, 0 }) == range(0x1000, 0x3000));
+    ck_assert(!of(9, false, { 0x1000, 0x2000, 7, 0x02, 3, 0 }));
+    ck_assert(of(90, true, { 0x5000 }) == everything);
+    // mremap: moved away, and to a place of its choice
+    ck_assert(of(25, false, { 0x1000, 0x2000, 0x4000, 1 }) == range(0x1000, 0x3000));
+    ck_assert(of(25, false, { 0x1000, 0x2000, 0x4000, 3 }) == everything);
+    // The heap's end, asked for and set
+    ck_assert(!of(12, false, { 0 }));
+    ck_assert(of(12, false, { 0x555500000000 })->first == 0x555500000000);
+    ck_assert(of(12, false, { 0x555500000000 })->second < 0x7f0000000000);
+    // System V shared memory, the ways a 64-bit and a 32-bit program have
+    ck_assert(!of(30, false, { 1, 0x1000, 0 }));
+    ck_assert(of(30, false, { 1, 0x1000, 040000 }) == everything);
+    ck_assert(of(67, false, {}) == everything && of(398, true, {}) == everything);
+    ck_assert(of(117, true, { 22, 0, 0, 0, 0x1000, 0 }) == everything && !of(117, true, { 1, 0, 0, 0, 0, 0 }));
+    ck_assert(of(59, false, { 0x5000, 0, 0 }) == everything && of(linux_x32::SYSCALL_BIT | 545, false, { 3, 0x5000, 0, 0, 0 }) == everything);
+    ck_assert(!of(0, false, { 3, 0x5000, 1 }) && !of(999, false, { 1, 2, 3, 4, 5, 6 }));
+}
+END_TEST
+
 Suite* module_cache_suite(void)
 {
     Suite* s = suite_create("The modules a Windows syscall was made from");
     TCase* tc = tcase_create("Core");
     tcase_add_test(tc, test_module_cache);
     tcase_add_test(tc, test_module_cache_has_a_limit);
+    tcase_add_test(tc, test_module_cache_forgets_what_is_unmapped);
+    tcase_add_test(tc, test_unmaps_in_progress);
+    tcase_add_test(tc, test_linux_unmapping_calls);
     suite_add_tcase(s, tc);
     return s;
 }

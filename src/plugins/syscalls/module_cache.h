@@ -60,6 +60,29 @@ public:
         bytes += more;
     }
 
+    // The module at `addr`, in one process or in all: it has been unmapped
+    void forget_at(std::optional<vmi_pid_t> pid, addr_t addr)
+    {
+        for (auto& [owner, process] : processes)
+        {
+            if (pid && *pid != owner)
+                continue;
+            auto& modules = process.modules;
+            for (size_t i = 0; i < modules.size();)
+            {
+                if (addr < modules[i].base || addr >= modules[i].base + modules[i].size)
+                {
+                    ++i;
+                    continue;
+                }
+                const size_t less = sizeof(modules[i]) + modules[i].name.size();
+                process.bytes -= less;
+                bytes -= less;
+                modules.erase(modules.begin() + i);
+            }
+        }
+    }
+
     void forget(vmi_pid_t pid)
     {
         if (auto process = processes.find(pid); process != processes.end())

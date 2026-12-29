@@ -108,6 +108,7 @@
 
 #include "private.h"
 #include "private_2.h"
+#include "in_progress.h"
 #include "traced_calls.h"
 
 namespace syscalls_ns
@@ -139,6 +140,7 @@ public:
         addr_t caller = 0;
         std::optional<std::string> module;
         int bitness = 0;
+        addr_t mm = 0;      // the mm_struct of the process
     };
     // The files mapped in an address space, by process and mm_struct: an exec replaces the
     // mm_struct, not the pid. Ordinary programs make syscalls from a few files each, but one can
@@ -154,6 +156,8 @@ public:
     std::mutex mappings_mtx;
     std::map<std::pair<vmi_pid_t, addr_t>, std::vector<mapping>> mappings;
     size_t mappings_bytes = 0;
+    syscalls_ns::unmaps_in_progress unmaps;     // by mm_struct
+    void follow_unmap(drakvuf_trap_info_t* info, const syscalls_ns::linux_call& call, const std::vector<uint64_t>& arguments, addr_t mm);
     addr_t task_mm = 0;             // task_struct.mm
     addr_t mm_vdso = 0;             // mm_struct.context.vdso
     addr_t mm_vdso_image = 0;       // mm_struct.context.vdso_image

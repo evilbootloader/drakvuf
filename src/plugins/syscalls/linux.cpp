@@ -328,14 +328,16 @@ bool linux_syscalls::setup_origin(drakvuf_t drakvuf)
 /*
  * The file mapped at `addr`: its path, or "" for memory no file backs; nothing when it could not
  * be looked up -- the VMA list, which only kernels before 6.1 have (drakvuf_linux_find_vma), or
- * the file's path. A file is cached by its VMA's range; memory no file backs is not, since it is
- * unmapped and mapped again, and a file may be mapped where it was.
+ * the file's path. A file is cached by its VMA's range, until a call unmaps any of it
+ * (follow_unmap); memory no file backs is not, since a file may be mapped where it was.
  */
 std::optional<std::string> linux_syscalls::resolve_module(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t mm, addr_t addr)
 {
     const auto key = std::make_pair(info->proc_data.pid, mm);
+    uint64_t unmaps_begun = 0;
     {
         std::lock_guard<std::mutex> lock(this->mappings_mtx);
+        unmaps_begun = this->unmaps.begun();
         if (auto it = this->mappings.find(key); it != this->mappings.end())
         {
             for (const auto& m : it->second)
@@ -363,6 +365,8 @@ std::optional<std::string> linux_syscalls::resolve_module(drakvuf_t drakvuf, dra
     if (drakvuf_linux_find_vma(drakvuf, task, addr, &start, &end))
     {
         std::lock_guard<std::mutex> lock(this->mappings_mtx);
+        if (!this->unmaps.may_keep(unmaps_begun, { mm, start, end }))
+            return name;
         const size_t bytes = sizeof(mapping) + name.size();
         if (this->mappings_bytes + bytes > MAX_MAPPINGS_BYTES || this->mappings[key].size() >= MAX_MAPPINGS_PER_MM)
         {
@@ -373,6 +377,30 @@ std::optional<std::string> linux_syscalls::resolve_module(drakvuf_t drakvuf, dra
         this->mappings_bytes += bytes;
     }
     return name;
+}
+
+// Code that a program puts where a file was mapped is not said to be the file's: what a call unmaps
+// is looked up again. For every process that has the memory (CLONE_VM), as any of them can do it.
+void linux_syscalls::follow_unmap(drakvuf_trap_info_t* info, const linux_call& call, const std::vector<uint64_t>& arguments, addr_t mm)
+{
+    const auto gone = mm ? unmapped_by(call.sc, arguments) : std::nullopt;
+    if (!gone)
+        return;
+
+    std::lock_guard<std::mutex> lock(this->mappings_mtx);
+    for (auto& [key, files] : this->mappings)
+    {
+        if (key.second != mm)
+            continue;
+        files.erase(std::remove_if(files.begin(), files.end(), [&](const mapping& m)
+        {
+            const bool overlaps = m.start < gone->second && gone->first < m.end;
+            if (overlaps)
+                this->mappings_bytes -= sizeof(mapping) + m.name.size();
+            return overlaps;
+        }), files.end());
+    }
+    this->unmaps.begin(info->proc_data.tid, { mm, gone->first, gone->second });
 }
 
 /*
@@ -406,6 +434,7 @@ linux_syscalls::syscall_origin linux_syscalls::get_origin(drakvuf_t drakvuf, dra
             VMI_SUCCESS != vmi_read_addr_va(vmi, vdso_image + this->vdso_image_size, 0, &vdso_size))
             vdso_size = 0;
     }
+    origin.mm = mm;
 
     if (vdso && origin.caller >= vdso && origin.caller < vdso + vdso_size)
         origin.module = "[vdso]";
@@ -671,10 +700,11 @@ void linux_syscalls::registers_written(drakvuf_t drakvuf, drakvuf_trap_info_t* i
     const auto call = find_linux_call(static_cast<uint32_t>(now.number), false);
     if (this->filter.empty() || this->filter.count(call.name()))
     {
-        this->print_syscall(drakvuf, &tracee_info, call,
-            this->build_arguments_buffer(drakvuf, &tracee_info, tracee->pt_regs, call.sc, call.type),
-            this->get_origin(drakvuf, &tracee_info, tracee->pt_regs, call.type),
+        const auto arguments = this->build_arguments_buffer(drakvuf, &tracee_info, tracee->pt_regs, call.sc, call.type);
+        const auto origin = this->get_origin(drakvuf, &tracee_info, tracee->pt_regs, call.type);
+        this->print_syscall(drakvuf, &tracee_info, call, arguments, origin,
             find_linux_call(static_cast<uint32_t>(before->number), false).name());
+        this->follow_unmap(&tracee_info, call, arguments, origin.mm);
 
         // In place of the call that was printed first, which returns to the same place
         const pending_syscall pending
@@ -738,6 +768,12 @@ event_response_t linux_syscalls::linux_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
         return VMI_EVENT_RESPONSE_NONE;
     }
 
+    {
+        // The call this thread made before is done
+        std::lock_guard<std::mutex> lock(this->mappings_mtx);
+        this->unmaps.end(info->proc_data.tid);
+    }
+
     auto params = libhook::GetTrapParams<linux_syscall_data>(info);
     linux_call call;
     if (params->sc)
@@ -756,7 +792,9 @@ event_response_t linux_syscalls::linux_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
     }
 
     auto arguments = build_arguments_buffer(drakvuf, info, pt_regs_addr, call.sc, call.type);
-    this->print_syscall(drakvuf, info, call, arguments, this->get_origin(drakvuf, info, pt_regs_addr, call.type));
+    const auto origin = this->get_origin(drakvuf, info, pt_regs_addr, call.type);
+    this->print_syscall(drakvuf, info, call, arguments, origin);
+    this->follow_unmap(info, call, arguments, origin.mm);
 
     if (this->disable_sysret || this->is_stopping())
         return VMI_EVENT_RESPONSE_NONE;

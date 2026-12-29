@@ -1,7 +1,10 @@
 #ifndef SYSCALLS_LINUX_CALL_H
 #define SYSCALLS_LINUX_CALL_H
 
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "linux.h"
 #include "plugins/helpers/linux_x32_syscall.h"
@@ -57,6 +60,55 @@ static inline linux_call find_linux_call(uint64_t nr, bool ia32)
         call.unknown = unknown_linux_call(nr);
     }
     return call;
+}
+
+/*
+ * The memory, from the first address to before the second, whose mappings a call takes away or puts
+ * others in the place of; nothing for a call that does not. All of it where the call does not say
+ * how much, which only costs looking the files up again.
+ */
+static inline std::optional<std::pair<addr_t, addr_t>> unmapped_by(const syscall_t* sc, const std::vector<uint64_t>& args)
+{
+    constexpr uint64_t map_fixed = 0x10, mremap_fixed = 2, shm_remap = 040000;
+    constexpr uint32_t ipc_shmat = 21, ipc_shmdt = 22;
+    constexpr std::pair<addr_t, addr_t> everything{ 0, ~0ULL };
+    const auto from = [](addr_t start, uint64_t size)
+    {
+        return std::pair<addr_t, addr_t>(start, start + size < start ? ~0ULL : start + size);
+    };
+
+    if (sc == &linuxsc::munmap && args.size() > 1)
+        return from(args[0], args[1]);
+    if ((sc == &linuxsc::mmap || sc == &linuxsc::ia32_mmap2) && args.size() > 3)
+    {
+        if (args[3] & map_fixed)
+            return from(args[0], args[1]);
+        return {};
+    }
+    // The end of the heap. What lies above the new one goes, up to the old one, which the call does
+    // not say: far more than a heap has, and less than there is between it and the libraries
+    if (sc == &linuxsc::brk && !args.empty() && args[0])
+        return from(args[0], 1ULL << 40);
+    if (sc == &linuxsc::mremap && args.size() > 3)
+        return args[3] & mremap_fixed ? everything : from(args[0], args[1]);
+    if (sc == &linuxsc::shmat && args.size() > 2)
+    {
+        if (args[2] & shm_remap)
+            return everything;
+        return {};
+    }
+    if (sc == &linuxsc::ia32_ipc && !args.empty())
+    {
+        const uint32_t what = args[0] & 0xffff;
+        if (what == ipc_shmat || what == ipc_shmdt)
+            return everything;
+        return {};
+    }
+    // ia32_mmap has its arguments in memory. An exec's program has another mm_struct, and the next
+    // one may be where the last one was.
+    if (sc == &linuxsc::shmdt || sc == &linuxsc::ia32_mmap || sc == &linuxsc::execve || sc == &linuxsc::execveat)
+        return everything;
+    return {};
 }
 
 } // namespace syscalls_ns

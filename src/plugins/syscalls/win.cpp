@@ -195,6 +195,49 @@ std::string win_syscalls::object_name(drakvuf_t drakvuf, drakvuf_trap_info_t* in
 
 static addr_t syscall_return_address(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
+// The thread makes a call from user mode: the one it made before is done
+void win_syscalls::next_call(drakvuf_trap_info_t* info)
+{
+    std::lock_guard<std::mutex> lock(this->procs_mtx);
+    // Another thread may have had it read again while its process was not known
+    for (const auto& range : this->unmaps.end(info->proc_data.tid))
+        if (range.space == ANY_PROCESS)
+            this->procs.forget_at({}, range.start);
+}
+
+// The caller's own process (-1) and thread (-2), as a 64-bit and as a 32-bit caller has them
+static bool is_pseudo_handle(addr_t handle)
+{
+    return handle == ~0ULL || handle == ~1ULL || handle == 0xffffffffULL || handle == 0xfffffffeULL;
+}
+
+/*
+ * What a call unmaps is looked up again: a program can put code of its own where a DLL was, and its
+ * calls were said to come from the DLL. The kernel takes any address in the view. `target` is the
+ * process of the call's handle; where that could not be read, it is whichever has a module there.
+ */
+void win_syscalls::follow_unmap(drakvuf_trap_info_t* info, const syscall_t* sc, const std::vector<uint64_t>& args, privilege_mode_t mode,
+    std::optional<vmi_pid_t> target)
+{
+    if ((sc != &NtUnmapViewOfSection && sc != &NtUnmapViewOfSectionEx) || args.size() < 2)
+        return;
+
+    const addr_t address = args[1];
+    if (is_pseudo_handle(args[0]))
+        target = info->attached_proc_data.pid;
+
+    std::lock_guard<std::mutex> lock(this->procs_mtx);
+    this->procs.forget_at(target, address);
+    // A driver's call is none of the thread's own, whose next one says when this is done
+    if (mode != USER_MODE)
+        return;
+    // Not in every process meanwhile: a call that the kernel refuses would have all of them looked up
+    const auto pid = static_cast<addr_t>(target.value_or(info->attached_proc_data.pid));
+    this->unmaps.begin(info->proc_data.tid, { pid, address, address + 1 });
+    if (!target)
+        this->unmaps.begin(info->proc_data.tid, { ANY_PROCESS, address, address + 1 });
+}
+
 // The return of a call that named an object, on several vCPU threads at once
 void win_syscalls::named_call_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const named_call& call)
 {
@@ -352,9 +395,11 @@ static std::optional<syscalls_module> resolve_module(drakvuf_t drakvuf, addr_t a
 {
     // The cache is shared by all vCPU threads. It isn't locked while resolving,
     // the drakvuf functions take the VMI lock and enum_modules_cb takes procs_mtx.
+    uint64_t unmaps_begun = 0;
     auto lookup = [&]() -> std::optional<syscalls_module>
     {
         std::lock_guard<std::mutex> lock(s->procs_mtx);
+        unmaps_begun = s->unmaps.begun();
         return s->procs.find(pid, addr);
     };
     if (auto cached = lookup())
@@ -413,7 +458,8 @@ static std::optional<syscalls_module> resolve_module(drakvuf_t drakvuf, addr_t a
                 else if (known->second != module.base)
                     module.copy = module.base;
             }
-            s->procs.add(pid, module);
+            if (s->unmaps.may_keep(unmaps_begun, { static_cast<addr_t>(pid), module.base, module.base + module.size }))
+                s->procs.add(pid, module);
             return module;
         }
     }
@@ -677,6 +723,8 @@ static win_syscalls::syscall_origin get_syscall_origin(drakvuf_t drakvuf, drakvu
     {
         PRINT_DEBUG("[SYSCALLS] Failed to get previous mode\n");
     }
+    if (mode == USER_MODE)
+        s->next_call(info);
 
     // The routine the breakpoint is on: folded ones have one for each of their entries, and
     // all are hit
@@ -721,7 +769,8 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 
     auto args = extract_args(drakvuf, info, s->register_size, num_args);
     auto origin = get_syscall_origin(drakvuf, info, s, w->num, !strcmp(w->type, "nt"));
-    s->print_syscall(drakvuf, info, w->num, w->type, sc, args, origin);
+    const auto target = s->print_syscall(drakvuf, info, w->num, w->type, sc, args, origin);
+    s->follow_unmap(info, sc, args, origin.mode, target);
     s->follow_named_call(drakvuf, info, w->num, w->type, sc, args, origin);
 
     if (s->disable_sysret || s->is_stopping())
@@ -870,6 +919,8 @@ event_response_t win_syscalls::dispatcher_cb(drakvuf_t drakvuf, drakvuf_trap_inf
     if (!drakvuf_get_current_thread_previous_mode(drakvuf, info, &mode))
         PRINT_DEBUG("[SYSCALLS] Failed to get previous mode\n");
     const addr_t caller = dispatcher_caller(drakvuf, info, this, mode);
+    if (mode == USER_MODE)
+        this->next_call(info);
 
     if (!folded.empty())
         target = pick_folded(drakvuf, info, this, folded, mode, caller);
@@ -885,7 +936,8 @@ event_response_t win_syscalls::dispatcher_cb(drakvuf_t drakvuf, drakvuf_trap_inf
     trap.name = target.name;
     drakvuf_trap_info_t named_info = *info;
     named_info.trap = &trap;
-    this->print_syscall(drakvuf, &named_info, target.num, type, target.sc, args, origin);
+    const auto handle_of = this->print_syscall(drakvuf, &named_info, target.num, type, target.sc, args, origin);
+    this->follow_unmap(info, target.sc, args, mode, handle_of);
     this->follow_named_call(drakvuf, info, target.num, type, target.sc, args, origin);
 
     if (this->disable_sysret || this->is_stopping())
@@ -1370,12 +1422,6 @@ const target_handle target_handles[] =
     { "NtSetInformationProcess", "ProcessHandle", false },
 };
 
-// The caller's own process (-1) and thread (-2), as a 64-bit and as a 32-bit caller has them
-bool is_pseudo_handle(addr_t handle)
-{
-    return handle == ~0ULL || handle == ~1ULL || handle == 0xffffffffULL || handle == 0xfffffffeULL;
-}
-
 // Whether the page at `address` of the address space `dtb` may be executed; nothing for one that
 // is not there (not committed yet, or paged out). The entry that maps it says so, at whatever size.
 std::optional<bool> executable_at(drakvuf_t drakvuf, addr_t dtb, addr_t address)
@@ -1442,7 +1488,7 @@ bool in_handle_table(drakvuf_t drakvuf, addr_t process, addr_t object_table, add
 
 } // namespace
 
-void win_syscalls::add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscall_t* sc,
+std::optional<vmi_pid_t> win_syscalls::add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscall_t* sc,
     const std::vector<uint64_t>& args, std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>>& out)
 {
     const target_handle* wanted = nullptr;
@@ -1455,7 +1501,7 @@ void win_syscalls::add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
         }
     }
     if (!wanted)
-        return;
+        return {};
 
     for (size_t i = 0; i < args.size(); ++i)
     {
@@ -1464,11 +1510,11 @@ void win_syscalls::add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
 
         const addr_t handle = args[i];
         if (!handle || is_pseudo_handle(handle))
-            return;
+            return {};
         // A guest whose structures are not known has no field, as a record of an older engine has
         // none: `null` is a handle that was looked up, and its reader takes it for the last word
         if (!this->object_body || !this->handle_table_known || (wanted->thread && !this->thread_cid_known))
-            return;
+            return {};
 
         // The object's body, and whether it is what the service takes: the dispatcher header a
         // process and a thread begin with says which, on every Windows. A handle of another kind
@@ -1529,11 +1575,14 @@ void win_syscalls::add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
         }
         if (wanted->thread)
             out.emplace_back("TargetTID", found ? number(fmt::Nval(tid)) : number());
-        return;
+        if (!found)
+            return {};
+        return static_cast<vmi_pid_t>(pid);
     }
+    return {};
 }
 
-void win_syscalls::print_syscall(
+std::optional<vmi_pid_t> win_syscalls::print_syscall(
     drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     int nr, const char* module, const syscall_t* sc,
     std::vector<uint64_t> args, const syscall_origin& origin, const std::string& object_name
@@ -1543,11 +1592,12 @@ void win_syscalls::print_syscall(
     std::vector<std::pair<char const*, fmt::Aarg>> fmt_args;
     // Whose the call's handle is (add_handle_target): numbers or null, which fmt::Aarg has no way to say
     std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>> target;
+    std::optional<vmi_pid_t> target_pid;
 
     if (sc)
     {
         if (origin.mode == USER_MODE)
-            this->add_handle_target(drakvuf, info, sc, args, target);
+            target_pid = this->add_handle_target(drakvuf, info, sc, args, target);
         for (size_t i = 0; i < args.size(); ++i)
         {
             uint64_t val = transform_value(drakvuf, info, sc->args[i], args[i]);
@@ -1633,6 +1683,7 @@ void win_syscalls::print_syscall(
         std::move(target),
         std::move(fmt_args)
     );
+    return target_pid;
 }
 
 win_syscalls::~win_syscalls()
