@@ -442,8 +442,16 @@ bool rootkitmon::enumerate_cores(vmi_instance_t vmi)
     return true;
 }
 
+static sha256_checksum_t hash_sections(vmi_instance_t vmi, const std::vector<std::pair<addr_t, size_t>>& sections)
+{
+    sha256_checksum_t driver_hash{ 0 };
+    for (const auto& [virt_addr, virt_size] : sections)
+        driver_hash = merge(driver_hash, calc_checksum(vmi, virt_addr, virt_size));
+    return driver_hash;
+}
+
 /**
- * This callback is executed on every discovered driver.
+ * This callback is executed on every discovered driver at the start.
  * It is used to calculate checksums of driver sections.
  * @driver - LDR_DATA_TABLE_ENTRY pointer.
 */
@@ -466,16 +474,10 @@ static bool driver_visitor(drakvuf_t drakvuf, const module_info_t* module_info, 
         return true;
     }
 
-    sha256_checksum_t driver_hash{ 0 };
-
     // Checksum every section and save it into `driver_sections_checksums`
-    for (const auto& [virt_addr, virt_size] : get_pe_sections(header, module_info->base_addr))
-    {
-        auto aligned_size = align_by_page(virt_size);
-        auto section_hash = calc_checksum(vmi, virt_addr, aligned_size);
-        driver_hash       = merge(driver_hash, section_hash);
-    }
-    plugin->driver_sections_checksums[module_info->base_addr] = { std::move(driver_hash), (const char*)module_info->full_name->contents };
+    auto sections = get_pe_sections(header, module_info->base_addr);
+    auto driver_hash = hash_sections(vmi, sections);
+    plugin->driver_sections_checksums[module_info->base_addr] = { driver_hash, (const char*)module_info->full_name->contents, std::move(sections) };
     return true;
 }
 
@@ -498,22 +500,23 @@ static std::string get_driver_name_by_addr(drakvuf_t drakvuf, addr_t addr)
 
 void rootkitmon::check_driver_integrity(drakvuf_t drakvuf)
 {
-    auto past_drivers_checksums = std::move(this->driver_sections_checksums);
-    this->driver_sections_checksums.clear();
-    // Collect new checksums
-    drakvuf_enumerate_drivers(drakvuf, driver_visitor, static_cast<void*>(this));
-    // Compare
-    for (const auto& [driver, data] : this->driver_sections_checksums)
+    std::set<driver_t> listed;
+    drakvuf_enumerate_drivers(drakvuf, [](drakvuf_t, const module_info_t* module_info, bool*, bool*, void* ctx)
     {
-        const auto& [checksum, name] = data;
-        // Find driver object
-        if (past_drivers_checksums.find(driver) == past_drivers_checksums.end())
+        static_cast<std::set<driver_t>*>(ctx)->insert(module_info->base_addr);
+        return true;
+    }, &listed);
+
+    vmi_lock_guard vmi(drakvuf);
+    for (const auto& [driver, code] : this->driver_sections_checksums)
+    {
+        // One that was unloaded
+        if (!listed.count(driver))
             continue;
 
-        const auto& [p_checksum, p_name] = past_drivers_checksums[driver];
-        if (checksum != p_checksum)
+        if (hash_sections(vmi, code.sections) != code.checksum)
         {
-            report(drakvuf, this->format, "DriverCRC", "Modified", nullptr, nullptr, nullptr, name.c_str());
+            report(drakvuf, this->format, "DriverCRC", "Modified", nullptr, nullptr, nullptr, code.name.c_str());
         }
     }
 }

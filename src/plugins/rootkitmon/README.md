@@ -15,6 +15,10 @@ List of things rootkitmon monitors:
 * `g_CiEnabled` and `g_CiCallbacks`
 * `ObjectCallbacks` and `ObjectType` callbacks
 
+A driver's code is compared where the driver had it at the start of the trace, and
+as much of it as there was then: at the end its header can say anything. A driver
+that was loaded during the trace has nothing to be compared with.
+
 The lists it follows are the guest's own, and a driver can make one that has no
 end. A driver has at most 4096 devices here and all volumes together 65536 filter
 callbacks; past that, or where a link leads out of memory, the beginning is

@@ -174,7 +174,7 @@ public:
     bool do_flt_checks;
     // map of volumes and their callbacks
     std::unordered_map<uint64_t, rootkitmon_ns::callback_ctl_t> flt_callbacks;
-    std::unordered_map<rootkitmon_ns::driver_t, std::pair<rootkitmon_ns::sha256_checksum_t, std::string>> driver_sections_checksums;
+    std::unordered_map<rootkitmon_ns::driver_t, rootkitmon_ns::driver_code_t> driver_sections_checksums;
     std::unordered_map<rootkitmon_ns::driver_t, rootkitmon_ns::sha256_checksum_t> driver_object_checksums;
     // _DRIVER_OBJECT -> _DEVICE_OBJECT -> [_DEVICE_OBJECT, ...]
     std::unordered_map<rootkitmon_ns::driver_t, rootkitmon_ns::device_stack_t> driver_stacks;

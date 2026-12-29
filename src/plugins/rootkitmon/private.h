@@ -271,6 +271,15 @@ struct dos_header_t
 };
 static_assert(64 == sizeof(dos_header_t), "Dos header size mismatch");
 
+// What is compared of a driver. Where its code is and how much is taken from its header at the
+// start of the trace: at the end a header can say anything, 4 GiB for a section included.
+struct driver_code_t
+{
+    sha256_checksum_t checksum;
+    std::string name;
+    std::vector<std::pair<addr_t, size_t>> sections;
+};
+
 struct checksum_data_t
 {
     addr_t virtual_address;
