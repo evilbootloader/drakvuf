@@ -402,7 +402,7 @@ bool make_trap(vmi_instance_t vmi, drakvuf_t drakvuf, addr_t process_dtb, hook_t
 
     // An export that is data, such as msvcrt's _pgmptr, is never called. Its breakpoint
     // would only copy the page again on every write to it, with the VM paused.
-    if (vmi_get_page_mode(vmi, 0) == VMI_PM_IA32E)
+    if (drakvuf_get_page_mode(drakvuf) == VMI_PM_IA32E)
     {
         const auto& entries = page.x86_ia32e;
         addr_t levels = entries.pml4e_value | entries.pdpte_value | entries.pgd_value | entries.pte_value;
