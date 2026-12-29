@@ -194,6 +194,22 @@ bool get_func_addr(
 
 
 /**
+ * The function's page is the DLL's, and so in every process that maps it: a
+ * call of another process is not what the hook was asked for.
+ */
+static
+event_response_t running_hook_cb(
+    drakvuf_t drakvuf,
+    drakvuf_trap_info_t* info)
+{
+    auto rh_data = static_cast<const rh_data_t*>(info->trap->data);
+    if (get_proc_data(drakvuf, info).base_addr != rh_data->target_process)
+        return VMI_EVENT_RESPONSE_NONE;
+    return rh_data->cb(drakvuf, info);
+}
+
+
+/**
  * This is the main logic behind `drakvuf_request_userhook_on_running_process`.
  * At this point the vcpu is in the context of target process, allowing us to
  * request page faults. Function arguments are passed in trap->data (rh_data_t).
@@ -303,7 +319,7 @@ event_response_t hook_process_cb(
     auto trap_rh_data = new rh_data_t(*rh_data);
     trap->type = BREAKPOINT;
     trap->name = trap_rh_data->func_name.c_str();
-    trap->cb = rh_data->cb;
+    trap->cb = running_hook_cb;
     trap->data = trap_rh_data;
     trap->breakpoint.lookup_type = LOOKUP_NONE;
     trap->breakpoint.addr_type = ADDR_PA;
