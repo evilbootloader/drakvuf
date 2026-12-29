@@ -184,7 +184,7 @@ public:
     event_response_t restore_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* Calls that are followed to their return */
-    // Ordinary programs have some thousand in a trace, one at a time. More at once are calls that do not return.
+    // An ordinary trace has 1100 to 1700, and a thread one at a time. More at once are calls that do not return.
     static constexpr size_t MAX_FOLLOWED_CALLS = 1024;
     static constexpr size_t MAX_FOLLOWED_BYTES = 64ULL << 20;   // of the values they write
     struct followed_call_t : public PluginResult
@@ -208,13 +208,14 @@ public:
     void print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& key, const registry_value_t& value, bool with_data, rare_t rare = {});
     event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* value_name, char const* data, const rare_t& rare = {});
     event_response_t log_reg_key(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle);
-    event_response_t log_reg_key_move(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* new_name, char const* file_name, char const* unread = nullptr);
+    event_response_t log_reg_key_move(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::optional<std::string>& key, char const* new_name, char const* file_name, char const* unread = nullptr);
     event_response_t log_reg_key_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr);
     event_response_t log_reg_value_change(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr, const std::optional<data_argument_t>& data);
     event_response_t log_reg_objattr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr, uint32_t reg_opts);
     event_response_t log_reg_key_value_entries(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_entries_addr, uint32_t value_entries_count);
 
     /* Registry info parsing */
+    std::optional<std::string> get_key_path(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle);
     std::optional<std::string> get_value_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t value_name_addr);
     bool get_key_path_from_attr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr, char** key_path);
     // False if the data can't be read. `after_nul`: what a string has behind its first NUL.
