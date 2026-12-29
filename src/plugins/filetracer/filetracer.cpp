@@ -115,5 +115,5 @@ filetracer::filetracer(drakvuf_t drakvuf, const filetracer_config* config, outpu
     if (os == VMI_OS_WINDOWS)
         this->wf = std::make_unique<win_filetracer>(drakvuf, config, output);
     else
-        this->lf = std::make_unique<linux_filetracer>(drakvuf, output);
+        this->lf = std::make_unique<linux_filetracer>(drakvuf, config->disable_sysret, output);
 }

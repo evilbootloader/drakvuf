@@ -106,6 +106,7 @@
 #define FILETRACER_LINUX_H
 
 #include "plugins/plugins_ex.h"
+#include "plugins/helpers/return_tracker.h"
 #include "private.h"
 
 using namespace filetracer_ns;
@@ -158,7 +159,32 @@ public:
     event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t compat_syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     // What both do with a file syscall: `nr` an x86-64 number, `args` in its order
-    void handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6]);
+    void trace_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], addr_t pt_regs_addr);
+    // Prints its record. False when a name it was given could not be read
+    bool handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], bool returned);
+
+    // A call that is looked at again where it returns: a name that was not in
+    // memory at its entry is there once the kernel has read it
+    struct pending_call
+    {
+        uint64_t nr;
+        const char* syscall_name;
+        std::array<uint64_t, 6> args;
+        addr_t result_va;           // 0: in rax
+        // Of the entry, for the record
+        const char* method;
+        uint64_t event_uid;
+        gint64 timestamp;
+
+        size_t heap_bytes() const
+        {
+            return 0;
+        }
+    };
+    // By a breakpoint shared with sysret, so none without it (--disable-sysret)
+    std::unique_ptr<return_tracker<pending_call>> returns;
+    void syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_call& call);
+    void print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const char* syscall_name);
 
     // Legacy file operations callbacks
     event_response_t open_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -214,7 +240,7 @@ public:
 
     void hook_compat_syscalls();
 
-    linux_filetracer(drakvuf_t drakvuf, output_format_t output);
+    linux_filetracer(drakvuf_t drakvuf, bool disable_sysret, output_format_t output);
     linux_filetracer(const linux_filetracer&) = delete;
     linux_filetracer& operator=(const linux_filetracer&) = delete;
 };

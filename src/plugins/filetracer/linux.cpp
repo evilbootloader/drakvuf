@@ -104,6 +104,10 @@
 
 #include <libvmi/libvmi.h>
 #include <fcntl.h>
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstring>
 #include <map>
 #include <string>
 #include <glib.h>
@@ -1242,6 +1246,9 @@ bool linux_filetracer::read_pt_regs_arg(drakvuf_t drakvuf, addr_t pt_regs_addr, 
     return VMI_SUCCESS == vmi_read_addr_va(vmi, pt_regs_addr + this->regs[arg_offsets[arg_index]], 0, value);
 }
 
+// A name as the kernel copies one, up to PATH_MAX. Nothing when it could not be
+// read to its end: what lies before a page that is not in memory is the name of
+// another file.
 char* linux_filetracer::read_user_string(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr)
 {
     if (!user_addr)
@@ -1250,10 +1257,26 @@ char* linux_filetracer::read_user_string(drakvuf_t drakvuf, drakvuf_trap_info_t*
     vmi_reader_guard vmi(drakvuf);
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
-        .dtb = info->regs->cr3,
-        .addr = user_addr);
+        .dtb = info->regs->cr3);
 
-    return vmi_read_str(vmi, &ctx);
+    std::string name;
+    char page[VMI_PS_4KB];
+    while (name.size() < PATH_MAX)
+    {
+        ctx.addr = user_addr + name.size();
+        const size_t size = std::min<size_t>(VMI_PS_4KB - (ctx.addr & (VMI_PS_4KB - 1)), PATH_MAX - name.size());
+        size_t got = 0;
+        vmi_read(vmi, &ctx, size, page, &got);
+        if (const char* end = static_cast<const char*>(memchr(page, 0, got)))
+        {
+            name.append(page, end - page);
+            break;
+        }
+        if (got < size)
+            return nullptr;
+        name.append(page, got);
+    }
+    return g_strdup(name.c_str());
 }
 
 bool linux_filetracer::read_user_memory(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr, void* out, size_t size)
@@ -1416,7 +1439,7 @@ event_response_t linux_filetracer::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_in
             read_pt_regs_arg(drakvuf, pt_regs_addr, i, &args[i]);
     }
 
-    handle_syscall(drakvuf, info, nr, get_syscall_name(nr), args);
+    trace_syscall(drakvuf, info, nr, get_syscall_name(nr), args, pt_regs_addr);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
@@ -1450,13 +1473,75 @@ event_response_t linux_filetracer::compat_syscall_cb(drakvuf_t drakvuf, drakvuf_
         return VMI_EVENT_RESPONSE_NONE;
     linux_compat::to_x64_args(nr, args);
 
-    handle_syscall(drakvuf, info, translation->x64, translation->name, args);
+    trace_syscall(drakvuf, info, translation->x64, translation->name, args, pt_regs_addr);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
-void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6])
+void linux_filetracer::trace_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], addr_t pt_regs_addr)
+{
+    if (handle_syscall(drakvuf, info, nr, syscall_name, args, false))
+        return;
+
+    if (this->returns && !this->is_stopping())
+    {
+        pending_call call{ nr, syscall_name, {}, 0, info->trap->name, info->event_uid, info->timestamp };
+        std::copy(args, args + 6, call.args.begin());
+        // These store the result where the process gets it from, and return nothing
+        if (!strcmp(info->trap->name, "do_syscall_64") || !strcmp(info->trap->name, "do_int80_syscall_32"))
+            call.result_va = pt_regs_addr + this->regs[PT_REGS_RAX];
+
+        const addr_t ret_addr = drakvuf_get_function_return_address(drakvuf, info);
+        if (ret_addr && return_track_result::tracked == this->returns->track(drakvuf, info, ret_addr, std::move(call)))
+            return;
+    }
+    print_lost(drakvuf, info, syscall_name);
+}
+
+// The record of the return is one of the call too: it has the call's time and
+// EventUID, by which a reader finds the call's other records and its result
+void linux_filetracer::syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_call& call)
+{
+    uint64_t result = info->regs->rax;
+    if (call.result_va)
+    {
+        vmi_reader_guard vmi(drakvuf);
+        vmi_read_64_va(vmi, call.result_va, 0, &result);
+    }
+    // An i386 result is the low half of what is there
+    const int error = result >= -4095ull || (result >> 32 == 0 && result >= 0xfffff001) ? static_cast<int>(result) : 0;
+
+    drakvuf_trap_t trap = *info->trap;
+    trap.name = call.method;
+    drakvuf_trap_info_t call_info = *info;
+    call_info.trap = &trap;
+    call_info.event_uid = call.event_uid;
+    call_info.timestamp = call.timestamp;
+
+    // The kernel could not read the name either, and did nothing
+    if (error == -EFAULT)
+        return;
+    if (!handle_syscall(drakvuf, &call_info, call.nr, call.syscall_name, call.args.data(), true))
+        print_lost(drakvuf, &call_info, call.syscall_name);
+}
+
+void linux_filetracer::print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const char* syscall_name)
+{
+    fmt::print(this->m_output_format, "filetracer_fail", drakvuf, info,
+        keyval("Syscall", fmt::Qstr(syscall_name)),
+        keyval("Message", fmt::Qstr("A file name given to a system call could not be read: the record of the call is without it"))
+    );
+}
+
+bool linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], bool returned)
 {
     linux_data params;
+    bool unread = false;
+    auto read_name = [&](uint64_t address)
+    {
+        char* name = read_user_string(drakvuf, info, address);
+        unread = unread || (address && !name);
+        return name;
+    };
     const uint64_t arg0 = args[0], arg1 = args[1], arg2 = args[2], arg3 = args[3];
 
     // A relative path is resolved from the working directory, unless a
@@ -1558,7 +1643,7 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_creat:
         {
             // int open(const char *pathname, int flags, mode_t mode)
-            char* pathname = read_user_string(drakvuf, info, arg0);
+            char* pathname = read_name(arg0);
             if (pathname)
             {
                 params.filename = pathname;
@@ -1573,7 +1658,7 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_openat:
         {
             // int openat(int dirfd, const char *pathname, int flags, mode_t mode)
-            char* pathname = read_user_string(drakvuf, info, arg1);
+            char* pathname = read_name(arg1);
             from_dirfd(pathname, arg0, "dirfd");
             if (pathname)
             {
@@ -1590,7 +1675,7 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             // How the file is opened is no argument but in the struct, { u64
             // flags, mode, resolve; }. A record without `how_flags` is one
             // whose struct could not be read or is too short for the kernel.
-            char* pathname = read_user_string(drakvuf, info, arg1);
+            char* pathname = read_name(arg1);
             from_dirfd(pathname, arg0, "dirfd");
             if (pathname)
             {
@@ -1640,7 +1725,7 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_chdir:
         {
             // syscalls with (const char *pathname, ...)
-            char* pathname = read_user_string(drakvuf, info, arg0);
+            char* pathname = read_name(arg0);
             if (pathname)
             {
                 params.filename = pathname;
@@ -1669,8 +1754,8 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_symlink:
         {
             // syscalls with (const char *oldpath, const char *newpath)
-            char* oldpath = read_user_string(drakvuf, info, arg0);
-            char* newpath = read_user_string(drakvuf, info, arg1);
+            char* oldpath = read_name(arg0);
+            char* newpath = read_name(arg1);
             if (oldpath)
             {
                 params.filename = oldpath;
@@ -1696,7 +1781,7 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_readlinkat:
         {
             // syscalls with (int dirfd, const char *pathname, ...)
-            char* pathname = read_user_string(drakvuf, info, arg1);
+            char* pathname = read_name(arg1);
             from_dirfd(pathname, arg0, "dirfd");
             if (pathname)
             {
@@ -1711,14 +1796,14 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_linkat:
         {
             // syscalls with (int olddirfd, const char *oldpath, int newdirfd, const char *newpath, ...)
-            char* oldpath = read_user_string(drakvuf, info, arg1);
+            char* oldpath = read_name(arg1);
             from_dirfd(oldpath, arg0, "olddirfd");
             if (oldpath)
             {
                 params.filename = oldpath;
                 g_free(oldpath);
             }
-            char* newpath = read_user_string(drakvuf, info, arg3);
+            char* newpath = read_name(arg3);
             from_dirfd(newpath, arg2, "newdirfd");
             if (newpath)
             {
@@ -1731,13 +1816,13 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_symlinkat:
         {
             // int symlinkat(const char *target, int newdirfd, const char *linkpath)
-            char* target = read_user_string(drakvuf, info, arg0);
+            char* target = read_name(arg0);
             if (target)
             {
                 params.filename = target;
                 g_free(target);
             }
-            char* linkpath = read_user_string(drakvuf, info, arg2);
+            char* linkpath = read_name(arg2);
             from_dirfd(linkpath, arg1, "newdirfd");
             if (linkpath)
             {
@@ -1757,10 +1842,10 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             // are every allocation and every read of a file.
             const int fd = static_cast<int>(args[4]);
             if (!(arg2 & MMAP_PROT_EXEC) || (arg3 & MMAP_MAP_ANONYMOUS) || fd < 0)
-                return;
+                return true;
             params.filename = get_filename_from_fd(drakvuf, info, fd);
             if (params.filename.empty())
-                return;
+                return true;
             params.file_handle = fd;
             params.args["prot"] = std::to_string(arg2);
             params.args["flags"] = std::to_string(arg3);
@@ -1770,7 +1855,7 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         case __NR_memfd_create:
         {
             // int memfd_create(const char *name, unsigned int flags)
-            char* name = read_user_string(drakvuf, info, arg0);
+            char* name = read_name(arg0);
             if (name)
             {
                 params.filename = name;
@@ -1810,8 +1895,16 @@ void linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
 
     if (relative)
         params.cwd = get_cwd(drakvuf, info);
+    // By then it is where the call went
+    if (returned && nr == __NR_chdir && !params.cwd.empty())
+        params.filename.swap(params.cwd), params.cwd.clear();
+    if (unread)
+        params.args["name_unread"] = "1";
 
-    print_syscall_info(drakvuf, info, syscall_name, &params);
+    // At the return only the names are new
+    if (!returned || !unread)
+        print_syscall_info(drakvuf, info, syscall_name, &params);
+    return !unread;
 }
 
 /* ---------------CONSTRUCTOR-------------- */
@@ -1832,7 +1925,7 @@ void linux_filetracer::hook_compat_syscalls()
     fprintf(stderr, "[FILETRACER] No 32-bit syscall dispatcher found, the files of 32-bit processes are not traced\n");
 }
 
-linux_filetracer::linux_filetracer(drakvuf_t drakvuf, output_format_t output) : pluginex(drakvuf, output)
+linux_filetracer::linux_filetracer(drakvuf_t drakvuf, bool disable_sysret, output_format_t output) : pluginex(drakvuf, output)
 {
     PRINT_DEBUG("[FILETRACER] Initializing Linux filetracer\n");
 
@@ -1855,6 +1948,13 @@ linux_filetracer::linux_filetracer(drakvuf_t drakvuf, output_format_t output) : 
     {
         fprintf(stderr, "[FILETRACER] Warning: optional pt_regs offsets unavailable (cs/ss)\n");
     }
+
+    if (!disable_sysret)
+        returns = std::make_unique<return_tracker<pending_call>>(*this, "filetracer", return_tracker_mode::kernel, "file call return",
+                [this](drakvuf_t drakvuf_, drakvuf_trap_info_t* info, pending_call& call)
+    {
+        syscall_returned(drakvuf_, info, call);
+    });
 
     // Try do_syscall_64 first - reliable on kernel 6.x+ with FRED where
     // x64_sys_call may be called via static_call (bypassing INT3 at entry)
