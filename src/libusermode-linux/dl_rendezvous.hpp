@@ -188,6 +188,12 @@ public:
      */
     void adopt_running_processes(drakvuf_t drakvuf);
 
+    // Whether a process's rendezvous breakpoint is in [start, start + len)
+    bool is_hooked(vmi_pid_t pid, addr_t start, uint64_t len) const;
+
+    // At the end: say which processes never got far enough to be monitored
+    void report_dormant();
+
     // Snapshot of what arming has cost so far. Live while the tick is
     // installed, final once nothing is pending.
     arming_stats stats() const;
@@ -222,6 +228,7 @@ private:
         bool verified = false;      // this process's own r_brk agrees with where it was breakpointed
         bool needs_rearm = false;   // ... or disagreed, and the breakpoint must come back out
         bool abandoned = false;     // given up on; stop retrying and stop reporting it
+        bool dormant = false;       // has not run for long; tried again when it reaches its rendezvous
         bool oversized = false;     // its link_map was past a limit, which has been reported
         // Never changed, only replaced: a forked child has its parent's
         std::shared_ptr<const known_libs> known = std::make_shared<known_libs>();

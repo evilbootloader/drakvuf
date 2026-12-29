@@ -141,6 +141,7 @@ bool libmon::stop_impl()
     if (!this->stats_logged)
     {
         this->stats_logged = true;
+        this->rendezvous->report_dormant();
 
         // PRINT_DEBUG compiles to nothing in a release build, which would
         // leave this set and never read.

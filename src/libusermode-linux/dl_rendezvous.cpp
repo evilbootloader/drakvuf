@@ -21,6 +21,8 @@ static constexpr size_t KNOWN_MAX_BYTES = 64ULL << 20;
 // One library without its path: the map's node and the two shared pointers' blocks
 static constexpr size_t LIB_BYTES = 128;
 
+static constexpr char NEVER_READABLE[] = "ld.so's ELF header never became readable; giving up";
+
 dl_rendezvous::dl_rendezvous(drakvuf_t drakvuf)
     : pluginex(drakvuf, OUTPUT_DEFAULT)
 {
@@ -470,7 +472,7 @@ event_response_t dl_rendezvous::arming_tick(drakvuf_t drakvuf, drakvuf_trap_info
             state.attempts = 0;
         }
 
-        if (state.armed() || state.abandoned)
+        if (state.armed() || state.abandoned || state.dormant)
             continue;
 
         if (!this->try_arm(drakvuf, info, pid, state))
@@ -481,6 +483,19 @@ event_response_t dl_rendezvous::arming_tick(drakvuf_t drakvuf, drakvuf_trap_info
         this->stop_arming_tick();
 
     return VMI_EVENT_RESPONSE_NONE;
+}
+
+bool dl_rendezvous::is_hooked(vmi_pid_t pid, addr_t start, uint64_t len) const
+{
+    auto it = this->procs.find(pid);
+    return it != this->procs.end() && it->second.armed() && it->second.r_brk_va >= start && it->second.r_brk_va - start < len;
+}
+
+void dl_rendezvous::report_dormant()
+{
+    for (auto& [pid, state] : this->procs)
+        if (state.dormant && !state.abandoned)
+            this->abandon(pid, state, NEVER_READABLE);
 }
 
 arming_stats dl_rendezvous::stats() const
@@ -739,9 +754,17 @@ bool dl_rendezvous::try_arm(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pi
     // or not what we assumed. Give up rather than hold the tick open.
     if (++state.attempts > ARM_MAX_ATTEMPTS)
     {
-        this->abandon(pid, state, state.ld_key
-            ? "ld.so did not initialise r_debug; giving up"
-            : "ld.so's ELF header never became readable; giving up");
+        // The page faults that count the tries are the whole guest's, and a
+        // process can be held at its exec for as long as its parent likes
+        // (ptrace). So this only stops the clock for it: when it runs, its
+        // ld.so runs into the breakpoint of the others that have the same one,
+        // and is armed there (rendezvous_hook_cb).
+        if (!state.ld_key)
+        {
+            state.dormant = true;
+            return true;
+        }
+        this->abandon(pid, state, "ld.so did not initialise r_debug; giving up");
         return true;
     }
 
@@ -846,7 +869,16 @@ event_response_t dl_rendezvous::rendezvous_hook_cb(drakvuf_t drakvuf, drakvuf_tr
     // frame, including ones still waiting to be armed, which have no r_debug
     // address to read yet.
     if (!state.armed())
-        return VMI_EVENT_RESPONSE_NONE;
+    {
+        if (!state.dormant)
+            return VMI_EVENT_RESPONSE_NONE;
+        state.dormant = false;
+        state.attempts = 0;
+        if (!plugin->try_arm(drakvuf, info, pid, state))
+            plugin->start_arming_tick();
+        if (!state.armed())
+            return VMI_EVENT_RESPONSE_NONE;
+    }
 
     // Already found to be breakpointed in the wrong place, and waiting for the
     // retry tick to take it back out. Hits until then say nothing new.
@@ -1050,6 +1082,8 @@ event_response_t dl_rendezvous::do_exit_cb(drakvuf_t drakvuf, drakvuf_trap_info_
     if (it == this->procs.end())
         return VMI_EVENT_RESPONSE_NONE;
 
+    if (it->second.dormant)
+        this->abandon(pid, it->second, NEVER_READABLE);
     this->release_trap(it->second);
 
     // Its page tables are about to go away, so nothing may translate through
