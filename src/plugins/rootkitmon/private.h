@@ -274,6 +274,10 @@ struct dos_header_t
 };
 static_assert(64 == sizeof(dos_header_t), "Dos header size mismatch");
 
+// Two entries of four pointers each, for the kernel's calls and for win32k's: where the table of the
+// calls is, a counter that is not used, how many there are, and how many arguments they take
+using service_table_t = std::array<addr_t, 8>;
+
 // What is compared of a driver. Where its code is and how much is taken from its header at the
 // start of the trace: at the end a header can say anything, 4 GiB for a section included.
 struct driver_code_t

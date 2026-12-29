@@ -744,6 +744,44 @@ void rootkitmon::check_filter_callbacks(drakvuf_t drakvuf)
 }
 
 /**
+ * Which table of system calls the kernel uses. The tables themselves are in ntoskrnl's code and are
+ * compared with it; a driver can as well make a copy of one and have it used instead.
+ */
+static void read_service_tables(vmi_instance_t vmi, rootkitmon* plugin)
+{
+    if (plugin->is32bit)
+        return;
+
+    // The last one is there from Windows 10 on
+    static const char* const names[] = { "KeServiceDescriptorTable", "KeServiceDescriptorTableShadow", "KeServiceDescriptorTableFilter" };
+    for (auto name : names)
+    {
+        addr_t va = 0;
+        service_table_t table{};
+        if (VMI_SUCCESS == vmi_translate_ksym2v(vmi, name, &va) &&
+            VMI_SUCCESS == vmi_read_va(vmi, va, 4, sizeof(table), table.data(), nullptr))
+            plugin->service_tables[name] = { va, table };
+    }
+}
+
+void rootkitmon::check_service_tables(drakvuf_t drakvuf)
+{
+    vmi_lock_guard vmi(drakvuf);
+    for (const auto& [name, was] : this->service_tables)
+    {
+        service_table_t now{};
+        if (VMI_SUCCESS != vmi_read_va(vmi, was.first, 4, sizeof(now), now.data(), nullptr))
+        {
+            report_not_tracked(name, "Unreadable", "it can't be read: it is not compared");
+            continue;
+        }
+        auto [is, before] = std::mismatch(now.begin(), now.end(), was.second.begin());
+        if (is != now.end())
+            report(drakvuf, format, "SystemStruct", "Modified", name, &*is, &*before);
+    }
+}
+
+/**
  *  Callback to check if EFLAGS.SMAP were edited. If we've reached this point, MSR_LSTAR was changed and we've been redirected
  *  to custom syscall callback instead of default.
  */
@@ -1190,6 +1228,11 @@ rootkitmon::rootkitmon(drakvuf_t drakvuf, const rootkitmon_config* config, outpu
         }
     }
 
+    {
+        vmi_lock_guard vmi(drakvuf);
+        read_service_tables(vmi, this);
+    }
+
     initialize_drv_checks(drakvuf, this);
     // MSR hook
     auto trap = new drakvuf_trap_t();
@@ -1224,5 +1267,6 @@ bool rootkitmon::stop_impl()
     check_descriptors(drakvuf);
     check_ci(drakvuf, nullptr);
     check_filter_callbacks(drakvuf);
+    check_service_tables(drakvuf);
     return pluginex::stop_impl();
 }

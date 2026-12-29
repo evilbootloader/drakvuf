@@ -13,6 +13,7 @@ List of things rootkitmon monitors:
 * `FwpmCalloutAdd0` and `FltRegisterFilter` functions
 * `HalPrivateDispatchTable`
 * `g_CiEnabled` and `g_CiCallbacks`
+* `KeServiceDescriptorTable`, `KeServiceDescriptorTableShadow` and `KeServiceDescriptorTableFilter`
 * `ObjectCallbacks` and `ObjectType` callbacks
 
 PatchGuard writes its own `LSTAR` for a moment, the address of a `ret`. Such a write

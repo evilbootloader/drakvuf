@@ -145,6 +145,7 @@ public:
     void check_objects(drakvuf_t drakvuf);
     void check_ci(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     void check_filter_callbacks(drakvuf_t drakvuf);
+    void check_service_tables(drakvuf_t drakvuf);
     void report_lstar(unsigned int vcpu, addr_t value);
     static event_response_t msr_callback(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     static event_response_t rop_callback(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -182,6 +183,8 @@ public:
     std::unordered_map<rootkitmon_ns::driver_t, rootkitmon_ns::sha256_checksum_t> driver_object_checksums;
     // _DRIVER_OBJECT -> _DEVICE_OBJECT -> [_DEVICE_OBJECT, ...]
     std::unordered_map<rootkitmon_ns::driver_t, rootkitmon_ns::device_stack_t> driver_stacks;
+    // Service descriptor table -> its address and content
+    std::map<const char*, std::pair<addr_t, rootkitmon_ns::service_table_t>> service_tables;
     // VCPU -> Descriptor
     std::unordered_map<unsigned int, rootkitmon_ns::descriptors_t> descriptors;
     // VCPU -> MSR_LSTAR
