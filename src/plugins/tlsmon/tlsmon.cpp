@@ -201,6 +201,12 @@ static
 event_response_t ssl_generate_session_keys_cb(drakvuf_t drakvuf, drakvuf_trap_info* info)
 {
     auto plugin = static_cast<tlsmon*>(drakvuf_get_extra_from_running_trap(info->trap));
+
+    // The breakpoint is in a page of ncrypt.dll that every process has, and
+    // any of them can call the function with structures of its own making
+    if (info->proc_data.base_addr != plugin->lsass)
+        return VMI_EVENT_RESPONSE_NONE;
+
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
         .dtb = info->regs->cr3
@@ -271,6 +277,7 @@ void tlsmon::hook_lsass(drakvuf_t drakvuf)
     addr_t lsass_base = 0;
     if (!drakvuf_find_process(drakvuf, ~0, "lsass.exe", &lsass_base))
         return;
+    this->lsass = lsass_base;
     drakvuf_request_userhook_on_running_process(drakvuf, lsass_base, "ncrypt.dll", "SslGenerateSessionKeys", ssl_generate_session_keys_cb, this);
 }
 

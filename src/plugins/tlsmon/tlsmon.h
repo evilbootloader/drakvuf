@@ -128,6 +128,9 @@ public:
     tlsmon(drakvuf_t drakvuf, output_format_t output);
     ~tlsmon();
 
+    // Its EPROCESS
+    addr_t lsass = 0;
+
 private:
     void hook_lsass(drakvuf_t drakvuf);
 };
