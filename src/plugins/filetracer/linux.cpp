@@ -1068,6 +1068,7 @@ enum linux_file_syscalls
     __NR_copy_file_range = 326,
     __NR_preadv2 = 327,
     __NR_pwritev2 = 328,
+    __NR_io_uring_setup = 425,
     __NR_openat2 = 437,
 };
 
@@ -1189,6 +1190,8 @@ static const char* get_syscall_name(uint64_t nr)
             return "preadv2";
         case __NR_pwritev2:
             return "pwritev2";
+        case __NR_io_uring_setup:
+            return "io_uring_setup";
         case __NR_openat2:
             return "openat2";
         case __NR_mmap:
@@ -1479,7 +1482,7 @@ event_response_t linux_filetracer::compat_syscall_cb(drakvuf_t drakvuf, drakvuf_
 
 void linux_filetracer::trace_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], addr_t pt_regs_addr)
 {
-    if (handle_syscall(drakvuf, info, nr, syscall_name, args, false))
+    if (handle_syscall(drakvuf, info, nr, syscall_name, args, false) && nr != __NR_io_uring_setup)
         return;
 
     if (this->returns && !this->is_stopping())
@@ -1494,7 +1497,7 @@ void linux_filetracer::trace_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
         if (ret_addr && return_track_result::tracked == this->returns->track(drakvuf, info, ret_addr, std::move(call)))
             return;
     }
-    print_lost(drakvuf, info, syscall_name);
+    print_lost(drakvuf, info, nr, syscall_name);
 }
 
 // The record of the return is one of the call too: it has the call's time and
@@ -1517,18 +1520,28 @@ void linux_filetracer::syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* 
     call_info.event_uid = call.event_uid;
     call_info.timestamp = call.timestamp;
 
+    if (call.nr == __NR_io_uring_setup)
+    {
+        if (!error)
+            print_lost(drakvuf, &call_info, call.nr, call.syscall_name);
+        return;
+    }
+
     // The kernel could not read the name either, and did nothing
     if (error == -EFAULT)
         return;
     if (!handle_syscall(drakvuf, &call_info, call.nr, call.syscall_name, call.args.data(), true))
-        print_lost(drakvuf, &call_info, call.syscall_name);
+        print_lost(drakvuf, &call_info, call.nr, call.syscall_name);
 }
 
-void linux_filetracer::print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const char* syscall_name)
+void linux_filetracer::print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name)
 {
+    const char* message = nr == __NR_io_uring_setup
+        ? "io_uring was set up: the file operations made through it are in no record, and what it writes is not copied"
+        : "A file name given to a system call could not be read: the record of the call is without it";
     fmt::print(this->m_output_format, "filetracer_fail", drakvuf, info,
         keyval("Syscall", fmt::Qstr(syscall_name)),
-        keyval("Message", fmt::Qstr("A file name given to a system call could not be read: the record of the call is without it"))
+        keyval("Message", fmt::Qstr(message))
     );
 }
 
@@ -1862,6 +1875,13 @@ bool linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
                 g_free(name);
             }
             params.args["flags"] = std::to_string(arg1);
+            break;
+        }
+
+        case __NR_io_uring_setup:
+        {
+            // int io_uring_setup(u32 entries, struct io_uring_params *p)
+            params.args["entries"] = std::to_string(static_cast<uint32_t>(arg0));
             break;
         }
 

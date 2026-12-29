@@ -184,7 +184,7 @@ public:
     // By a breakpoint shared with sysret, so none without it (--disable-sysret)
     std::unique_ptr<return_tracker<pending_call>> returns;
     void syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_call& call);
-    void print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const char* syscall_name);
+    void print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name);
 
     // Legacy file operations callbacks
     event_response_t open_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
