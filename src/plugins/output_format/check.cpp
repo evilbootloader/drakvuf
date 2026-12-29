@@ -403,6 +403,20 @@ START_TEST(test_jsonfmt_hier_flags)
 }
 END_TEST
 
+// An integer of 8 bits is a number too: 3 was the byte 0x03 in the record of a debug exception
+START_TEST(test_small_integers_are_numbers)
+{
+    std::stringstream json, kv;
+    jsonfmt::print_data(json, ',', keyval("Type", fmt::Nval(uint8_t{3})), keyval("Low", fmt::Nval(int8_t{-1})),
+        keyval("Set", fmt::Nval(true)), keyval("Hex", fmt::Xval(uint8_t{0x41})), keyval("Wide", fmt::Xval(int16_t{-1})));
+    ck_assert_msg(json.str() == "{\"Type\":3,\"Low\":-1,\"Set\":1,\"Hex\":\"0x41\",\"Wide\":\"0xffff\"}", "%s", json.str().c_str());
+
+    kvfmt::print_data(kv, fmt::Nval(uint8_t{3}), ',');
+    kvfmt::print_data(kv, fmt::Xval(uint8_t{0x41}), ',');
+    ck_assert_msg(kv.str() == "30x41", "%s", kv.str().c_str());
+}
+END_TEST
+
 Suite* kvfmt_suite(void)
 {
     Suite* s;
@@ -452,6 +466,7 @@ static Suite* jsonfmt_suite(void)
 
     tcase_add_test(tc_core, test_jsonfmt_flags);
     tcase_add_test(tc_core, test_jsonfmt_hier_flags);
+    tcase_add_test(tc_core, test_small_integers_are_numbers);
 
     suite_add_tcase(s, tc_core);
 

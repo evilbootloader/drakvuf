@@ -179,6 +179,17 @@ struct Nval<T, std::enable_if_t<std::is_integral_v<std::remove_reference_t<T>>, 
     Nval(T v): ValHolder<T>(std::move(v)) {}
 };
 
+/* An integer as a stream prints it as a number: one of 8 bits is a character to it, and a control
+ * character where JSON has a number is no JSON */
+template<class T>
+auto as_number(const T& value)
+{
+    if constexpr (sizeof(T) == 1)
+        return static_cast<int>(value);
+    else
+        return value;
+}
+
 /* format specific numeric value */
 template<class T>
 struct Xval: Nval<T>

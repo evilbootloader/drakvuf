@@ -142,13 +142,16 @@ event_response_t debug_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
 
     debugmon* s = (debugmon*)info->trap->data;
+    // Three bits of the hardware's: 1 is reserved, and 7 is "other event"
+    const uint8_t type = info->debug->type;
+    const char* type_name = type < G_N_ELEMENTS(debug_type) ? debug_type[type] : nullptr;
 
     fmt::print(s->format, "debugmon", drakvuf, info,
         keyval("VCPU", fmt::Nval(info->vcpu)),
         keyval("CR3", fmt::Nval(info->regs->cr3)),
         keyval("RIP", fmt::Xval(info->regs->rip)),
-        keyval("DebugType", fmt::Nval(info->debug->type)),
-        keyval("DebugTypeStr", fmt::Qstr(debug_type[info->debug->type]))
+        keyval("DebugType", fmt::Nval(type)),
+        keyval("DebugTypeStr", fmt::Qstr(type_name))
     );
 
     return 0;

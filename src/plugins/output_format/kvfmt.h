@@ -155,7 +155,7 @@ struct DataPrinter
     template <class Tv = T>
     static bool print(std::ostream& os, const fmt::Nval<Tv>& data, char)
     {
-        os << data.value;
+        os << fmt::as_number(data.value);
         return true;
     }
 
@@ -164,7 +164,7 @@ struct DataPrinter
     {
         auto restore_flags = fmt::RestoreFlags(os);
         auto base = data.withbase ? "0x" : "";
-        os << base << std::uppercase << std::hex << data.value;
+        os << base << std::uppercase << std::hex << fmt::as_number(data.value);
         return true;
     }
 
