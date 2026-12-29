@@ -468,5 +468,17 @@ if check.found()
             )
             test('rootkitmon_check', rootkitmon_check)
         endif
+
+        if get_option('plugin-memdump')
+            # module_list.h is header-only, so nothing to link against.
+            memdump_check = executable('memdump_check',
+                sources : 'memdump/check.cpp',
+                include_directories : incdir,
+                dependencies : [deps, check],
+                link_with : libdrakvuf,
+                install : false
+            )
+            test('memdump_check', memdump_check)
+        endif
     endif
 endif

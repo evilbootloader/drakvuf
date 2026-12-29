@@ -130,42 +130,15 @@ sptr_type_t check_module_linked_wow(drakvuf_t drakvuf,
     if (!drakvuf_get_module_list_wow(drakvuf, &ctx, wow_peb, &module_list_head))
         return ERROR;
 
-    addr_t next_module = module_list_head;
-    bool is_first = true;
-    sptr_type_t ret = UNLINKED;
-
-    while (1)
+    return find_linked_module(module_list_head, plugin->dll_base_wow_rva, dll_base, [&](addr_t addr, addr_t* value)
     {
-        uint32_t tmp_next = 0;
-        ctx.addr = next_module;
-        if (VMI_FAILURE == vmi_read_32(vmi, &ctx, &tmp_next))
-        {
-            ret = ERROR;
-            break;
-        }
-
-        if (module_list_head == (addr_t)tmp_next || !tmp_next)
-            break;
-
-        uint32_t tmp_dll_base;
-        ctx.addr = next_module + plugin->dll_base_wow_rva;
-        if (vmi_read_32(vmi, &ctx, &tmp_dll_base) == VMI_SUCCESS)
-        {
-            if (dll_base == (addr_t)tmp_dll_base)
-            {
-                ret = LINKED;
-                break;
-            }
-        }
-
-        next_module = (addr_t)tmp_next;
-        is_first = false;
-    }
-
-    if (is_first && ret == LINKED)
-        ret = MAIN;
-
-    return ret;
+        uint32_t narrow = 0;
+        ctx.addr = addr;
+        if (VMI_SUCCESS != vmi_read_32(vmi, &ctx, &narrow))
+            return false;
+        *value = narrow;
+        return true;
+    });
 }
 
 sptr_type_t check_module_linked(drakvuf_t drakvuf,
@@ -183,45 +156,14 @@ sptr_type_t check_module_linked(drakvuf_t drakvuf,
     if (!drakvuf_get_module_list(drakvuf, info->proc_data.base_addr, &module_list_head))
         return ERROR;
 
-    addr_t next_module = module_list_head;
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
         .dtb = info->regs->cr3
     );
 
-    bool is_first = true;
-    sptr_type_t ret = UNLINKED;
-
-    while (1)
+    return find_linked_module(module_list_head, plugin->dll_base_rva, dll_base, [&](addr_t addr, addr_t* value)
     {
-        addr_t tmp_next = 0;
-        ctx.addr = next_module;
-        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &tmp_next))
-        {
-            ret = ERROR;
-            break;
-        }
-
-        if (module_list_head == tmp_next || !tmp_next)
-            break;
-
-        addr_t tmp_dll_base;
-        ctx.addr = next_module + plugin->dll_base_rva;
-        if (vmi_read_addr(vmi, &ctx, &tmp_dll_base) == VMI_SUCCESS)
-        {
-            if (dll_base == tmp_dll_base)
-            {
-                ret = LINKED;
-                break;
-            }
-        }
-
-        is_first = false;
-        next_module = tmp_next;
-    }
-
-    if (is_first && ret == LINKED)
-        ret = MAIN;
-
-    return ret;
+        ctx.addr = addr;
+        return VMI_SUCCESS == vmi_read_addr(vmi, &ctx, value);
+    });
 }
