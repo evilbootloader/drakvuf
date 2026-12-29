@@ -574,7 +574,8 @@ event_response_t linux_procmon::execve_ret_cb(drakvuf_t drakvuf, drakvuf_trap_in
     auto strings = parse_top_stack(drakvuf, info, this->filter, p, argc, envc);
     params->command_line = std::move(strings.command_line);
     params->envp = std::move(strings.environment);
-    params->image_path_name = info->proc_data.name;
+    // No name: the kernel's own start of a program has no memory to take it from
+    params->image_path_name = info->proc_data.name ?: "";
     params->new_creds = get_current_credentials(drakvuf, info);
 
     // collect extra usefull information
@@ -668,7 +669,7 @@ event_response_t linux_procmon::execve_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
     params->caller_tid = info->proc_data.tid;
     params->target_tid = info->proc_data.pid;
     params->bprm = drakvuf_get_function_argument(drakvuf, info, 1);
-    params->process_name = info->proc_data.name;
+    params->process_name = info->proc_data.name ?: "";
     char* thread_name = drakvuf_get_process_name(drakvuf, info->proc_data.base_addr, false);
     params->thread_name = thread_name ?: "";
     params->old_creds = get_current_credentials(drakvuf, info);
