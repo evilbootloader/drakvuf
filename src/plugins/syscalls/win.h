@@ -215,16 +215,28 @@ public:
      * the kernel takes it. So a call that names a mutant or an event is followed to its return, also
      * without sysret, and printed once more if the object it got has another name.
      */
-    struct named_call : public call_result_t
+    struct named_call
     {
-        uint16_t num = 0;
-        const char* module = nullptr;
-        const syscalls_ns::syscall_t* sc = nullptr;
+        uint16_t num;
+        const char* module;
+        const syscalls_ns::syscall_t* sc;
         std::vector<uint64_t> args;
         syscall_origin origin;
         std::string read;       // the name at the entry, empty if it could not be read
+
+        size_t heap_bytes() const
+        {
+            auto name = [](const frame& f)
+            {
+                return f.module ? f.module->capacity() : 0;
+            };
+            return args.capacity() * sizeof(args[0]) + read.capacity() + name(origin.caller) + name(origin.parent) + name(origin.call_target);
+        }
     };
+    // The caller need not come back to where the call returns: these have the tracker's limits
+    return_tracker<named_call> named_calls;
     addr_t object_body = 0;     // _OBJECT_HEADER.Body
+    void named_call_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const named_call& call);
     void follow_named_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint16_t num, const char* module, const syscalls_ns::syscall_t* sc,
         const std::vector<uint64_t>& args, const syscall_origin& origin);
     std::string object_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle_va);

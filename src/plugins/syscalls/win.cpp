@@ -194,26 +194,28 @@ std::string win_syscalls::object_name(drakvuf_t drakvuf, drakvuf_trap_info_t* in
     return name;
 }
 
-drakvuf_trap_t* init_syscall_return_bp(drakvuf_t drakvuf, drakvuf_trap_info_t* info, drakvuf_trap_t* trap);
+static addr_t syscall_return_address(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
-static event_response_t named_call_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+// The return of a call that named an object, on several vCPU threads at once
+void win_syscalls::named_call_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const named_call& call)
 {
-    auto s = get_trap_plugin<win_syscalls>(info);
-    auto call = get_trap_params<win_syscalls::named_call>(info);
-    if (!call->verify_result_call_params(drakvuf, info))
-        return VMI_EVENT_RESPONSE_NONE;
+    if (static_cast<int32_t>(info->regs->rax) < 0)
+        return;
 
-    if (static_cast<int32_t>(info->regs->rax) >= 0)
-    {
-        const std::string name = s->object_name(drakvuf, info, call->args[0]);
-        const auto slash = call->read.rfind('\\');
-        const std::string read = slash == std::string::npos ? call->read : call->read.substr(slash + 1);
-        // Opened under another spelling an object keeps the name it was made with
-        if (!name.empty() && g_ascii_strcasecmp(name.c_str(), read.c_str()))
-            s->print_syscall(drakvuf, info, call->num, call->module, call->sc, call->args, call->origin, name);
-    }
-    s->destroy_trap(info->trap);
-    return VMI_EVENT_RESPONSE_NONE;
+    const std::string name = this->object_name(drakvuf, info, call.args[0]);
+    const auto slash = call.read.rfind('\\');
+    const std::string read = slash == std::string::npos ? call.read : call.read.substr(slash + 1);
+    // Opened under another spelling an object keeps the name it was made with
+    if (name.empty() || !g_ascii_strcasecmp(name.c_str(), read.c_str()))
+        return;
+
+    // The breakpoint is shared by all calls that return there: named after this one
+    drakvuf_trap_t trap = *info->trap;
+    trap.name = call.sc->name;
+    trap.breakpoint.module = call.module;
+    drakvuf_trap_info_t named_info = *info;
+    named_info.trap = &trap;
+    this->print_syscall(drakvuf, &named_info, call.num, call.module, call.sc, call.args, call.origin, name);
 }
 
 void win_syscalls::follow_named_call(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint16_t num, const char* module, const syscall_t* sc,
@@ -239,23 +241,17 @@ void win_syscalls::follow_named_call(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
     }
     auto read = read_object_attributes(drakvuf, info, sc->name, "ObjectAttributes", args[2], false);
 
-    addr_t user_rsp = 0;
-    if (!drakvuf_get_user_rsp(drakvuf, info, &user_rsp))
+    // It returns to the caller in user mode, with the stack pointer the caller had
+    x86_registers_t at_return = *info->regs;
+    const addr_t ret_addr = syscall_return_address(drakvuf, info);
+    if (!ret_addr || !drakvuf_get_user_rsp(drakvuf, info, &at_return.rsp))
         return;
-    this->register_prepared_trap<named_call>(info, named_call_cb, init_syscall_return_bp, sc->name,
-        [&](drakvuf_trap_t* trap, named_call* call)
-    {
-        call->set_result_call_params(info, user_rsp);
-        call->num = num;
-        call->module = module;
-        call->sc = sc;
-        call->args = args;
-        call->origin = origin;
-        if (read)
-            call->read = std::move(read->name);
-        trap->breakpoint.module = module;
-        trap->mt_safe = true;
-    });
+    drakvuf_trap_info_t caller = *info;
+    caller.regs = &at_return;
+
+    // Transient: the calls that name nothing return through ntdll's same instruction
+    this->named_calls.track(drakvuf, &caller, ret_addr,
+        named_call{ num, module, sc, args, origin, read ? std::move(read->name) : std::string() }, true);
 }
 
 void win_syscalls::print_kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_syscall& call)
@@ -1047,6 +1043,11 @@ bool win_syscalls::trap_syscall_table_entries(drakvuf_t drakvuf, vmi_instance_t 
 win_syscalls::win_syscalls(drakvuf_t drakvuf, const syscalls_config* config, output_format_t output)
     : syscalls_base(drakvuf, config, output)
     , win32k_profile{ config->win32k_profile ?: "" }
+    , named_calls(*this, "syscalls", return_tracker_mode::user, "named call",
+          [this](drakvuf_t drakvuf_, drakvuf_trap_info_t* info, named_call& call)
+{
+    this->named_call_returned(drakvuf_, info, call);
+})
 {
     if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_OBJECT_HEADER", "Body", &this->object_body))
         this->object_body = 0;
@@ -1331,6 +1332,9 @@ event_response_t win_syscalls::delete_process_cb(drakvuf_t drakvuf, drakvuf_trap
         }
 
         this->forget_process_syscalls(pid);
+        // Once the plugin stops their breakpoints are gone
+        if (!this->is_stopping())
+            this->named_calls.forget_process(pid);
     }
     return VMI_EVENT_RESPONSE_NONE;
 }
