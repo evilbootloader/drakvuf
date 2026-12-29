@@ -733,13 +733,6 @@ event_response_t win_fileextractor::close_cb(drakvuf_t drakvuf, drakvuf_trap_inf
     if (!task)
         return VMI_EVENT_RESPONSE_NONE;
 
-    if (task && timeout && is_stopping() &&
-        g_get_real_time() / G_USEC_PER_SEC - begin_stop_at > timeout)
-    {
-        task->stage(task_t::stage_t::finished);
-        print_extraction_failure(info, task->filename, "Timeout");
-    }
-
     // check that the file has not been extracted
     if (!task->extracted)
         close_cb_handle_unextracted(info, task);
@@ -2146,7 +2139,10 @@ void win_fileextractor::close_cb_handle_unextracted(drakvuf_trap_info_t* info,
     // from a clean 'pending' state at close time. The writer's handle is
     // still valid for one more injected call chain because we are
     // intercepting NtClose entry, not return.
-    if (task->reason == task_t::task_reason::write)
+    //
+    // The return of a call that was injected here comes to this function too:
+    // it goes on with the extraction and must not start it anew.
+    if (task->reason == task_t::task_reason::write && !task->injection_in_flight())
     {
         uint64_t current_flags = task->fo_flags;
         if (!current_flags)
