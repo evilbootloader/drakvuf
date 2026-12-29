@@ -111,6 +111,7 @@
 #include <glib.h>
 #include <libusermode/userhook.hpp>
 #include "plugins/plugins_ex.h"
+#include "dump_budget.h"
 
 struct memdump_config
 {
@@ -142,7 +143,8 @@ public:
 
     // Shared state
     int dumps_count;
-    uint64_t dumped_bytes;      // in memdump_dir
+    dump_budget budget;         // of memdump_dir
+    bool ceiling_reported = false;
     const char* memdump_dir;
 
     // Windows-specific (kept for backward compatibility with stack_util.cpp)

@@ -470,7 +470,7 @@ if check.found()
         endif
 
         if get_option('plugin-memdump')
-            # module_list.h is header-only, so nothing to link against.
+            # module_list.h and dump_budget.h are header-only, so nothing to link against.
             memdump_check = executable('memdump_check',
                 sources : 'memdump/check.cpp',
                 include_directories : incdir,

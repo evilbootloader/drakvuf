@@ -127,10 +127,29 @@
 #define DUMP_MAX_BYTES (64ULL << 20)
 #define DUMP_NAME_REFUSED "(not dumped: size above ceiling)"
 
-// All dumps of a trace. The one above is no limit on their number: 60 refused mprotect calls
-// left 3.75 GiB on the host in 10 s. Past it there is the record and no file, as above.
-#define DUMP_MAX_TOTAL_BYTES (2ULL << 30)
+// Past what all dumps of a trace may take (dump_budget.h) there is the record and no file, as above
 #define DUMP_NAME_TOTAL "(not dumped: the trace's dumps are at their ceiling)"
+
+// A call on memory that is not mapped, or not touched yet
+#define DUMP_NAME_ABSENT "(not dumped: no page of it is in memory)"
+
+static void unmap_pages(void* const* pages, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (pages[i])
+            munmap(pages[i], VMI_PS_4KB);
+}
+
+// Said once for a trace: a record without a file is easily overlooked
+static void report_ceiling(drakvuf_t drakvuf, drakvuf_trap_info_t* info, memdump* plugin)
+{
+    if (plugin->ceiling_reported)
+        return;
+    plugin->ceiling_reported = true;
+    fmt::print(plugin->m_output_format, "memdump_fail", drakvuf, info,
+        keyval("Message", fmt::Qstr(std::string("The dumps of this trace are at their ceiling: a region has a record and no file, or only its beginning")))
+    );
+}
 
 static void save_file_metadata(const proc_data_t* proc,
     const char* file_path,
@@ -206,6 +225,7 @@ bool dump_memory_region(
     addr_t aligned_addr;
     addr_t intra_page_offset;
     size_t num_pages;
+    size_t kept_pages;
 
     GChecksum* checksum = nullptr;
 
@@ -236,12 +256,6 @@ bool dump_memory_region(
         goto printout;
     }
 
-    if (len_bytes > DUMP_MAX_TOTAL_BYTES - plugin->dumped_bytes)
-    {
-        display_file = DUMP_NAME_TOTAL;
-        goto printout;
-    }
-
     aligned_addr = ctx->addr & ~(VMI_PS_4KB - 1);
     intra_page_offset = ctx->addr & (VMI_PS_4KB - 1);
 
@@ -254,6 +268,27 @@ bool dump_memory_region(
     if (VMI_SUCCESS != vmi_mmap_guest(vmi, ctx, num_pages, PROT_READ, access_ptrs))
         goto done;
 
+    if (len_bytes && !dump_budget::present(access_ptrs, num_pages))
+    {
+        display_file = DUMP_NAME_ABSENT;
+        goto printout;
+    }
+
+    kept_pages = plugin->budget.room_for(access_ptrs, num_pages);
+    if (kept_pages < num_pages)
+    {
+        report_ceiling(drakvuf, info, plugin);
+        unmap_pages(access_ptrs + kept_pages, num_pages - kept_pages);
+        num_pages = kept_pages;
+        if (!num_pages)
+        {
+            display_file = DUMP_NAME_TOTAL;
+            goto printout;
+        }
+        len_bytes = num_pages * VMI_PS_4KB - intra_page_offset;
+        tmp_len_bytes = len_bytes;
+    }
+
     checksum = g_checksum_new(G_CHECKSUM_SHA256);
 
     if (asprintf(&tmp_file_path, "%s/dump.tmp", plugin->memdump_dir) < 0)
@@ -262,7 +297,10 @@ bool dump_memory_region(
     fp = fopen(tmp_file_path, "w");
 
     if (!fp)
+    {
+        unmap_pages(access_ptrs, num_pages);
         goto done;
+    }
     for (size_t i = 0; i < num_pages; i++)
     {
         size_t write_length = tmp_len_bytes;
@@ -274,19 +312,23 @@ bool dump_memory_region(
         {
             fwrite((char*)access_ptrs[i] + intra_page_offset, write_length, 1, fp);
             g_checksum_update(checksum, (const guchar*)access_ptrs[i] + intra_page_offset, write_length);
-            munmap(access_ptrs[i], VMI_PS_4KB);
         }
         else
         {
+            // Reads as zeros and takes nothing of the disk
             uint8_t zeros[VMI_PS_4KB] = {};
-            fwrite(zeros + intra_page_offset, write_length, 1, fp);
+            fseek(fp, write_length, SEEK_CUR);
             g_checksum_update(checksum, (const guchar*)zeros + intra_page_offset, write_length);
         }
 
         intra_page_offset = 0;
         tmp_len_bytes -= write_length;
     }
+    unmap_pages(access_ptrs, num_pages);
 
+    // A page that is not in memory may be the last
+    if (fflush(fp) || ftruncate(fileno(fp), len_bytes))
+        PRINT_DEBUG("[MEMDUMP] Failed to write %s\n", tmp_file_path);
     fclose(fp);
 
     chk_str = g_checksum_get_string(checksum);
@@ -309,7 +351,7 @@ bool dump_memory_region(
 
     // The same memory dumped again replaces its file
     if (access(file_path, F_OK) != 0)
-        plugin->dumped_bytes += len_bytes;
+        plugin->budget.take(access_ptrs, num_pages);
     if (rename(tmp_file_path, file_path) != 0)
         goto done;
 
@@ -539,7 +581,6 @@ void memdump::setup_usermode_dotnet_hooks(const memdump_config* c)
 memdump::memdump(drakvuf_t drakvuf, const memdump_config* c, output_format_t output)
     : pluginex(drakvuf, output)
     , dumps_count()
-    , dumped_bytes()
     , memdump_dir(c->memdump_dir)
     , dll_base_rva(0)
     , dll_base_wow_rva(0)

@@ -1,7 +1,9 @@
+#include "dump_budget.h"
 #include "module_list.h"
 
 #include <cstdlib>
 #include <map>
+#include <vector>
 
 #include <check.h>
 
@@ -70,12 +72,67 @@ START_TEST(test_module_list_without_end)
 }
 END_TEST
 
+// 64 MiB, the largest region that is dumped
+static constexpr size_t REGION = (64ULL << 20) / VMI_PS_4KB;
+
+static std::vector<void*> region(size_t count, void* page)
+{
+    return std::vector<void*>(count, page);
+}
+
+static size_t dump(dump_budget& budget, const std::vector<void*>& pages)
+{
+    size_t count = budget.room_for(pages.data(), pages.size());
+    budget.take(pages.data(), count);
+    return count;
+}
+
+START_TEST(test_absent_memory_takes_no_room)
+{
+    static char memory;
+    dump_budget budget;
+    auto payload = region(100, &memory);
+
+    // As many regions of 64 MiB with one page in memory as would have been the whole trace's
+    auto holes = region(REGION, nullptr);
+    ck_assert_uint_eq(dump_budget::present(holes.data(), holes.size()), 0);
+    holes[1] = &memory;
+    for (int i = 0; i < 32; i++)
+        ck_assert_uint_eq(dump(budget, holes), REGION);
+    ck_assert_uint_eq(dump(budget, payload), 100);
+
+    // There is an end to them too. Then what is before the first hole is dumped.
+    for (int i = 0; i < 32; i++)
+        dump(budget, holes);
+    ck_assert_uint_eq(dump(budget, holes), 0);
+    std::fill(payload.begin() + 40, payload.end(), nullptr);
+    ck_assert_uint_eq(dump(budget, payload), 40);
+}
+END_TEST
+
+START_TEST(test_memory_takes_room)
+{
+    static char memory;
+    dump_budget budget;
+    auto full = region(REGION, &memory);
+
+    for (int i = 0; i < 31; i++)
+        ck_assert_uint_eq(dump(budget, full), REGION);
+    ck_assert_uint_eq(dump(budget, region(1, &memory)), 1);
+    // No room for all of it, so for none, and for what is smaller still
+    ck_assert_uint_eq(dump(budget, full), 0);
+    ck_assert_uint_eq(dump(budget, region(50, &memory)), 50);
+}
+END_TEST
+
 static Suite* memdump_suite(void)
 {
     Suite* s = suite_create("memdump");
     TCase* tc_core = tcase_create("Core");
     tcase_add_test(tc_core, test_module_list_ordinary);
     tcase_add_test(tc_core, test_module_list_without_end);
+    tcase_add_test(tc_core, test_absent_memory_takes_no_room);
+    tcase_add_test(tc_core, test_memory_takes_room);
     suite_add_tcase(s, tc_core);
     return s;
 }
