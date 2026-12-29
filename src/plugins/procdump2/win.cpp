@@ -1870,6 +1870,8 @@ void win_procdump2::collect_regions(std::shared_ptr<win_procdump2_ctx> ctx)
     });
     if (limit_regions(regions, pages))
         ctx->missing = "the process has more memory than the limit for one dump (2 GiB)";
+    else if (regions.size() > MDMP_MAX_MEMORY_RANGES)
+        ctx->missing = "the dump lists only the first 2048 of its memory ranges: the others are in the file without their addresses";
 
     ctx->vads.clear();
     ctx->size = 0;

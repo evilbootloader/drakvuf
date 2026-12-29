@@ -544,7 +544,9 @@ struct __attribute__ ((packed, aligned(4))) mdmp_memory_descriptor64
  * If number of process's memory ranges exceeds the defined maximum
  * then not all ranges would be described in metadata.
  *
- * Though full memory dump would be present in output file.
+ * Though full memory dump would be present in output file. The record of the
+ * dump says so (win_procdump2::collect_regions): the program's image is found
+ * by this list, and a program can have as many ranges before it as it likes.
  */
 struct __attribute__ ((packed, aligned(4))) mdmp_memory_list
 {
