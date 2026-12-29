@@ -826,6 +826,7 @@ static event_response_t trap_DnsQueryEx_cb(drakvuf_t drakvuf, drakvuf_trap_info_
 #define IOCTL_AFD_CONNECT       0x12007
 #define IOCTL_AFD_START_LISTEN  0x1200B
 #define IOCTL_AFD_SEND          0x1201F
+#define IOCTL_AFD_SUPER_CONNECT 0x120C7     // ConnectEx
 
 // _FILE_OBJECT.Type
 #define IO_TYPE_FILE            5
@@ -1042,7 +1043,8 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
 {
     socketmon* s = (socketmon*)info->trap->data;
     const uint32_t code = (uint32_t)drakvuf_get_function_argument(drakvuf, info, 6);
-    if (code != IOCTL_AFD_BIND && code != IOCTL_AFD_CONNECT && code != IOCTL_AFD_START_LISTEN && code != IOCTL_AFD_SEND)
+    if (code != IOCTL_AFD_BIND && code != IOCTL_AFD_CONNECT && code != IOCTL_AFD_START_LISTEN && code != IOCTL_AFD_SEND &&
+        code != IOCTL_AFD_SUPER_CONNECT)
         return VMI_EVENT_RESPONSE_NONE;
 
     const addr_t handle = drakvuf_get_function_argument(drakvuf, info, 1);
@@ -1157,6 +1159,20 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
             );
             break;
         }
+        case IOCTL_AFD_SUPER_CONNECT:
+            // { BOOLEAN UseSAN; TRANSPORT_ADDRESS RemoteAddress; }, on the
+            // socket itself: a LONG count, a USHORT length, the SOCKADDR. What
+            // ConnectEx is to send at once is in the output buffer, not read.
+            if (!read_sockaddr(10))
+                break;
+            lock.unlock();
+            afd_wait(s, info, key, { socket, ip, port }, false);
+            trap.name = "AfdConnect";
+            fmt::print(s->format, "socketmon", drakvuf, &call_info,
+                keyval("RemoteIp", fmt::Estr(ip)),
+                keyval("RemotePort", fmt::Nval(port))
+            );
+            break;
         case IOCTL_AFD_START_LISTEN:
         {
             // { BOOLEAN UseSAN; ULONG Backlog; BOOLEAN UseDelayedAcceptance; }
