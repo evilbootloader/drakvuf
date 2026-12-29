@@ -137,8 +137,11 @@ static bool is_printable_string(const std::vector<uint8_t>& message)
 
 bool unixsocketmon::get_socket_family_type(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t* family_type)
 {
-    addr_t sock = drakvuf_get_function_argument(drakvuf, info, 1);
+    return get_socket_family_type(drakvuf, info, drakvuf_get_function_argument(drakvuf, info, 1), family_type);
+}
 
+bool unixsocketmon::get_socket_family_type(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sock, uint32_t* family_type)
+{
     auto vmi = vmi_lock_guard(drakvuf);
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
@@ -472,11 +475,42 @@ socket_endpoints unixsocketmon::read_endpoints_sk(drakvuf_t drakvuf, drakvuf_tra
     return ep;
 }
 
+// Whether the sends of these sockets are recorded where the protocol sends them
+bool unixsocketmon::protocol_sends(uint32_t family) const
+{
+    return (family == AF_INET && !this->inet_sendhooks.empty())
+        || (family == AF_INET6 && !this->inet6_sendhooks.empty())
+        || (family == AF_LOCAL && !this->unix_sendhooks.empty());
+}
+
+/*
+ * int security_socket_sendmsg(struct socket *sock, struct msghdr *msg, int size)
+ *
+ * For the sockets of every other family (netlink, packet...), and for those of
+ * a protocol whose own function could not be hooked.
+ */
 event_response_t unixsocketmon::sock_send_msg_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     uint32_t family_type;
-    if (!get_socket_family_type(drakvuf, info, &family_type))
-        return VMI_EVENT_RESPONSE_NONE;
+    if (get_socket_family_type(drakvuf, info, &family_type) && !protocol_sends(family_type))
+        record_send(drakvuf, info, family_type);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+/*
+ * int inet_sendmsg(struct socket *sock, struct msghdr *msg, size_t size)
+ * and the same for inet6, unix stream and unix datagram sockets
+ */
+event_response_t unixsocketmon::protocol_send_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    uint32_t family_type;
+    if (get_socket_family_type(drakvuf, info, &family_type) && protocol_sends(family_type))
+        record_send(drakvuf, info, family_type);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+void unixsocketmon::record_send(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t family_type)
+{
     uint64_t size = 0;
     auto message = get_socket_message(drakvuf, info, &size);
 
@@ -485,7 +519,6 @@ event_response_t unixsocketmon::sock_send_msg_cb(drakvuf_t drakvuf, drakvuf_trap
     read_message_name(drakvuf, info, drakvuf_get_function_argument(drakvuf, info, 2), family_type, address_use::send, ep);
 
     print_message(drakvuf, info, family_type, ep, size, message);
-    return VMI_EVENT_RESPONSE_NONE;
 }
 
 // A message's record, sent or received: its endpoints, size and first
@@ -829,6 +862,23 @@ bool unixsocketmon::find_iov_iter_layout(drakvuf_t drakvuf)
         && drakvuf_get_kernel_struct_member_rva(drakvuf, "iovec", "iov_len", &iovec_iov_len);
 }
 
+// All of them or none: the sends of a family are recorded in one place
+std::vector<std::unique_ptr<libhook::SyscallHook>> unixsocketmon::hook_protocol_sends(std::initializer_list<const char*> functions)
+{
+    std::vector<std::unique_ptr<libhook::SyscallHook>> hooks;
+    for (const char* function : functions)
+    {
+        auto hook = createSyscallHook(function, &unixsocketmon::protocol_send_cb, "sock_sendmsg");
+        if (!hook)
+        {
+            fprintf(stderr, "[UNIXSOCKETMON] Failed to hook %s, a sendmmsg to one address is recorded as its first message\n", function);
+            return {};
+        }
+        hooks.push_back(std::move(hook));
+    }
+    return hooks;
+}
+
 /*
  * The family is required: without it there is nothing to print. The message
  * is not: a profile this cannot read the iterator from still gets one record
@@ -861,15 +911,22 @@ unixsocketmon::unixsocketmon(drakvuf_t drakvuf, const unixsocketmon_config* conf
      * Not sock_sendmsg itself: net/socket.c inlines it into __sys_sendto,
      * ____sys_sendmsg and sock_write_iter, so a breakpoint on the exported
      * copy saw no send at all on Ubuntu 22.04's 5.15 kernel. The LSM hook it
-     * calls first is in another file, takes the same socket and message,
-     * and runs for every send. A kernel built without LSM hooks has no such
-     * function, and there sock_sendmsg is the next best place.
+     * calls first is in another file and takes the same socket and message.
+     * It does not run for every send: ____sys_sendmsg leaves it out for a
+     * message of a sendmmsg() that goes where the one before went, so a
+     * thousand datagrams were one record. The protocols' own functions, which
+     * sock->ops leads to, see each one. A kernel built without LSM hooks has no
+     * such function, and there sock_sendmsg is the next best place.
      */
     sockethook = createSyscallHook("security_socket_sendmsg", &unixsocketmon::sock_send_msg_cb, "sock_sendmsg");
     if (!sockethook)
         sockethook = createSyscallHook("sock_sendmsg", &unixsocketmon::sock_send_msg_cb);
     if (!sockethook)
         fprintf(stderr, "[UNIXSOCKETMON] Failed to hook security_socket_sendmsg and sock_sendmsg\n");
+    inet_sendhooks = hook_protocol_sends({ "inet_sendmsg" });
+    inet6_sendhooks = hook_protocol_sends({ "inet6_sendmsg" });
+    // unix_seqpacket_sendmsg is a check before unix_dgram_sendmsg
+    unix_sendhooks = hook_protocol_sends({ "unix_stream_sendmsg", "unix_dgram_sendmsg" });
 
     // The rest of a socket's life, for what the syscall plugin would have:
     // where it is bound and listens, what it accepts, what it receives.

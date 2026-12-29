@@ -105,7 +105,9 @@
 #ifndef UNIXSOCKETMON_H
 #define UNIXSOCKETMON_H
 
+#include <initializer_list>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <variant>
@@ -201,6 +203,7 @@ public:
     addr_t msghdr_msg_namelen = 0;
 
     std::unique_ptr<libhook::SyscallHook> sockethook;
+    std::vector<std::unique_ptr<libhook::SyscallHook>> inet_sendhooks, inet6_sendhooks, unix_sendhooks;
     std::unique_ptr<libhook::SyscallHook> connecthook;
     std::unique_ptr<libhook::SyscallHook> bindhook;
     std::unique_ptr<libhook::SyscallHook> listenhook;
@@ -211,6 +214,7 @@ public:
 
     unixsocketmon(drakvuf_t drakvuf, const unixsocketmon_config* config, output_format_t output);
     event_response_t sock_send_msg_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t protocol_send_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t connect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t bind_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t listen_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -222,7 +226,12 @@ public:
     std::vector<uint8_t> read_message(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const iter_snapshot& iter, uint64_t wanted);
     void print_message(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t family, const socket_endpoints& ep,
         uint64_t size, const std::vector<uint8_t>& message);
+    bool protocol_sends(uint32_t family) const;
+    void record_send(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t family_type);
+    std::vector<std::unique_ptr<libhook::SyscallHook>> hook_protocol_sends(std::initializer_list<const char*> functions);
+    // Of the socket that is the hooked function's first argument, or of another
     bool get_socket_family_type(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t* family_type);
+    bool get_socket_family_type(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sock, uint32_t* family_type);
     bool find_iov_iter_layout(drakvuf_t drakvuf);
     void find_endpoint_layout(drakvuf_t drakvuf);
 
