@@ -129,6 +129,9 @@ static constexpr const char* UNKNOWN_NAME = "<UNKNOWN>";
 static constexpr const char* WRITE_LOST =
     "A write is past the extraction cap or could not be stored; the copy is incomplete";
 
+static constexpr const char* EOF_LOST =
+    "The end of the file is set past the extraction cap; the copy is incomplete";
+
 /*****************************************************************************
  *                               Hook handlers                               *
  *****************************************************************************/
@@ -345,7 +348,7 @@ event_response_t win_fileextractor::setinformation_cb(drakvuf_t,
             // Any 64-bit number, and the guest's kernel has not accepted it yet.
             // What is written below the cap is still copied.
             if (!grow_copy(size, task->new_eof, 0))
-                mark_incomplete(info, *task, "The end of the file is set past the extraction cap; the copy is incomplete");
+                mark_incomplete(info, *task, EOF_LOST);
             else if (truncate(file.data(), task->new_eof))
             {
                 remove_task(info, *task, "Failed to extend backing file");
@@ -557,7 +560,7 @@ void win_fileextractor::defer_write(vmi_instance_t vmi, drakvuf_trap_info_t* inf
 
 void win_fileextractor::apply_deferred_writes(drakvuf_trap_info_t* info, task_t& task)
 {
-    if (task.idx && !task.error)
+    if (task.idx)
         for (const auto& [offset, data]: task.deferred_writes)
             if (!save_file_chunk_rb(task.idx, offset, data.data(), data.size()))
                 mark_incomplete(info, task, WRITE_LOST);
@@ -698,7 +701,8 @@ event_response_t win_fileextractor::createsection_cb(drakvuf_t,
     if (!is_handle_valid(handle) || (drakvuf_get_function_argument(drakvuf, info, 6) & SEC_IMAGE))
         return VMI_EVENT_RESPONSE_NONE;
 
-    follow_unseen_change(info, handle, task_t::task_reason::createsection);
+    if (auto task = follow_unseen_change(info, handle, task_t::task_reason::createsection))
+        task->mapped = true;
     return VMI_EVENT_RESPONSE_NONE;
 }
 
@@ -720,16 +724,19 @@ event_response_t win_fileextractor::copyfilechunk_cb(drakvuf_t,
     return VMI_EVENT_RESPONSE_NONE;
 }
 
-// The file is or will be written to in a way that has no data here: it is copied at its last close
-void win_fileextractor::follow_unseen_change(drakvuf_trap_info_t* info, handle_t handle,
+// The file is or will be written to in a way that has no data here: it is copied at its last close,
+// also when there is a copy of what it was before
+task_t* win_fileextractor::follow_unseen_change(drakvuf_trap_info_t* info, handle_t handle,
     task_t::task_reason reason)
 {
     if (!is_handle_valid(handle))
-        return;
+        return nullptr;
 
     vmi_lock_guard vmi(drakvuf);
-    if (auto task = get_task(vmi, info, handle, reason))
+    auto task = get_task(vmi, info, handle, reason);
+    if (task)
         task->changed_unseen = true;
+    return task;
 }
 
 //
@@ -2105,11 +2112,13 @@ task_t* win_fileextractor::add_task(drakvuf_trap_info_t* info, handle_t handle, 
 // A file that is still open, and is not followed to its close
 void win_fileextractor::finish_open_task(task_t& task)
 {
-    if (task.error)
-        return;
-
-    if (task.changed_unseen && !task.extracted)
-        print_task_failure(task, "The file was written to without NtWriteFile, and no close of it was seen; the file is not extracted");
+    if (task.changed_unseen)
+    {
+        print_task_failure(task, task.extracted ?
+            "The file was changed after it was copied, and no close of it was seen; the copy is incomplete" :
+            "The file was written to without NtWriteFile, and no close of it was seen; the file is not extracted");
+        task.incomplete = true;
+    }
 
     calc_checksum(task);
     update_file_metadata(nullptr, task);
@@ -2152,6 +2161,7 @@ event_response_t win_fileextractor::delete_process_cb(drakvuf_t, drakvuf_trap_in
 
     createfile_ret_hooks.forget_process(pid);
     writefile_ret_hooks.forget_process(pid);
+    eof_ret_hooks.forget_process(pid);
 
     for (auto it = tasks.begin(); it != tasks.end();)
     {
@@ -2350,7 +2360,7 @@ void win_fileextractor::close_cb_handle_unextracted(drakvuf_trap_info_t* info,
     if (task->changed_unseen && !task->injection_in_flight())
     {
         task->stage(task_t::stage_t::pending);
-        if (is_still_mapped(vmi, info, *task))
+        if (task->mapped && is_still_mapped(vmi, info, *task))
             mark_incomplete(info, *task, "The file is still mapped for writing at its last close; the copy is incomplete");
     }
     else if (task->reason == task_t::task_reason::write && !task->injection_in_flight())
@@ -2385,11 +2395,11 @@ void win_fileextractor::close_cb_handle_unextracted(drakvuf_trap_info_t* info,
 
     auto status = dispatch_task(vmi, info, *task);
 
+    // Said already, and there is no copy a record could be of
     if (error::error == status || error::none == status)
     {
-        task->stage(task_t::stage_t::finished);
-        task->error = true;
-        status = error::success;
+        remove_task(info, *task);
+        return;
     }
 
     if (error::zero_size == status)
@@ -2434,16 +2444,15 @@ void win_fileextractor::close_cb_handle_unextracted(drakvuf_trap_info_t* info,
 void win_fileextractor::close_cb_handle_extracted(drakvuf_trap_info_t* info,
     task_t* task)
 {
-    if (task->error)
+    // The copy is what the file was, and what was written to it since: the file is copied once more as
+    // it is now. Both are kept, since what is gone from the file may be what mattered.
+    if (task->changed_unseen)
     {
-        PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] [%d:%d]"
-            "Skip on task error state\n"
-            , info->event_uid
-            , info->attached_proc_data.pid, info->attached_proc_data.tid
-            , task->target.ret_pid, (int)task->stage()
-        );
-        // No need to restore registsers because not in return from injection
-        remove_task(info, *task, nullptr, false);
+        calc_checksum(*task);
+        update_file_metadata(nullptr, *task);
+        print_file_information(info, *task);
+        task->start_over();
+        close_cb_handle_unextracted(info, task);
         return;
     }
 
@@ -2510,11 +2519,68 @@ task_t* win_fileextractor::get_task_for_eof(vmi_instance_t vmi,
         return nullptr;
 
     task_t* task = get_task(vmi, info, handle, task_t::task_reason::write);
-    if (!task || is_task_busy(info, task, "Skip NtSetInformationFile"))
+    if (!task)
         return nullptr;
+
+    if (task->extracted || is_task_busy(info, task, "Skip NtSetInformationFile"))
+    {
+        hook_eof_return(info, *task, eof, false);
+        return nullptr;
+    }
 
     task->new_eof = eof;
     return task;
+}
+
+// The end of a file that has a copy already, or is being copied. It is not the kernel's yet.
+void win_fileextractor::hook_eof_return(drakvuf_trap_info_t* info, task_t& task, uint64_t eof, bool allocation)
+{
+    auto hook = createReturnHook<eof_result_t>(info, &win_fileextractor::eof_ret_cb);
+    if (!hook)
+        return;
+    auto params = libhook::GetTrapParams<eof_result_t>(hook->trap_);
+    params->file_obj = task.file_obj;
+    params->task_number = task.number;
+    params->eof = eof;
+    params->allocation = allocation;
+
+    follow_to_return(info, eof_ret_hooks, std::move(hook));
+}
+
+event_response_t win_fileextractor::eof_ret_cb(drakvuf_t, drakvuf_trap_info_t* info)
+{
+    auto params_copy = *libhook::GetTrapParams<eof_result_t>(info);
+    eof_ret_hooks.erase(make_hook_id(info, params_copy.target_rsp));
+
+    auto it = tasks.find(params_copy.file_obj);
+    if (FAILED(info->regs->rax) || it == tasks.end() || it->second->number != params_copy.task_number)
+        return VMI_EVENT_RESPONSE_NONE;
+
+    task_t& task = *it->second;
+    // Whether the copy that is being made has the old end or the new one is not known
+    if (task.injection_in_flight())
+    {
+        task.changed_unseen = true;
+        return VMI_EVENT_RESPONSE_NONE;
+    }
+
+    const auto file = get_data_filename(this->dump_folder, task.idx);
+    struct stat copy = {};
+    if (!task.extracted || stat(file.data(), &copy))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    const uint64_t size = copy.st_size;
+    // Cut off in the guest. The copy keeps it, and a second one is made at the close.
+    if (params_copy.eof < size)
+        task.changed_unseen = true;
+    else if (params_copy.eof > size && !params_copy.allocation)
+    {
+        if (!grow_copy(size, params_copy.eof, 0))
+            mark_incomplete(info, task, EOF_LOST);
+        else if (truncate(file.data(), params_copy.eof))
+            mark_incomplete(info, task, WRITE_LOST);
+    }
+    return VMI_EVENT_RESPONSE_NONE;
 }
 
 task_t* win_fileextractor::setinformation_cb_get_task(drakvuf_trap_info_t* info)
@@ -2553,6 +2619,18 @@ task_t* win_fileextractor::setinformation_cb_get_task(drakvuf_trap_info_t* info)
         case FILE_END_OF_FILE_INFORMATION:
             task = get_task_for_eof(vmi, info, handle, fileinfo);
             break;
+
+        // Less than the file has cuts it off, more says nothing about its end
+        case FILE_ALLOCATION_INFORMATION:
+            if (is_handle_valid(handle) && tasks.count(get_file_object(info, handle)))
+                task = get_task(vmi, info, handle, task_t::task_reason::invalid);
+            if (task)
+            {
+                uint64_t allocation = 0;
+                if (get_write_offset(vmi, info, fileinfo, &allocation))
+                    hook_eof_return(info, *task, allocation, true);
+            }
+            return nullptr;
     }
 
     if (task && task->extracted)
@@ -2597,17 +2675,6 @@ task_t* win_fileextractor::writefile_cb_get_task(drakvuf_trap_info_t* info)
             defer_write(vmi, info, *task);
             return nullptr;
         }
-    }
-
-    if (task && task->error)
-    {
-        PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] [%d:%d]"
-            "Skip on task error state\n"
-            , info->event_uid
-            , info->attached_proc_data.pid, info->attached_proc_data.tid
-            , task->target.ret_pid, (int)task->stage()
-        );
-        return nullptr;
     }
 
     return task;

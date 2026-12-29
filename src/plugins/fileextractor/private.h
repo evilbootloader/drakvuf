@@ -175,6 +175,7 @@ namespace fileextractor_ns
 {
 #define FILE_DISPOSITION_INFORMATION 13
 #define FILE_DISPOSITION_INFORMATION_EX 64
+#define FILE_ALLOCATION_INFORMATION 19
 #define FILE_END_OF_FILE_INFORMATION 20
 #define FILE_DELETE_ON_CLOSE 0x1000
 #define FILE_WRITE_DATA 2
@@ -425,8 +426,8 @@ public:
     bool extracted{false}; // indicates whether the file has been extracted from the guest system.
     bool append{false};    // indicates whether the file was opened with only the FILE_APPEND_DATA flag. If so, ByteOffset is ignored.
     bool closed{false};    // indicates whether the file handle was closed.
+    bool mapped{false};    // a section of the file was made that can be written to.
     bool changed_unseen{false};    // the file has or may get data that no hook sees: only a new copy of all of it has it
-    bool error{false};    // indicates whether error occurred.
 
     // Other threads' operations on the handle while an injected call of the task is in
     // flight, applied once the extraction is done: the file offset and the data of the
@@ -561,6 +562,18 @@ public:
         }
     }
 
+    // The copy there is stays as it is: the file is extracted again, into another one
+    void start_over()
+    {
+        idx = 0;
+        extracted = false;
+        incomplete = false;
+        file_size = 0;
+        file_offset = 0;
+        file_sha256.clear();
+        stage(stage_t::pending);
+    }
+
     // Every stage but pending and finished waits for the return of the call
     // injected on the task's thread (target)
     bool injection_in_flight()
@@ -634,6 +647,14 @@ struct writefile_result_t : public PluginResult
     // The task when the call was made, it may extract the file at the return
     addr_t file_obj;
     uint64_t task_number;
+};
+
+struct eof_result_t : public PluginResult
+{
+    addr_t file_obj = 0;
+    uint64_t task_number = 0;
+    uint64_t eof = 0;
+    bool allocation = false;    // FILE_ALLOCATION_INFORMATION
 };
 
 struct IO_STATUS_BLOCK_32

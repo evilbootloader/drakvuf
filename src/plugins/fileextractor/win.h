@@ -176,6 +176,7 @@ private:
     std::unique_ptr<libhook::SyscallHook> delete_process_hook;
     pending_returns<std::unique_ptr<libhook::ReturnHook>> createfile_ret_hooks;
     pending_returns<std::unique_ptr<libhook::ReturnHook>> writefile_ret_hooks;
+    pending_returns<std::unique_ptr<libhook::ReturnHook>> eof_ret_hooks;
 
     /* VA of functions to be injected */
     addr_t queryvolumeinfo_va = 0;
@@ -194,12 +195,13 @@ private:
     event_response_t setinformation_cb(drakvuf_t, drakvuf_trap_info_t*);
     event_response_t writefile_cb(drakvuf_t, drakvuf_trap_info_t*);
     event_response_t writefile_ret_cb(drakvuf_t, drakvuf_trap_info_t*);
+    event_response_t eof_ret_cb(drakvuf_t, drakvuf_trap_info_t*);
     void writefile_cb_impl(drakvuf_t, drakvuf_trap_info_t*, task_t&, uint64_t, uint64_t);
     event_response_t close_cb(drakvuf_t, drakvuf_trap_info_t*);
     event_response_t createsection_cb (drakvuf_t, drakvuf_trap_info_t*);
     event_response_t writefilegather_cb(drakvuf_t, drakvuf_trap_info_t*);
     event_response_t copyfilechunk_cb(drakvuf_t, drakvuf_trap_info_t*);
-    void follow_unseen_change(drakvuf_trap_info_t*, handle_t, task_t::task_reason);
+    task_t* follow_unseen_change(drakvuf_trap_info_t*, handle_t, task_t::task_reason);
     event_response_t createfile_cb (drakvuf_t, drakvuf_trap_info_t*);
     event_response_t openfile_cb (drakvuf_t, drakvuf_trap_info_t*);
     event_response_t delete_process_cb(drakvuf_t, drakvuf_trap_info_t*);
@@ -299,6 +301,7 @@ private:
         handle_t handle, addr_t fileinfo, uint32_t fileinfoclass);
     task_t* get_task_for_eof(vmi_instance_t, drakvuf_trap_info_t*,
         handle_t handle, addr_t fileinfo);
+    void hook_eof_return(drakvuf_trap_info_t*, task_t&, uint64_t eof, bool allocation);
     task_t* setinformation_cb_get_task(drakvuf_trap_info_t*);
     task_t* writefile_cb_get_task(drakvuf_trap_info_t*);
 
