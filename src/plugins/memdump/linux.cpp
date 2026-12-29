@@ -257,6 +257,10 @@ event_response_t linux_memdump::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_
     if (!get_pt_regs_and_nr(drakvuf, info, &pt_regs_addr, &nr))
         return VMI_EVENT_RESPONSE_NONE;
 
+    // Any 64-bit program can make the same call by its x32 number
+    bool x32 = false;
+    nr = linux_compat::x64_number(nr, &x32);
+
     // Filter for memory-related syscalls only, the others return without the lock
     if (!is_memory_syscall(nr))
         return VMI_EVENT_RESPONSE_NONE;

@@ -360,8 +360,12 @@ START_TEST(test_linux_numbers_of_the_64_bit_entry)
     ck_assert(x32);
     ck_assert_uint_eq(linux_compat::x64_number(0x40000223, &x32), 328);
 
+    // mprotect, and rt_sigaction by x32's first own number
+    ck_assert_uint_eq(linux_compat::x64_number(0x4000000a, &x32), 10);
+    ck_assert(x32);
+    ck_assert_uint_eq(linux_compat::x64_number(0x40000200, &x32), 13);
+
     // Not a syscall of either: -1 is what a tracer writes to have none run
-    ck_assert_uint_gt(linux_compat::x64_number(0x40000200, &x32), 0x1000);
     ck_assert_uint_eq(linux_compat::x64_number(0xffffffffffffffff, &x32), 0xffffffff);
     ck_assert(!x32);
 }

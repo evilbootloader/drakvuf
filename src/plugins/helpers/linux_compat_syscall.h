@@ -120,6 +120,7 @@
 #include <utility>
 
 #include <libdrakvuf/libdrakvuf.h>
+#include "plugins/helpers/linux_x32_syscall.h"
 #include "plugins/helpers/vmi_lock_guard.h"
 
 namespace linux_compat
@@ -382,47 +383,16 @@ inline void to_x64_args(uint64_t i386_nr, uint64_t args[6])
 }
 
 /*
- * x32, the 64-bit entry's other ABI: a 64-bit process sets bit 30 of the
- * number. Pointers and arguments are as in x86-64, but an iovec has the 32-bit
- * layout. Whether the kernel has the ABI is its build's choice; without it the
- * call fails.
- */
-static constexpr uint32_t X32_SYSCALL_BIT = 0x40000000;
-static constexpr uint32_t X32_SYSCALLS = 1024;
-
-// The x32 syscalls the plugins handle that have a number of their own. The
-// others below 512 have the x86-64 one.
-struct x32_number
-{
-    uint16_t x32;
-    uint16_t x64;
-};
-
-inline const x32_number x32_numbers[] =
-{
-    { 515, 19 },        // readv
-    { 516, 20 },        // writev
-    { 534, 295 },       // preadv
-    { 535, 296 },       // pwritev
-    { 546, 327 },       // preadv2
-    { 547, 328 },       // pwritev2
-};
-
-/*
  * The x86-64 syscall that number `nr` of do_syscall_64 is, and whether it was
- * made as an x32 one. The kernel looks at the low 32 bits alone. A number it
+ * made as an x32 one: then pointers and arguments are as in x86-64, but an
+ * iovec has the 32-bit layout. The kernel looks at the low 32 bits alone. A number it
  * has no syscall for stays one that no plugin knows.
  */
 inline uint64_t x64_number(uint64_t nr, bool* x32)
 {
     const uint32_t low = static_cast<uint32_t>(nr);
-    *x32 = low >= X32_SYSCALL_BIT && low - X32_SYSCALL_BIT < X32_SYSCALLS;
-    if (!*x32)
-        return low;
-    for (const auto& n : x32_numbers)
-        if (n.x32 == low - X32_SYSCALL_BIT)
-            return n.x64;
-    return low - X32_SYSCALL_BIT < 512 ? low - X32_SYSCALL_BIT : low;
+    *x32 = linux_x32::is_x32(low);
+    return *x32 ? linux_x32::to_x64(low) : low;
 }
 
 } // namespace linux_compat
