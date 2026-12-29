@@ -332,7 +332,46 @@ START_TEST(test_registry_path)
     ck_assert_str_eq(path, "\\REGISTRY\\MACHINE\\Software\\Run");
     g_free(path);
 
+    // The longest name, one with characters that take two bytes in the guest, and one of code points below 256
+    char* longest = g_strnfill(255, 'k');
+    char* expected = g_strdup_printf("\\REGISTRY\\\u0416\uFFFD?\u20AC\\\u00DCber?\\%s", longest);
+    static const uint16_t wide[] = { 0x416, 0xD800, 0, 0x20AC };
+    guest_key(0, longest, 255, true);
+    guest_key(1, "\xDC" "ber\0", 5, true);
+    guest_key(2, wide, sizeof(wide), false);
+    path = guest_key_path(drakvuf);
+    ck_assert(path != NULL);
+    ck_assert_str_eq(path, expected);
+    g_free(path);
+    g_free(longest);
+    g_free(expected);
+
+    uint16_t wide_longest[255];
+    for (size_t i = 0; i < G_N_ELEMENTS(wide_longest); i++)
+        wide_longest[i] = 0x20AC;
+    guest_key(0, wide_longest, sizeof(wide_longest), false);
+    path = guest_key_path(drakvuf);
+    ck_assert(path != NULL);
+    ck_assert_uint_eq(g_utf8_strlen(strrchr(path, '\\') + 1, -1), 255);
+    g_free(path);
+
+    // A name that cannot be read is said to be one, and the keys above it are still named
+    guest_key(0, "Run", 3, true);
+    guest_key(1, "Software", 8, true);
+    guest_key(2, "MACHINE", 7, true);
+    kcbs[1].name = 0x666000;
+    path = guest_key_path(drakvuf);
+    ck_assert_str_eq(path, "\\REGISTRY\\MACHINE\\" UNREADABLE_NAME "\\Run");
+    g_free(path);
+
+    // Not a key: nothing of it can be read
+    for (size_t i = 0; i < G_N_ELEMENTS(kcbs); i++)
+        kcbs[i].name = 0x666000;
+    ck_assert(guest_key_path(drakvuf) == NULL);
+
     // A key that is its own parent
+    guest_key(0, "Run", 3, true);
+    guest_key(1, "Software", 8, true);
     kcbs[1].parent = KCB(1);
     guest.reads_max = 50000;
     path = guest_key_path(drakvuf);

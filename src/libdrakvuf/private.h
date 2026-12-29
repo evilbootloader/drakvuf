@@ -340,6 +340,9 @@ static inline void drakvuf_reader_unlock(drakvuf_t drakvuf)
  */
 #define GUEST_LIST_MAX 65536
 
+// What stands for a name in the guest that is there and cannot be read
+#define UNREADABLE_NAME "[unreadable by DRAKVUF]"
+
 struct breakpoint
 {
     addr_t pa;

@@ -131,6 +131,51 @@
 // The registry has no deeper keys. The chain of parents is guest memory and may have no end
 #define MAX_KEY_DEPTH                   512
 
+// Bytes of a key's name: 256 characters
+#define MAX_KEY_NAME                    512
+
+// The kernel keeps a name with one byte per character, its code point, where all of them fit: "compressed"
+static char* key_name_to_utf8( uint8_t* name, size_t length, bool compressed )
+{
+    if ( !compressed )
+    {
+        unicode_string_t in = { .length = length, .contents = name, .encoding = "UTF-16LE" };
+        unicode_string_t out;
+
+        if ( VMI_SUCCESS != vmi_convert_str_encoding( &in, &out, "UTF-8" ) )
+            return NULL;
+
+        // Also a NUL, which a key's name can have, and which would end it here
+        for ( size_t i=0 ; i < out.length ; i++ )
+        {
+            if ( ( out.contents[ i ] < 32 ) || ( out.contents[ i ] == 127 ) )
+                out.contents[ i ] = '?' ;
+        }
+
+        return (char*)out.contents ;
+    }
+
+    char* utf8 = (char*)g_try_malloc0( length * 2 + 1 );
+    char* p = utf8 ;
+
+    for ( size_t i=0 ; utf8 && i < length ; i++ )
+    {
+        const uint8_t c = name[ i ];
+
+        if ( ( c < 32 ) || ( c >= 127 && c < 160 ) )
+            *p++ = '?' ;
+        else if ( c < 127 )
+            *p++ = c ;
+        else
+        {
+            *p++ = 0xC0 | ( c >> 6 );
+            *p++ = 0x80 | ( c & 0x3F );
+        }
+    }
+
+    return utf8 ;
+}
+
 static char* win_reg_keycontrolblock_path( drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t p_key_control_block )
 {
     status_t vmi_status ;
@@ -146,37 +191,26 @@ static char* win_reg_keycontrolblock_path( drakvuf_t drakvuf, drakvuf_trap_info_
 
     if ( ( vmi_status == VMI_SUCCESS ) && p_name_control_block )
     {
+        // _CM_NAME_CONTROL_BLOCK begins with the bit Compressed, and is read from there to NameLength at once
+        uint8_t head[ 64 ];
         uint16_t name_length = 0 ;
+        const addr_t length_offset = drakvuf->offsets[ CM_KEY_NAMELENGTH ];
 
-        ctx.addr = p_name_control_block + drakvuf->offsets[ CM_KEY_NAMELENGTH ] ;
+        ctx.addr = p_name_control_block ;
 
-        if ( vmi_read_16( vmi, &ctx, &name_length ) == VMI_SUCCESS )
+        if ( length_offset + sizeof( name_length ) <= sizeof( head ) &&
+            vmi_read( vmi, &ctx, length_offset + sizeof( name_length ), head, NULL ) == VMI_SUCCESS )
         {
-            if ( name_length && ( name_length < 240 ) )
+            memcpy( &name_length, head + length_offset, sizeof( name_length ) );
+
+            if ( name_length && ( name_length <= MAX_KEY_NAME ) )
             {
-                char* buf_ret = (char*)g_try_malloc0( name_length + 1 );
+                uint8_t name[ MAX_KEY_NAME ];
 
-                if ( buf_ret )
-                {
-                    ctx.addr = p_name_control_block + drakvuf->offsets[ CM_KEY_NAMEBUFFER] ;
+                ctx.addr = p_name_control_block + drakvuf->offsets[ CM_KEY_NAMEBUFFER] ;
 
-                    if ( VMI_SUCCESS == vmi_read( vmi, &ctx, name_length, buf_ret, NULL ) )
-                    {
-                        int i ;
-
-                        for ( i=0 ; i< name_length ; i++ )
-                        {
-                            if ( ( buf_ret[ i ] < 32 ) || ( buf_ret[ i ] > 126 ) )
-                                buf_ret[ i ] = '?' ;
-                        }
-
-                        buf_ret[ name_length ] = 0 ;
-
-                        return buf_ret ;
-                    }
-
-                    g_free( buf_ret );
-                }
+                if ( VMI_SUCCESS == vmi_read( vmi, &ctx, name_length, name, NULL ) )
+                    return key_name_to_utf8( name, name_length, head[ 0 ] & 1 );
             }
 #ifdef DRAKVUF_DEBUG
             else
@@ -207,12 +241,15 @@ static gchar* win_reg_keybody_path( drakvuf_t drakvuf, drakvuf_trap_info_t* info
     {
         GSList* key_path_list = NULL ;
         unsigned depth = 0 ;
+        bool named = false ;
 
         while ( ( vmi_status == VMI_SUCCESS ) && p_key_control_block && depth++ < MAX_KEY_DEPTH )
         {
             char* key_path = win_reg_keycontrolblock_path( drakvuf, info, p_key_control_block );
-            if ( !key_path )
-                break;
+            if ( key_path )
+                named = true ;
+            else
+                key_path = g_strdup( UNREADABLE_NAME );
 
             /*
              * struct _CM_KEY_CONTROL_BLOCK
@@ -252,6 +289,13 @@ static gchar* win_reg_keybody_path( drakvuf_t drakvuf, drakvuf_trap_info_t* info
                 g_free(buf_ret);
                 buf_ret = new_buf_ret;
             }
+        }
+
+        // Not a key at all
+        if ( !named )
+        {
+            g_free( buf_ret );
+            buf_ret = NULL ;
         }
 
         g_slist_free( key_path_list );
