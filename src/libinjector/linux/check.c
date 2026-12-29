@@ -34,11 +34,30 @@ START_TEST(test_read_length_is_bounded)
 }
 END_TEST
 
+// And how often it returns something is up to the guest, too
+START_TEST(test_read_file_is_bounded)
+{
+    struct linux_injector injector = { 0 };
+    x86_registers_t regs = { .rax = FILE_BUF_SIZE };
+
+    injector.buffer.total_processed = READ_FILE_MAX - FILE_BUF_SIZE;
+    ck_assert(call_read_syscall_cb(&injector, &regs));
+    injector.buffer.total_processed += injector.buffer.len;
+
+    // Its end is still seen
+    regs.rax = 0;
+    ck_assert(call_read_syscall_cb(&injector, &regs));
+    regs.rax = 1;
+    ck_assert(!call_read_syscall_cb(&injector, &regs));
+}
+END_TEST
+
 int main(void)
 {
     Suite* s = suite_create("linux injector");
     TCase* tc_core = tcase_create("Core");
     tcase_add_test(tc_core, test_read_length_is_bounded);
+    tcase_add_test(tc_core, test_read_file_is_bounded);
     suite_add_tcase(s, tc_core);
 
     SRunner* sr = srunner_create(s);

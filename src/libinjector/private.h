@@ -113,6 +113,9 @@
 #define vmi_free_unicode_str g_free
 #endif
 
+// readfile ends with an error above this size: the guest says when its file is at an end, and this is Dom0's disk
+#define READ_FILE_MAX (256UL << 20)
+
 typedef enum
 {
     INJECT_RESULT_SUCCESS,

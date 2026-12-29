@@ -312,6 +312,13 @@ static bool process_read_file(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint
         PRINT_DEBUG("Number of bytes read by ReadFile is greater than the buffer size, truncating.\n");
     }
 
+    injector->host_file_size += *num_bytes;
+    if (injector->host_file_size > READ_FILE_MAX)
+    {
+        fprintf(stderr, "The guest's file has more than %lu bytes\n", READ_FILE_MAX);
+        return false;
+    }
+
     fwrite(buf + FILE_BUF_RESERVED, *num_bytes, 1, injector->host_file);
 
     return true;

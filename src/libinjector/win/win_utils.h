@@ -176,6 +176,7 @@ struct injector
     size_t binary_size, payload_size;
     uint32_t file_handle;
     FILE* host_file;
+    size_t host_file_size;
     unicode_string_t* expanded_target;
 
     // For process doppelganging shellcode

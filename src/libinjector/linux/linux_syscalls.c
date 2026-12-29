@@ -383,6 +383,12 @@ bool call_read_syscall_cb(linux_injector_t injector, x86_registers_t* regs)
         return false;
     }
 
+    if (injector->buffer.total_processed + regs->rax > READ_FILE_MAX)
+    {
+        fprintf(stderr, "The guest's file has more than %lu bytes\n", READ_FILE_MAX);
+        return false;
+    }
+
     injector->buffer.len = regs->rax;
     PRINT_DEBUG("Chunk read successful (%ld)\n", injector->buffer.len);
 
