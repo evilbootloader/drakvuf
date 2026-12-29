@@ -241,6 +241,38 @@ static std::string utf16le_to_utf8(const uint8_t* buf, size_t units)
     return out;
 }
 
+std::optional<std::string> format_sid(const uint8_t* buf, size_t len)
+{
+    if (len < 8 || buf[0] != 1 || buf[1] > 15 || len < 8 + buf[1] * size_t(4))
+        return {};
+    uint64_t authority = 0;
+    for (size_t i = 2; i < 8; ++i)
+        authority = authority << 8 | buf[i];
+    std::string out = "S-1-" + std::to_string(authority);
+    for (size_t i = 0; i < buf[1]; ++i)
+    {
+        uint32_t sub;
+        memcpy(&sub, buf + 8 + 4 * i, sizeof(sub));
+        out += "-" + std::to_string(sub);
+    }
+    return out;
+}
+
+std::optional<process_entry> parse_process_entry(const uint8_t* buf, size_t len, bool is32bit, bool wide)
+{
+    const size_t at = is32bit ? 36 : 44;
+    const size_t width = wide ? 2 : 1;
+    if (len < at + width)
+        return {};
+    process_entry out;
+    memcpy(&out.pid, buf + 8, sizeof(out.pid));
+    size_t units = 0;
+    while (units < 260 && at + (units + 1) * width <= len && (buf[at + units * width] || (wide && buf[at + units * width + 1])))
+        ++units;
+    out.name = wide ? utf16le_to_utf8(buf + at, units) : std::string(reinterpret_cast<const char*>(buf + at), units);
+    return out;
+}
+
 // The characters of the string whose counts, `width` bytes each, are at `at`,
 // its NUL included; 0 where there is none
 static size_t ndr_string_at(const uint8_t* buf, size_t len, size_t at, size_t width)

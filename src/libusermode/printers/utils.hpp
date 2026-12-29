@@ -136,6 +136,27 @@ std::optional<std::string> format_sockaddr(const uint8_t* buf, size_t len, bool 
 bool parse_ansi_string(const uint8_t* buf, size_t len, bool is32bit, uint16_t* length, uint64_t* buffer);
 
 /*
+ * A SID as text, "S-1-5-32-544": revision, the number of its subauthorities
+ * (15 at most), a 48-bit big-endian authority, and those. Nothing for fewer
+ * bytes than it has, or for another revision.
+ */
+constexpr size_t MAX_SID_BYTES = 8 + 15 * 4;
+std::optional<std::string> format_sid(const uint8_t* buf, size_t len);
+
+/*
+ * th32ProcessID and szExeFile of a PROCESSENTRY32 (`wide`: PROCESSENTRY32W).
+ * Its th32DefaultHeapID is a pointer wide, so what follows is 8 bytes further
+ * on in a 64-bit process. Nothing when the name is not there.
+ */
+struct process_entry
+{
+    uint32_t pid;
+    std::string name;
+};
+constexpr size_t MAX_PROCESS_ENTRY_BYTES = 44 + 260 * 2;
+std::optional<process_entry> parse_process_entry(const uint8_t* buf, size_t len, bool is32bit, bool wide);
+
+/*
  * The wide [string] parameters of a marshalled RPC request, in their order, as
  * UTF-8. Each is its maximum count, its offset (0) and its actual count, all
  * 32-bit or, where the two sides speak NDR64, 64-bit, and then that many

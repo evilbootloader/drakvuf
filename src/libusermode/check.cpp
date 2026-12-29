@@ -393,6 +393,24 @@ START_TEST(test_structure_arguments)
 }
 END_TEST
 
+START_TEST(test_filled_structure_arguments)
+{
+    // What the call fills is read at its return, beside the argument
+    auto next = test_parse_dll_entry("kernel32.dll,Process32NextW,log,hSnapshot:lpvoid,lppe:pprocessentry32w");
+    ck_assert(dynamic_cast<const ProcessEntryPrinter*>(next.argument_printers[1].get()) != nullptr);
+    ck_assert(!next.argument_printers[1]->reads_output());
+    ck_assert(next.argument_printers[0]->fields(nullptr, nullptr, 0x1000).empty());
+    auto cursor = test_parse_dll_entry("user32.dll,GetCursorPos,log,lpPoint:ppoint");
+    ck_assert(dynamic_cast<const PointPrinter*>(cursor.argument_printers[0].get()) != nullptr);
+    auto agent = test_parse_dll_entry("urlmon.dll,ObtainUserAgentString,log,dwOption:dword,pcszUAOut:olpstr,cbSize:pulong");
+    ck_assert(agent.argument_printers[1]->reads_output());
+    // A SID is the caller's own, NULL as every pointer
+    auto member = test_parse_dll_entry("advapi32.dll,CheckTokenMembership,log,TokenHandle:lpvoid,SidToCheck:psid,IsMember:lpvoid");
+    ck_assert(!member.argument_printers[1]->reads_output());
+    ck_assert(member.argument_printers[1]->print(nullptr, nullptr, 0) == "SidToCheck=0x0");
+}
+END_TEST
+
 static Suite* dll_hooks_parsing_suite(void)
 {
     Suite* s;
@@ -412,6 +430,7 @@ static Suite* dll_hooks_parsing_suite(void)
     tcase_add_test(tc_core, test_output_arguments);
     tcase_add_test(tc_core, test_buffer_arguments);
     tcase_add_test(tc_core, test_structure_arguments);
+    tcase_add_test(tc_core, test_filled_structure_arguments);
     suite_add_tcase(s, tc_core);
 
     return s;

@@ -764,6 +764,40 @@ std::string joined(const std::vector<std::string>& list, const char* separator)
 
 } // namespace
 
+std::string SidPrinter::print(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
+{
+    if (!argument)
+        return ArgumentPrinter::print(drakvuf, info, argument);
+    const process_reader read{ drakvuf, info, drakvuf_process_is32bit(drakvuf, info) };
+    uint8_t sid[MAX_SID_BYTES];
+    auto text = format_sid(sid, read.bytes(argument, sid, sizeof(sid)));
+    return text ? quoted(name, config, argument, *text) : ArgumentPrinter::print(drakvuf, info, argument);
+}
+
+std::vector<std::string> PointPrinter::fields(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
+{
+    const process_reader read{ drakvuf, info, false };
+    uint32_t point[2];
+    if (!argument || read.bytes(argument, point, sizeof(point)) != sizeof(point))
+        return {};
+    std::stringstream x, y;
+    x << "x=0x" << std::hex << point[0];
+    y << "y=0x" << std::hex << point[1];
+    return { x.str(), y.str() };
+}
+
+std::vector<std::string> ProcessEntryPrinter::fields(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
+{
+    const process_reader read{ drakvuf, info, drakvuf_process_is32bit(drakvuf, info) };
+    uint8_t entry[MAX_PROCESS_ENTRY_BYTES];
+    if (!argument)
+        return {};
+    auto process = parse_process_entry(entry, read.bytes(argument, entry, sizeof(entry)), read.is32, wide);
+    if (!process)
+        return {};
+    return { "ProcessId=" + std::to_string(process->pid), "ProcessName=" + process->name };
+}
+
 AddrinfoPrinter::AddrinfoPrinter(std::string arg_name, bool ex, PrinterConfig config) :
     ArgumentPrinter(std::move(arg_name), config), ex(ex)
 {

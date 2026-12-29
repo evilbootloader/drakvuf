@@ -185,6 +185,13 @@ public:
     {
         return std::vector<std::string>{};
     }
+    // What the structure behind the argument holds once the call has
+    // succeeded, each "name=value" under the name capemon gives it. Asked at
+    // the return, beside the argument itself.
+    virtual std::vector<std::string> fields(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
+    {
+        return {};
+    }
     virtual ~ArgumentPrinter();
 };
 
@@ -228,6 +235,18 @@ private:
 
 public:
     using StringPrinterInterface::StringPrinterInterface;
+};
+
+// A string the call writes (ObtainUserAgentString's): read at the return
+class OutputAsciiPrinter : public AsciiPrinter
+{
+public:
+    using AsciiPrinter::AsciiPrinter;
+
+    bool reads_output() const
+    {
+        return true;
+    }
 };
 
 class Binary16StringPrinter : public ArgumentPrinter
@@ -453,6 +472,36 @@ public:
     using ArgumentPrinter::ArgumentPrinter;
 
     std::string print(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const;
+};
+
+// A SID as text: name=0xADDR:"S-1-5-32-544"
+class SidPrinter : public ArgumentPrinter
+{
+public:
+    using ArgumentPrinter::ArgumentPrinter;
+
+    std::string print(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const;
+};
+
+// The POINT GetCursorPos fills: x and y
+class PointPrinter : public ArgumentPrinter
+{
+public:
+    using ArgumentPrinter::ArgumentPrinter;
+
+    std::vector<std::string> fields(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const;
+};
+
+// The PROCESSENTRY32 (`wide`: PROCESSENTRY32W) Process32First and
+// Process32Next fill: ProcessId and ProcessName
+class ProcessEntryPrinter : public ArgumentPrinter
+{
+    bool wide;
+public:
+    ProcessEntryPrinter(std::string arg_name, bool wide, PrinterConfig config = PrinterConfig{})
+        : ArgumentPrinter(std::move(arg_name), config), wide(wide) {}
+
+    std::vector<std::string> fields(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const;
 };
 
 /*

@@ -259,6 +259,22 @@ std::unique_ptr<ArgumentPrinter> make_arg_printer(
     {
         return std::make_unique<ContextPrinter>(name, config);
     }
+    else if (type == "olpstr")
+    {
+        return std::make_unique<OutputAsciiPrinter>(name, config);
+    }
+    else if (type == "psid")
+    {
+        return std::make_unique<SidPrinter>(name, config);
+    }
+    else if (type == "ppoint")
+    {
+        return std::make_unique<PointPrinter>(name, config);
+    }
+    else if (type == "pprocessentry32" || type == "pprocessentry32w")
+    {
+        return std::make_unique<ProcessEntryPrinter>(name, type == "pprocessentry32w", config);
+    }
     else if (type == "bits_rpc_message")
     {
         return std::make_unique<BitsMessagePrinter>(name, config);

@@ -104,6 +104,7 @@
 
 #include "utils.hpp"
 
+#include <algorithm>
 #include <vector>
 
 #include <check.h>
@@ -327,6 +328,49 @@ START_TEST(test_bits_interface)
 }
 END_TEST
 
+START_TEST(test_sid)
+{
+    // BUILTIN\\Administrators, and a SID of a domain's user
+    const uint8_t admins[] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0 };
+    ck_assert(format_sid(admins, sizeof(admins)) == std::optional<std::string>("S-1-5-32-544"));
+    const uint8_t world[] = { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xcc };
+    ck_assert(format_sid(world, sizeof(world)) == std::optional<std::string>("S-1-1-0"));
+    // Fewer bytes than it says, more subauthorities than there can be, no SID
+    ck_assert(!format_sid(admins, sizeof(admins) - 1));
+    ck_assert(!format_sid(admins, 0));
+    uint8_t many[MAX_SID_BYTES] = { 1, 16 };
+    ck_assert(!format_sid(many, sizeof(many)));
+    many[0] = 2;
+    many[1] = 1;
+    ck_assert(!format_sid(many, sizeof(many)));
+}
+END_TEST
+
+START_TEST(test_process_entry)
+{
+    std::vector<uint8_t> entry(MAX_PROCESS_ENTRY_BYTES);
+    entry[8] = 0x34;
+    entry[9] = 0x12;
+    const char name[] = "evil.exe";
+    for (size_t i = 0; name[i]; ++i)
+        entry[44 + 2 * i] = name[i];
+    auto wide = parse_process_entry(entry.data(), entry.size(), false, true);
+    ck_assert(wide && wide->pid == 0x1234 && wide->name == "evil.exe");
+    std::vector<uint8_t> narrow(MAX_PROCESS_ENTRY_BYTES);
+    std::copy(entry.begin(), entry.begin() + 12, narrow.begin());
+    std::copy(name, name + sizeof(name), narrow.begin() + 36);
+    auto ansi = parse_process_entry(narrow.data(), narrow.size(), true, false);
+    ck_assert(ansi && ansi->pid == 0x1234 && ansi->name == "evil.exe");
+    // What precedes an unmapped page, a name without an end, and no name
+    auto part = parse_process_entry(entry.data(), 44 + 8, false, true);
+    ck_assert(part && part->name == "evil");
+    std::fill(entry.begin() + 44, entry.end(), 'A');
+    auto endless = parse_process_entry(entry.data(), entry.size(), false, false);
+    ck_assert(endless && endless->name.size() == 260);
+    ck_assert(!parse_process_entry(entry.data(), 44, false, true));
+}
+END_TEST
+
 Suite* escape_str_suite(void)
 {
     Suite* s;
@@ -348,6 +392,8 @@ Suite* escape_str_suite(void)
     tcase_add_test(tc_core, test_sockaddr_in6);
     tcase_add_test(tc_core, test_sockaddr_un);
     tcase_add_test(tc_core, test_ansi_string);
+    tcase_add_test(tc_core, test_sid);
+    tcase_add_test(tc_core, test_process_entry);
     tcase_add_test(tc_core, test_ndr_strings);
     tcase_add_test(tc_core, test_ndr_strings_none);
     tcase_add_test(tc_core, test_bits_interface);

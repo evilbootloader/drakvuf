@@ -431,6 +431,12 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
             fmt_args.push_back(fmt::Rstr(key + "=" + value));
     }
 
+    // The same for the structures the call has filled
+    if (return_value && static_cast<uint32_t>(*return_value))
+        for (size_t i = 0; i < call.raw.size() && i < call.printers->size(); ++i)
+            for (auto& field : (*call.printers)[i]->fields(drakvuf, info, call.raw[i]))
+                fmt_args.push_back(fmt::Rstr(std::move(field)));
+
     // capemon's caller: the first return address outside the system DLLs
     // (find_caller). FromModule stays the module of the return address
     // itself. No parentcaller, the next such address: no CAPE signature
