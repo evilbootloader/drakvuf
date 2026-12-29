@@ -106,8 +106,7 @@
 #include <assert.h>
 #include <vector>
 #include <string>
-#include <sstream>
-#include <iomanip>
+#include <algorithm>
 
 #include "plugins/plugins.h"
 #include "plugins/output_format.h"
@@ -115,6 +114,7 @@
 #include "plugins/helpers/object_attributes.h"
 
 #include "regmon.h"
+#include "value_text.h"
 
 enum RegistryValueTypes
 {
@@ -294,6 +294,8 @@ unicode_string_t* regmon::get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_in
     if ((type == REG_SZ) || (type == REG_LINK) || (type == REG_EXPAND_SZ))
         return drakvuf_read_wchar_string(drakvuf, &ctx);
 
+    const size_t full_size = data_size;
+    data_size = std::min(data_size, MAX_VALUE_BYTES);
     std::vector<uint8_t> data_bytes(data_size, 0);
 
     size_t bytes_read = 0;
@@ -303,12 +305,13 @@ unicode_string_t* regmon::get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_in
         return nullptr;
     }
 
-    std::ostringstream rs;
+    std::string result;
 
     if (type == REG_MULTI_SZ) // double-zero terminated Unicode strings array
     {
         ctx.addr = data_addr;
-        for (size_t i = 0 ; i < data_bytes.size() ; i += 2)
+        // Its strings are read again, and the caller can have made them longer meanwhile
+        for (size_t i = 0 ; i + 2 <= data_bytes.size() && result.size() < 3 * MAX_VALUE_BYTES; i += 2)
         {
             uint16_t value_word;
             memcpy(&value_word, &data_bytes[i], sizeof(value_word));
@@ -319,7 +322,9 @@ unicode_string_t* regmon::get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_in
                 unicode_string_t* us = drakvuf_read_wchar_string(drakvuf, &ctx);
                 if (us)
                 {
-                    rs << "'" << us->contents << "',";
+                    result += "'";
+                    result += reinterpret_cast<char const*>(us->contents);
+                    result += "',";
                     vmi_free_unicode_str(us);
                 }
                 ctx.addr = data_addr + i + 2;
@@ -333,17 +338,13 @@ unicode_string_t* regmon::get_data_as_string( drakvuf_t drakvuf, drakvuf_trap_in
                     break;
             }
         }
+        if (!result.empty()) result.erase(result.size() - 1);
     }
     else
-    {
-        for (size_t i = 0; i < data_bytes.size(); ++i)
-        {
-            rs << std::setw(2) << std::setfill('0') << std::hex << static_cast<int>(data_bytes[i]) << ' ';
-        }
-    }
+        result = hex_text(data_bytes.data(), data_bytes.size());
 
-    std::string result = rs.str();
-    if (!result.empty()) result.erase(result.size() - 1);
+    if (data_size < full_size)
+        result += cut_mark(data_size, full_size, "bytes");
 
     unicode_string_t* data_us = (unicode_string_t*)g_try_malloc0(sizeof(unicode_string_t));
     data_us->encoding = "UTF-8";
@@ -372,7 +373,7 @@ event_response_t regmon::log_reg_key_value_data( drakvuf_t drakvuf, drakvuf_trap
 }
 
 event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
-    uint64_t key_handle, addr_t value_entries_addr, size_t value_entries_count )
+    uint64_t key_handle, addr_t value_entries_addr, uint32_t value_entries_count )
 {
     /*
     typedef struct _KEY_VALUE_ENTRY {
@@ -386,8 +387,7 @@ event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_t
     bool is32bit = (drakvuf_get_page_mode(drakvuf) != VMI_PM_IA32E);
     size_t KEY_VALUE_ENTRY_sizeof = drakvuf_get_address_width(drakvuf) + 3 * sizeof(uint32_t) + (is32bit ? 0 : 4 /*padding*/);
 
-    std::ostringstream ss;
-    for (size_t i = 0; i < value_entries_count; ++i)
+    std::string value_names = join_names(value_entries_count, [&](uint32_t i, std::string* name)
     {
         auto vmi = vmi_lock_guard(drakvuf);
 
@@ -399,15 +399,13 @@ event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_t
 
         addr_t value_name_addr;
         if ( VMI_FAILURE == vmi_read_addr(vmi, &ctx, &value_name_addr) )
-            continue;
+            return false;
 
         unicode_string_t* value_name_us = drakvuf_read_unicode(drakvuf, info, value_name_addr);
-        char const* value_name = get_value_name(value_name_us);
-        ss << value_name << ",";
+        *name = get_value_name(value_name_us);
         if (value_name_us) vmi_free_unicode_str(value_name_us);
-    }
-    std::string value_names = ss.str();
-    if (!value_names.empty()) value_names.erase(value_names.size() - 1);
+        return true;
+    });
 
     return log_reg_impl(drakvuf, info, key_handle, value_names.c_str(), nullptr);
 }
@@ -640,7 +638,8 @@ event_response_t regmon::query_multiple_value_key_cb( drakvuf_t drakvuf, drakvuf
     */
     uint64_t key_handle = drakvuf_get_function_argument(drakvuf, info, 1);
     addr_t value_entries_addr = drakvuf_get_function_argument(drakvuf, info, 2);
-    size_t value_entries_count = drakvuf_get_function_argument(drakvuf, info, 3);
+    // A ULONG: the upper half of the register is whatever the caller had in it
+    uint32_t value_entries_count = drakvuf_get_function_argument(drakvuf, info, 3);
     return log_reg_key_value_entries( drakvuf, info, key_handle, value_entries_addr, value_entries_count );
 }
 

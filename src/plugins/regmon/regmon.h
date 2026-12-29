@@ -160,7 +160,7 @@ public:
     event_response_t log_reg_key_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr);
     event_response_t log_reg_objattr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr, uint32_t reg_opts);
     event_response_t log_reg_key_value_data(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_name_addr, uint32_t type, addr_t data_addr, size_t data_size);
-    event_response_t log_reg_key_value_entries(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_entries_addr, size_t value_entries_count);
+    event_response_t log_reg_key_value_entries(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, addr_t value_entries_addr, uint32_t value_entries_count);
 
     /* Registry info parsing */
     char* get_key_path_from_attr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attr);

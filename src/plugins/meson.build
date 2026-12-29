@@ -491,5 +491,17 @@ if check.found()
             )
             test('procdump2_check', procdump2_check)
         endif
+
+        if get_option('plugin-regmon')
+            # value_text.h is header-only, so nothing to link against.
+            regmon_check = executable('regmon_check',
+                sources : 'regmon/check.cpp',
+                include_directories : incdir,
+                dependencies : [deps, check],
+                link_with : libdrakvuf,
+                install : false
+            )
+            test('regmon_check', regmon_check)
+        endif
     endif
 endif
