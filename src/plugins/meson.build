@@ -515,5 +515,17 @@ if check.found()
             )
             test('fileextractor_check', fileextractor_check)
         endif
+
+        if get_option('plugin-unixsocketmon')
+            # What it tests is header-only, so nothing to link against.
+            unixsocketmon_check = executable('unixsocketmon_check',
+                sources : 'unixsocketmon/check.cpp',
+                include_directories : incdir,
+                dependencies : [deps, check],
+                link_with : libdrakvuf,
+                install : false
+            )
+            test('unixsocketmon_check', unixsocketmon_check)
+        endif
     endif
 endif

@@ -112,6 +112,7 @@
 #include <vector>
 
 #include "plugins/plugins_ex.h"
+#include "plugins/helpers/return_hooks.h"
 #include "plugins/output_format.h"
 
 struct unixsocketmon_config
@@ -199,8 +200,8 @@ public:
     std::unique_ptr<libhook::SyscallHook> listenhook;
     std::unique_ptr<libhook::SyscallHook> accepthook;
     std::vector<std::unique_ptr<libhook::SyscallHook>> recvhooks;
-    // Receives in progress, by thread and stack pointer (make_hook_id)
-    std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> ret_hooks;
+    // Receives in progress
+    return_hooks<> ret_hooks;
 
     unixsocketmon(drakvuf_t drakvuf, const unixsocketmon_config* config, output_format_t output);
     event_response_t sock_send_msg_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);

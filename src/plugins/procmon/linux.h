@@ -107,6 +107,7 @@
 
 #include "plugins/output_format.h"
 #include "plugins/output_format/common.h"
+#include "plugins/helpers/return_hooks.h"
 
 #include "private.h"
 #include <unordered_set>
@@ -137,7 +138,8 @@ public:
     std::unique_ptr<libhook::SyscallHook> kernel_clone_hook;
 
     /* Return hooks */
-    std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> ret_hooks;
+    return_hooks<> ret_hooks;
+    void keep_until_return(const return_hooks<>::id_t& id, std::unique_ptr<libhook::ReturnHook> hook);
 
     /* Callbacks */
     event_response_t execve_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);

@@ -286,6 +286,11 @@ bool linux_procmon::read_procmon_filter(const char* filter_file)
     return true;
 }
 
+void linux_procmon::keep_until_return(const return_hooks<>::id_t& id, std::unique_ptr<libhook::ReturnHook> hook)
+{
+    print_calls_dropped(this->m_output_format, "procmon", drakvuf, this->ret_hooks.add(id, std::move(hook)));
+}
+
 event_response_t linux_procmon::do_exit_cb(drakvuf_t drakvuf, drakvuf_trap_info* info)
 {
     /*
@@ -407,7 +412,7 @@ event_response_t linux_procmon::send_signal_cb(drakvuf_t drakvuf, drakvuf_trap_i
     params->signal = signal;
 
     auto hookID = make_hook_id(info, params->target_rsp);
-    this->ret_hooks[hookID] = std::move(hook);
+    keep_until_return(hookID, std::move(hook));
 
     g_free(const_cast<char*>(target_proc_data.name));
     g_free(target_thread_name);
@@ -482,7 +487,7 @@ event_response_t linux_procmon::kernel_clone_cb(drakvuf_t drakvuf, drakvuf_trap_
     params->exit_signal = exit_signal;
 
     auto hookID = make_hook_id(info, params->target_rsp);
-    this->ret_hooks[hookID] = std::move(hook);
+    keep_until_return(hookID, std::move(hook));
     return VMI_EVENT_RESPONSE_NONE;
 }
 
@@ -662,7 +667,7 @@ event_response_t linux_procmon::execve_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
     // As make_hook_id will have it at the return
     uint64_t pid = info->proc_data.pid;
     auto hookID = std::make_pair((pid << 32) | pid, params->target_rsp);
-    this->ret_hooks[hookID] = std::move(hook);
+    keep_until_return(hookID, std::move(hook));
 
     g_free(thread_name);
     return VMI_EVENT_RESPONSE_NONE;

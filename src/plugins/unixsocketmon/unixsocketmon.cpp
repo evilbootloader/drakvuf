@@ -724,7 +724,8 @@ event_response_t unixsocketmon::recvmsg_cb(drakvuf_t drakvuf, drakvuf_trap_info_
     params->ep = read_endpoints(drakvuf, info, sock, family_type);
     params->iter = snapshot_message(drakvuf, info, msghdr);
     params->msghdr = msghdr;
-    this->ret_hooks[make_hook_id(info, params->target_rsp)] = std::move(hook);
+    const size_t dropped = this->ret_hooks.add(make_hook_id(info, params->target_rsp), std::move(hook));
+    print_calls_dropped(this->m_output_format, "unixsocketmon", drakvuf, dropped);
     return VMI_EVENT_RESPONSE_NONE;
 }
 

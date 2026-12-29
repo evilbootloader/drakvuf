@@ -452,7 +452,7 @@ endif
 sources += plugins.cpp plugins.h plugins_ex.cpp plugins_ex.h plugin_utils.cpp plugin_utils.h
 sources += output_format.h output_format/common.h output_format/csvfmt.h output_format/deffmt.h output_format/jsonfmt.h output_format/kvfmt.h
 sources += output_format/xfmt.h output_format/ostream.h output_format/ostream.cpp
-sources += helpers/type_traits.h helpers/hooks.h helpers/unicode_string.h helpers/vmi_lock_guard.h helpers/trap_owner_scope.h helpers/return_tracker.h helpers/profile_guard.h helpers/exclude_matcher.h helpers/exclude_matcher.cpp helpers/object_attributes.h helpers/linux_compat_syscall.h helpers/linux_x32_syscall.h helpers/counted_string.h
+sources += helpers/type_traits.h helpers/hooks.h helpers/unicode_string.h helpers/vmi_lock_guard.h helpers/trap_owner_scope.h helpers/return_tracker.h helpers/profile_guard.h helpers/exclude_matcher.h helpers/exclude_matcher.cpp helpers/object_attributes.h helpers/linux_compat_syscall.h helpers/linux_x32_syscall.h helpers/counted_string.h helpers/return_hooks.h
 
 AM_CPPFLAGS = $(CPPFLAGS) -I$(top_srcdir) -I$(top_srcdir)/src -I$(srcdir) -I$(srcdir)/helpers
 AM_CPPFLAGS += $(VMI_CFLAGS)
@@ -538,6 +538,14 @@ check_PROGRAMS += libmon/check
 libmon_check_SOURCES = libmon/check.cpp
 libmon_check_CFLAGS = $(CHECK_CFLAGS)
 libmon_check_LDADD = $(CHECK_LIBS)
+endif
+
+if PLUGIN_UNIXSOCKETMON
+# What it tests is header-only, so nothing to link against.
+check_PROGRAMS += unixsocketmon/check
+unixsocketmon_check_SOURCES = unixsocketmon/check.cpp
+unixsocketmon_check_CFLAGS = $(CHECK_CFLAGS)
+unixsocketmon_check_LDADD = $(CHECK_LIBS)
 endif
 
 # Unit tests for output format
