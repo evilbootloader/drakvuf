@@ -1364,7 +1364,10 @@ event_response_t linux_filetracer::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_in
         return VMI_EVENT_RESPONSE_NONE;
     }
 
-    // Filter for file-related syscalls only
+    // Filter for file-related syscalls only. One made by the x32 ABI is the
+    // same call by another number.
+    bool x32 = false;
+    nr = linux_compat::x64_number(nr, &x32);
     if (!is_file_syscall(nr))
         return VMI_EVENT_RESPONSE_NONE;
 

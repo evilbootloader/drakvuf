@@ -621,6 +621,8 @@ event_response_t linux_fileextractor::syscall_cb(drakvuf_t drakvuf, drakvuf_trap
         return VMI_EVENT_RESPONSE_NONE;
 
     /* Every other syscall returns here, without a read or a lock */
+    bool x32 = false;
+    nr = linux_compat::x64_number(nr, &x32);
     if (!is_handled_syscall(nr))
         return VMI_EVENT_RESPONSE_NONE;
 
@@ -633,8 +635,11 @@ event_response_t linux_fileextractor::syscall_cb(drakvuf_t drakvuf, drakvuf_trap
     const int nargs = nr == __NR_close ? 1 : nr == __NR_write || nr == __NR_writev ? 3 : nr == __NR_pwrite64 ? 4 : 6;
     for (int i = 1; i < nargs; i++)
         read_pt_regs_arg(drakvuf, pt_regs_addr, i, &args[i]);
+    /* The x32 pwritev2 has its flags where the x86-64 one has a half of the offset */
+    if (x32 && nr == __NR_pwritev2)
+        args[5] = args[4];
 
-    handle_syscall(drakvuf, info, nr, args, pt_regs_addr, false);
+    handle_syscall(drakvuf, info, nr, args, pt_regs_addr, x32);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
