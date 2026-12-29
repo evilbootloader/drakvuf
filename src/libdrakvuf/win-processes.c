@@ -118,6 +118,9 @@
 #include "win.h"
 
 #define MMVAD_MAX_DEPTH (100)
+// Of the whole tree. A process has some thousands. The bound is far above that because a program can add nodes with
+// mappings of its own, and what lies behind the last node looked at is not seen
+#define MMVAD_MAX_NODES (1 << 20)
 
 #define POOL_TAG_SIZE_X86 0x4
 #define POOL_TAG_SIZE_X64 0xC
@@ -1760,8 +1763,27 @@ bool win_find_mmvad(drakvuf_t drakvuf, addr_t eprocess, addr_t vaddr, mmvad_info
     return false;
 }
 
-static bool win_traverse_mmvad_node(drakvuf_t drakvuf, addr_t node_addr, mmvad_callback callback, void* callback_data)
+struct mmvad_walk
 {
+    mmvad_callback callback;
+    void* callback_data;
+    unsigned nodes;
+    bool cut;
+};
+
+// The tree is the guest's memory: a child can be a node above it, and both children the same one
+static bool win_traverse_mmvad_node(drakvuf_t drakvuf, addr_t node_addr, struct mmvad_walk* walk, unsigned depth)
+{
+    if (!node_addr)
+        return false;
+
+    if (depth > MMVAD_MAX_DEPTH || walk->nodes >= MMVAD_MAX_NODES)
+    {
+        walk->cut = true;
+        return false;
+    }
+    walk->nodes++;
+
     bool is_win7 = vmi_get_winver( drakvuf_vmi(drakvuf) ) <= VMI_OS_WINDOWS_7;
     bool is32bit = (drakvuf_get_page_mode(drakvuf) != VMI_PM_IA32E);
 
@@ -1786,7 +1808,7 @@ static bool win_traverse_mmvad_node(drakvuf_t drakvuf, addr_t node_addr, mmvad_c
     if (starting_vpn == 0 && ending_vpn == 0)
     {
         // the root node seems to be empty with only right child pointer filled in
-        return win_traverse_mmvad_node(drakvuf, right_child, callback, callback_data);
+        return win_traverse_mmvad_node(drakvuf, right_child, walk, depth + 1);
     }
 
     uint32_t pool_tag;
@@ -1877,13 +1899,13 @@ static bool win_traverse_mmvad_node(drakvuf_t drakvuf, addr_t node_addr, mmvad_c
     mmvad.flags = flags;
     mmvad.flags1 = flags1;
 
-    if (win_traverse_mmvad_node(drakvuf, left_child, callback, callback_data))
+    if (win_traverse_mmvad_node(drakvuf, left_child, walk, depth + 1))
         return true;
 
-    if (callback(drakvuf, &mmvad, callback_data))
+    if (walk->callback(drakvuf, &mmvad, walk->callback_data))
         return true;
 
-    return win_traverse_mmvad_node(drakvuf, right_child, callback, callback_data);
+    return win_traverse_mmvad_node(drakvuf, right_child, walk, depth + 1);
 }
 
 bool win_traverse_mmvad(drakvuf_t drakvuf, addr_t eprocess, mmvad_callback callback, void* callback_data)
@@ -1912,10 +1934,14 @@ bool win_traverse_mmvad(drakvuf_t drakvuf, addr_t eprocess, mmvad_callback callb
         }
     }
 
-    if (node_addr)
-        return win_traverse_mmvad_node(drakvuf, node_addr, callback, callback_data);
+    struct mmvad_walk walk = { .callback = callback, .callback_data = callback_data };
+    bool ret = win_traverse_mmvad_node(drakvuf, node_addr, &walk, 0);
 
-    return false;
+    static gint said = 0;   // once, not for each of the walks a guest can cause
+    if (walk.cut && g_atomic_int_compare_and_exchange(&said, 0, 1))
+        fprintf(stderr, "The memory map of a process is no tree, or has more than %d entries: not all of them are looked at\n", MMVAD_MAX_NODES);
+
+    return ret;
 }
 
 bool win_is_mmvad_commited(drakvuf_t drakvuf, mmvad_info_t* mmvad)

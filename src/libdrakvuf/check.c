@@ -309,6 +309,57 @@ START_TEST(test_lists_of_windows_end)
 }
 END_TEST
 
+static bool count_mmvad(drakvuf_t drakvuf, mmvad_info_t* mmvad, void* count)
+{
+    ++*(unsigned*)count;
+    return false;
+}
+
+// The nodes at 0x2000, 0x3000 and 0x4000, with the VPNs 2, 1 and 3; the root is the first one
+START_TEST(test_memory_map_of_a_process_ends)
+{
+    static uint64_t nodes[3][5];    // left, right, first and last VPN, flags
+    static const uint64_t vpns[] = { 2, 1, 3 };
+    drakvuf_t drakvuf = reader_start();
+    unsigned n = 0;
+
+    drakvuf->pm = VMI_PM_IA32E;
+    drakvuf->offsets[EPROCESS_VADROOT] = 0x1000;
+    drakvuf->offsets[MMVAD_RIGHT_CHILD] = 8;
+    drakvuf->offsets[MMVAD_STARTING_VPN] = 16;
+    drakvuf->offsets[MMVAD_ENDING_VPN] = 24;
+    drakvuf->offsets[MMVAD_FLAGS] = 32;
+    for (int i = 0; i < 3; i++)
+    {
+        nodes[i][2] = nodes[i][3] = vpns[i];
+        // With what is before it: the tag of the pool, of no kind that has a file
+        guest_map(0x2000 + i * 0x1000 - 16, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16);
+        guest_map(0x2000 + i * 0x1000, nodes[i], sizeof(nodes[i]));
+    }
+    nodes[0][0] = 0x3000;
+    nodes[0][1] = 0x4000;
+    ck_assert(!win_traverse_mmvad(drakvuf, 0x1000, count_mmvad, &n));
+    ck_assert_uint_eq(n, 3);
+
+    // Every child is the root: one path without an end, and two ways on at each step of it
+    guest.reads_max = 20000000;
+    for (int i = 0; i < 3; i++)
+        nodes[i][0] = nodes[i][1] = 0x2000;
+    guest.reads = n = 0;
+    ck_assert(!win_traverse_mmvad(drakvuf, 0x1000, count_mmvad, &n));
+    ck_assert_uint_le(n, 1 << 20);
+    ck_assert(guest.reads < guest.reads_max);
+
+    // The root without VPNs has only a right child, which is itself
+    nodes[0][2] = nodes[0][3] = 0;
+    guest.reads = n = 0;
+    ck_assert(!win_traverse_mmvad(drakvuf, 0x1000, count_mmvad, &n));
+    ck_assert_uint_le(guest.reads, 1000);
+    ck_assert_uint_eq(n, 0);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 // A driver took the process out of the list of processes: what the kernel's objects say of it is all there still
 START_TEST(test_wow64_thread_of_a_process_in_no_list)
 {
@@ -938,6 +989,7 @@ int main(void)
     tcase_add_test(tc_core, test_views_the_guest_emptied_end_the_trace);
     tcase_add_test(tc_core, test_int3_of_the_guest_does_not_end_the_trace);
     tcase_add_test(tc_core, test_lists_of_windows_end);
+    tcase_add_test(tc_core, test_memory_map_of_a_process_ends);
     tcase_add_test(tc_core, test_wow64_thread_of_a_process_in_no_list);
     tcase_add_test(tc_core, test_list_of_linux_ends);
     tcase_add_test(tc_core, test_path_of_a_file_is_bounded);
