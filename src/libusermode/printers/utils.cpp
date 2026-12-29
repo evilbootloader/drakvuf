@@ -289,17 +289,27 @@ static size_t ndr_string_at(const uint8_t* buf, size_t len, size_t at, size_t wi
         std::copy(narrow, narrow + 3, counts);
     }
     const size_t text = at + 3 * width;
-    // The maximum is the actual count in what the proxies marshal. A larger
-    // one would do for the server, but then AddFileSet's own count of two
-    // files, after an ORPCTHIS without extensions, reads as a string
-    if (!counts[2] || counts[0] != counts[2] || counts[1] || counts[2] > (len - text) / 2)
+    if (!counts[2] || counts[0] < counts[2] || counts[1] || counts[2] > (len - text) / 2)
         return 0;
     // Stops at the first NUL, and the counts of a string that would begin
     // further on hold one: no byte is looked at for more than one of them
     size_t end = 0;
     while (end < counts[2] && (buf[text + 2 * end] || buf[text + 2 * end + 1]))
         ++end;
-    return end + 1 == counts[2] ? counts[2] : 0;
+    if (end + 1 != counts[2])
+        return 0;
+    // The maximum is the actual count in what the proxies marshal. A larger
+    // one does for the server, but AddFileSet's own count of two files, after
+    // an ORPCTHIS without extensions, has that shape too: only where there is
+    // text, of two characters or more
+    if (counts[0] != counts[2])
+        for (size_t i = 0; i < std::max<size_t>(end, 2); ++i)
+        {
+            const uint16_t unit = i < end ? buf[text + 2 * i] | (buf[text + 2 * i + 1] << 8) : 0;
+            if (unit < 0x20 && unit != '\t' && unit != '\r' && unit != '\n')
+                return 0;
+        }
+    return counts[2];
 }
 
 ndr_text ndr_strings(const uint8_t* buf, size_t len, size_t max_strings)
@@ -322,10 +332,39 @@ ndr_text ndr_strings(const uint8_t* buf, size_t len, size_t max_strings)
         const size_t end = text + 2 * units;
         out.strings.push_back(utf16le_to_utf8(buf + text, units - 1));
         out.after = width == 8 ? (end + 3) & ~size_t(3) : end;
-        // The next parameter's alignment, and the loop's own step
-        at = ((end + 3) & ~size_t(3)) - 4;
+        // The next parameter's alignment, and the loop's own step. Where the
+        // string ends on it, from the string's last four bytes on: its NUL can
+        // be the high half of the next one's count, when it is a string put
+        // before the parameters to hide the first of them.
+        at = (end % 4 ? ((end + 3) & ~size_t(3)) : end - 4) - 4;
     }
     return out;
+}
+
+bool bits_strings_fit(const std::string& interface, uint32_t method, size_t found)
+{
+    if (interface == "IBackgroundCopyManager")
+        return method != 3 || found == 1;       // CreateJob
+    switch (method)
+    {
+        case 3:         // AddFileSet, a URL and a file each
+            return found && found % 2 == 0;
+        case 4:         // AddFile
+        case 43:        // ReplaceRemotePrefix
+        case 44:        // AddFileWithRanges
+            return found == 2;
+        case 17:        // SetDisplayName
+        case 19:        // SetDescription
+        case 39:        // SetReplyFileName
+            return found == 1;
+        case 35:        // SetNotifyCmdLine, the parameters can be NULL
+            return found == 1 || found == 2;
+        case 32:        // SetProxySettings
+        case 41:        // SetCredentials, all can be NULL
+            return found <= 2;
+        default:
+            return true;
+    }
 }
 
 const char* bits_interface(const uint8_t* iid)

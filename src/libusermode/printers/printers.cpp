@@ -963,7 +963,8 @@ std::optional<std::vector<std::string>> BitsMessagePrinter::select(drakvuf_t dra
     if (!message.empty() && reported < MAX_ALL && read.ptr(argument + (read.is32 ? 0x8 : 0x10), buffer) && buffer)
         got = read.bytes(buffer, message.data(), message.size());
     const auto text = ndr_strings(message.data(), got, MAX_STRINGS);
-    if (text.strings.empty() && got == length)
+    const bool fits = bits_strings_fit(interface_name, method, text.strings.size());
+    if (text.strings.empty() && got == length && fits)
         return std::nullopt;    // GetState, Resume, Complete...
     reported += got;
 
@@ -976,6 +977,8 @@ std::optional<std::vector<std::string>> BitsMessagePrinter::select(drakvuf_t dra
         fields.push_back("Type=" + std::to_string(message[text.after] | (message[text.after + 1] << 8)));
     if (got < length || text.cut)
         fields.push_back("Unread=" + std::to_string(text.cut ? length - text.after : length - got));
+    else if (!fits)
+        fields.push_back("Unread=" + std::to_string(length));   // which of it is what is not known
     return fields;
 }
 

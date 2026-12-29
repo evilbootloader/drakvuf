@@ -161,7 +161,9 @@ std::optional<process_entry> parse_process_entry(const uint8_t* buf, size_t len,
  * UTF-8. Each is its maximum count, its offset (0) and its actual count, all
  * 32-bit or, where the two sides speak NDR64, 64-bit, and then that many
  * characters, the last one a NUL. They are found by that shape, so what
- * stands before them (DCOM's ORPCTHIS and its extensions) is not decoded.
+ * stands before them (DCOM's ORPCTHIS and its extensions) is not decoded: a
+ * string in there is among them, and bits_strings_fit says there is one more
+ * than the method has.
  */
 struct ndr_text
 {
@@ -178,5 +180,12 @@ ndr_text ndr_strings(const uint8_t* buf, size_t len, size_t max_strings);
  * (bits.h to bits5_0.h), by the 16 bytes of its IID; NULL for any other.
  */
 const char* bits_interface(const uint8_t* iid);
+
+/*
+ * Whether a method of that interface has as many strings as were found in its
+ * message (bits_jobs.py has their names). Not: one is there that could not be
+ * read, or one that is no parameter.
+ */
+bool bits_strings_fit(const std::string& interface, uint32_t method, size_t found);
 
 #endif

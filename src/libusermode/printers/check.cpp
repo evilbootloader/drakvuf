@@ -295,6 +295,22 @@ START_TEST(test_ndr_strings)
         // Half a surrogate pair is no character
         const auto half = std::u16string(u"a") + char16_t(0xd800) + u"b";
         ck_assert(message(width).orpcthis().string(half).read().strings == (strings{ "a\xef\xbf\xbd" "b" }));
+        // A maximum above the actual count, as the server takes it too
+        auto larger = message(width).orpcthis();
+        larger.number(100, width).number(0, width).number(4, width).number('u', 2).number('r', 2).number('l', 2).number(0, 2);
+        ck_assert(larger.string(u"C:\\x").read().strings == (strings{ "url", "C:\\x" }));
+
+        // One put before the parameters whose NUL is the high half of the
+        // first one's count: both
+        auto hidden = message(width);
+        hidden.number(0, 8);
+        const std::u16string decoy = width == 8 ? u"http://good.\t" : u"http://good.exam\t";
+        hidden.string(decoy);
+        ck_assert(hidden.bytes.size() % 8 == (width == 8 ? 4 : 0));
+        hidden.bytes.resize(hidden.bytes.size() - 4);
+        hidden.string(u"http://x");
+        ck_assert(hidden.read().strings.size() == 2 && hidden.read().strings[1] == "http://x");
+
         // GetState: nothing but the header
         ck_assert(message(width).orpcthis().read().strings.empty());
     }
@@ -325,6 +341,19 @@ START_TEST(test_bits_interface)
     ck_assert(bits_interface(job) == std::string("IBackgroundCopyJob"));
     job[15] ^= 1;
     ck_assert(!bits_interface(job));
+}
+END_TEST
+
+START_TEST(test_bits_strings_fit)
+{
+    const std::string job = "IBackgroundCopyJob2", manager = "IBackgroundCopyManager";
+    ck_assert(bits_strings_fit(job, 4, 2) && !bits_strings_fit(job, 4, 0) && !bits_strings_fit(job, 4, 1) && !bits_strings_fit(job, 4, 3));
+    ck_assert(bits_strings_fit(job, 3, 4) && !bits_strings_fit(job, 3, 0) && !bits_strings_fit(job, 3, 3));
+    ck_assert(bits_strings_fit(job, 35, 1) && bits_strings_fit(job, 35, 2) && !bits_strings_fit(job, 35, 0));
+    ck_assert(bits_strings_fit(job, 32, 0));
+    // GetState, and a method with a number of the other interface
+    ck_assert(bits_strings_fit(job, 14, 0));
+    ck_assert(bits_strings_fit(manager, 3, 1) && !bits_strings_fit(manager, 3, 0) && bits_strings_fit(manager, 4, 0));
 }
 END_TEST
 
@@ -397,6 +426,7 @@ Suite* escape_str_suite(void)
     tcase_add_test(tc_core, test_ndr_strings);
     tcase_add_test(tc_core, test_ndr_strings_none);
     tcase_add_test(tc_core, test_bits_interface);
+    tcase_add_test(tc_core, test_bits_strings_fit);
 
     suite_add_tcase(s, tc_core);
 
