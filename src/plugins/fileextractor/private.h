@@ -392,11 +392,41 @@ public:
     // What that vector holds, and whether any write had to be dropped. It is
     // Dom0 heap that two threads of a sample can fill at guest write speed for
     // as long as the injection is in flight -- a large file's extraction spans
-    // many 1 MiB round trips. Past the cap the rest is dropped and the copy is
-    // reported incomplete (fileextractor_fail), never silently stale.
+    // many 1 MiB round trips -- and that with as many files as it has threads
+    // for. Past the cap of one file or of all together the rest is dropped and
+    // the copy is reported incomplete (fileextractor_fail), never silently
+    // stale.
     static constexpr uint64_t DEFERRED_MAX_BYTES = 64ULL << 20;
+    static constexpr uint64_t DEFERRED_MAX_TOTAL_BYTES = 256ULL << 20;
+    // What an entry of the vector takes besides its data, which can be one byte
+    static constexpr uint64_t DEFERRED_ENTRY_BYTES = 80;
     uint64_t deferred_bytes{0};
     bool deferred_dropped{false};
+
+    // Whether a write of `len` bytes can wait. Asked before a byte of it is read into Dom0's heap:
+    // `len` is the guest's, up to 4 GiB. `total` is what the writes of all tasks hold.
+    bool room_to_defer(uint64_t len, uint64_t total) const
+    {
+        // A chunk for each page it touches
+        const uint64_t cost = len + (len / VMI_PS_4KB + 2) * DEFERRED_ENTRY_BYTES;
+        return !deferred_dropped && deferred_bytes + cost <= DEFERRED_MAX_BYTES && total + cost <= DEFERRED_MAX_TOTAL_BYTES;
+    }
+
+    void defer(uint64_t offset, const uint8_t* data, size_t size, uint64_t& total)
+    {
+        deferred_writes.emplace_back(offset, std::vector<uint8_t>(data, data + size));
+        deferred_bytes += size + DEFERRED_ENTRY_BYTES;
+        total += size + DEFERRED_ENTRY_BYTES;
+    }
+
+    void forget_deferred(uint64_t& total)
+    {
+        total -= deferred_bytes;
+        deferred_bytes = 0;
+        deferred_writes.clear();
+        deferred_writes.shrink_to_fit();
+        deferred_dropped = false;
+    }
     bool incomplete{false};     // something is missing from the copy, for good
     bool close_deferred{false};
 

@@ -157,6 +157,7 @@ private:
     int sequence_number = 0;
     uint64_t extracted_total{0};    // the data in all copies, against MAX_TOTAL_BYTES
     uint64_t holes_total{0};        // what they span beyond it, against MAX_HOLE_BYTES
+    uint64_t deferred_total{0};     // what the writes that wait hold, against DEFERRED_MAX_TOTAL_BYTES
 
     /* Hooks */
     std::unique_ptr<libhook::SyscallHook> setinformation_hook;
