@@ -811,6 +811,12 @@ void apimon::forget_modules(vmi_pid_t pid)
 
 std::optional<apimon_module> apimon::find_module(drakvuf_t drakvuf, addr_t process, addr_t addr, vmi_pid_t pid)
 {
+    // Nobody says when a view goes, and other memory can take its place: one
+    // that is this old is compared with what is mapped there now. A walk of the
+    // VAD tree a second for each module calls return to, a few dozen in all.
+    constexpr auto RECHECK = std::chrono::seconds(1);
+    const auto now = std::chrono::steady_clock::now();
+
     auto lookup = [&]() -> std::optional<apimon_module>
     {
         std::lock_guard<std::mutex> lock(this->procs_mtx);
@@ -827,13 +833,46 @@ std::optional<apimon_module> apimon::find_module(drakvuf_t drakvuf, addr_t proce
         }
         return {};
     };
-    if (auto module = lookup())
+    const auto known = lookup();
+    if (known && now - known->checked_at < RECHECK)
     {
-        return module;
+        return known;
+    }
+
+    mmvad_info_t mmvad{};
+    const bool mapped = drakvuf_find_mmvad(drakvuf, process, addr, &mmvad);
+    if (known)
+    {
+        const bool same = mapped && mmvad.file_name_ptr == known->file && mmvad.starting_vpn << 12 == known->base;
+        {
+            std::lock_guard<std::mutex> lock(this->procs_mtx);
+            auto& mods = this->procs[pid];
+            auto it = std::find_if(mods.begin(), mods.end(), [&](const apimon_module& module)
+            {
+                return module.base == known->base && module.file == known->file;
+            });
+            if (it != mods.end() && same)
+                it->checked_at = now;
+            else if (it != mods.end())
+            {
+                mods.erase(it);
+                this->modules--;
+            }
+        }
+        if (same)
+            return known;
+
+        // Its unwind data was the old view's
+        std::lock_guard<std::mutex> lock(this->unwind_mtx);
+        if (auto table = this->unwind_tables.find({ pid, known->base }); table != this->unwind_tables.end())
+        {
+            this->unwind_bytes -= table_bytes(table->second);
+            this->unwind_tables.erase(table);
+        }
     }
     // Didn't find in cache, try to resolve.
     //
-    if (mmvad_info_t mmvad{}; drakvuf_find_mmvad(drakvuf, process, addr, &mmvad))
+    if (mapped)
     {
         if (mmvad.file_name_ptr)
         {
@@ -862,7 +901,9 @@ std::optional<apimon_module> apimon::find_module(drakvuf_t drakvuf, addr_t proce
                     .name = name,
                     .base = mmvad.starting_vpn << 12,
                     .size = (mmvad.ending_vpn - mmvad.starting_vpn + 1) << 12,
-                    .system = system
+                    .system = system,
+                    .file = mmvad.file_name_ptr,
+                    .checked_at = now
                 };
                 std::lock_guard<std::mutex> lock(this->procs_mtx);
                 if (auto mods = this->procs.find(pid); mods != this->procs.end() && mods->second.size() >= MAX_MODULES)

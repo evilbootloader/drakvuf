@@ -135,6 +135,8 @@ struct apimon_module
     // Mapped from \Windows\System32, \SysWOW64 or \WinSxS: what capemon
     // counts as the DLL ranges a caller is looked for outside of
     bool system;
+    addr_t file;    // the view's file, by its name's address in the FILE_OBJECT
+    std::chrono::steady_clock::time_point checked_at;
 };
 
 // One entry of a call's Arguments: text printed at the hook, or the index of
