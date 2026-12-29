@@ -107,6 +107,20 @@
 
 #include "../plugin_utils.h"
 
+/*
+ * Caps in bytes, on the copies' sizes and not on the blocks they take: a guest
+ * can go on writing for ever, and it can give a file a size of terabytes that
+ * holds nothing, which is then hashed. The per-trace cap is the operator's
+ * number, above what postprocessing packs and uploads
+ * (plugin_base.ExtractedConfigSection.max_total_extracted_size).
+ */
+static constexpr uint64_t MAX_FILE_BYTES = 128ULL << 20;
+static constexpr uint64_t MAX_TOTAL_BYTES = 4096ULL << 20;
+// On Windows, what the copies of a trace span without holding it: a file's end
+// set past its data costs a sample nothing, and must not use up the room for
+// the files it does write.
+static constexpr uint64_t MAX_HOLE_BYTES = 1024ULL << 20;
+
 struct fileextractor_config
 {
     uint32_t timeout;
@@ -345,7 +359,7 @@ public:
     static constexpr uint64_t DEFERRED_MAX_BYTES = 64ULL << 20;
     uint64_t deferred_bytes{0};
     bool deferred_dropped{false};
-    bool incomplete{false};     // a write is missing from the copy, for good
+    bool incomplete{false};     // something is missing from the copy, for good
     bool close_deferred{false};
 
     // The event being dispatched is the return of the task's injected call: only then

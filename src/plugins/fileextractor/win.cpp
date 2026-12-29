@@ -105,6 +105,7 @@
 #include <glib.h>
 #include <inttypes.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <cassert>
 #include <sstream>
 #include <string>
@@ -122,6 +123,9 @@
 using std::ostringstream;
 using std::string;
 using namespace fileextractor_ns;
+
+static constexpr const char* WRITE_LOST =
+    "A write is past the extraction cap or could not be stored; the copy is incomplete";
 
 /*****************************************************************************
  *                               Hook handlers                               *
@@ -328,20 +332,21 @@ event_response_t win_fileextractor::setinformation_cb(drakvuf_t,
         }
 
         fseek(fp, 0, SEEK_END);
+        const uint64_t size = ftell(fp);
+        fclose(fp);
         //make bigger file size
-        if ((uint64_t)ftell(fp) < task->new_eof)
+        if (size < task->new_eof)
         {
-            fclose(fp);
-            fp = fopen(file.data(), "r+");
-            if (!fp)
+            // Any 64-bit number, and the guest's kernel has not accepted it yet.
+            // What is written below the cap is still copied.
+            if (!grow_copy(size, task->new_eof, 0))
+                mark_incomplete(info, *task, "The end of the file is set past the extraction cap; the copy is incomplete");
+            else if (truncate(file.data(), task->new_eof))
             {
-                remove_task(info, *task, "Failed to open backing file");
+                remove_task(info, *task, "Failed to extend backing file");
                 return VMI_EVENT_RESPONSE_NONE;
             }
-            fseek(fp, task->new_eof - 1, SEEK_SET);
-            fputc('\0', fp);
         }
-        fclose(fp);
         save_file_metadata(info, 0, *task);
 
         task->stage(task_t::stage_t::finished);
@@ -353,7 +358,7 @@ event_response_t win_fileextractor::setinformation_cb(drakvuf_t,
         // free resourses after extraction and first NtWriteFile result from saved data
         free_resources(info, *task);
         task->extracted = true;
-        apply_deferred_writes(*task);
+        apply_deferred_writes(info, *task);
         if (task->close_deferred)
             finish_deferred_close(info, *task);
     }
@@ -458,7 +463,7 @@ event_response_t win_fileextractor::writefile_cb(drakvuf_t,
             // free resourses after extraction and first NtWriteFile result from saved data
             free_resources(info, *task);
             task->extracted = true;
-            apply_deferred_writes(*task);
+            apply_deferred_writes(info, *task);
             writefile_cb_impl(drakvuf, info, *task, task->first_str, task->first_len);
             // The handle is gone, so the first write fails in the guest
             if (task->close_deferred)
@@ -546,11 +551,12 @@ void win_fileextractor::defer_write(vmi_instance_t vmi, drakvuf_trap_info_t* inf
         get_write_byteoffset(task.append, write_offset_addr, write_offset, currentbyteoffset));
 }
 
-void win_fileextractor::apply_deferred_writes(task_t& task)
+void win_fileextractor::apply_deferred_writes(drakvuf_trap_info_t* info, task_t& task)
 {
     if (task.idx && !task.error)
         for (const auto& [offset, data]: task.deferred_writes)
-            save_file_chunk_rb(task.idx, offset, data.data(), data.size());
+            if (!save_file_chunk_rb(task.idx, offset, data.data(), data.size()))
+                mark_incomplete(info, task, WRITE_LOST);
 
     if (!task.deferred_writes.empty())
         PRINT_DEBUG("[FILEEXTRACTOR] Applied %zu deferred writes: pid %lu, handle %#lx\n"
@@ -574,6 +580,14 @@ void win_fileextractor::finish_deferred_close(drakvuf_trap_info_t* info, task_t&
     print_file_information(info, task);
     // The registers are this thread's own, the extraction restored them already
     remove_task(info, task, nullptr, false);
+}
+
+void win_fileextractor::mark_incomplete(drakvuf_trap_info_t* info, task_t& task, const char* why)
+{
+    // Said once for a file, however many writes it is about
+    if (!task.incomplete)
+        print_extraction_failure(info, task.filename, why);
+    task.incomplete = true;
 }
 
 bool FAILED(unsigned long rax)
@@ -643,7 +657,8 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
     if (!idx)
         return VMI_EVENT_RESPONSE_NONE;
 
-    dump_mem_to_file(info->regs->cr3, str, idx, byteoffset, len);
+    if (!dump_mem_to_file(info->regs->cr3, str, idx, byteoffset, len) && task)
+        mark_incomplete(info, *task, WRITE_LOST);
 
     PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] On NtWriteFile return handled\n"
         , info->event_uid
@@ -931,6 +946,18 @@ win_fileextractor::error win_fileextractor::dispatch_queryinfo(
         if (this->extract_size && ( task.file_size > this->extract_size ))
         {
             print_extraction_failure(info, task.filename, "Too big file");
+            return error::error;
+        }
+
+        // The beginning of a padded program says what it is
+        if (task.file_size > MAX_FILE_BYTES)
+        {
+            mark_incomplete(info, task, "The file is larger than the per-file extraction cap; the copy is cut there");
+            task.file_size = MAX_FILE_BYTES;
+        }
+        if (!grow_copy(0, 0, task.file_size))
+        {
+            print_extraction_failure(info, task.filename, "Per-trace extraction cap reached; the file is not extracted");
             return error::error;
         }
 
@@ -1819,6 +1846,23 @@ bool win_fileextractor::save_file_chunk(int file_sequence_number,
     return success;
 }
 
+bool win_fileextractor::grow_copy(uint64_t old_size, uint64_t offset, uint64_t size)
+{
+    // Both are the guest's, any 64-bit number: compared so that the sum cannot wrap
+    if (offset > MAX_FILE_BYTES || size > MAX_FILE_BYTES - offset)
+        return false;
+
+    const uint64_t hole = offset > old_size ? offset - old_size : 0;
+    const uint64_t from = std::max(old_size, offset);
+    const uint64_t data = offset + size > from ? offset + size - from : 0;
+    if (hole > MAX_HOLE_BYTES - this->holes_total || data > MAX_TOTAL_BYTES - this->extracted_total)
+        return false;
+
+    this->holes_total += hole;
+    this->extracted_total += data;
+    return true;
+}
+
 bool win_fileextractor::save_file_chunk_rb(int file_sequence_number, uint64_t currentoffset,
     const void* buffer,
     size_t size)
@@ -1831,11 +1875,18 @@ bool win_fileextractor::save_file_chunk_rb(int file_sequence_number, uint64_t cu
     FILE* fp = fopen(file.data(), "rb+");
     if (!fp) return false;
 
+    fseek(fp, 0, SEEK_END);
+    const uint64_t file_size = ftell(fp);
+
     // check for special offset
     if (!((currentoffset & 0xffffffff) ^ FILE_WRITE_TO_END_OF_FILE))
-        fseek(fp, 0, SEEK_END);
-    else
-        fseek(fp, currentoffset, SEEK_SET);
+        currentoffset = file_size;
+
+    if (!grow_copy(file_size, currentoffset, size) || fseek(fp, currentoffset, SEEK_SET))
+    {
+        fclose(fp);
+        return false;
+    }
 
     bool success = (fwrite(buffer, size, 1, fp) == 1);
     fclose(fp);
@@ -1843,13 +1894,19 @@ bool win_fileextractor::save_file_chunk_rb(int file_sequence_number, uint64_t cu
     return (bool)success;
 }
 
-void win_fileextractor::dump_mem_to_file(uint64_t cr3, addr_t str, int idx, uint64_t offset, size_t size)
+bool win_fileextractor::dump_mem_to_file(uint64_t cr3, addr_t str, int idx, uint64_t offset, size_t size)
 {
+    // Before up to 4 GiB of the guest are mapped
+    if (size > MAX_FILE_BYTES)
+        return false;
+
+    bool complete = true;
     read_mem_chunks(cr3, str, offset, size,
         [&](uint64_t chunk_offset, const uint8_t* data, size_t chunk_size)
     {
-        save_file_chunk_rb(idx, chunk_offset, data, chunk_size);
+        complete = complete && save_file_chunk_rb(idx, chunk_offset, data, chunk_size);
     });
+    return complete;
 }
 
 // Passes the readable pages of a write's buffer to sink with their file offsets
@@ -2181,7 +2238,7 @@ void win_fileextractor::close_cb_handle_unextracted(drakvuf_trap_info_t* info,
 
     if (task_t::stage_t::finished == task->stage())
     {
-        apply_deferred_writes(*task);
+        apply_deferred_writes(info, *task);
         calc_checksum(*task);
         update_file_metadata(info, *task);
         print_file_information(info, *task);

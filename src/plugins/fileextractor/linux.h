@@ -209,12 +209,7 @@ private:
 
     std::map<std::pair<uint64_t, int>, file_info_t> tracked_files;
 
-    /* Caps in bytes. A guest can go on writing for ever, so what a file and a
-     * trace may take of Dom0's disk are both bounded. The per-trace cap is the
-     * operator's number, above what postprocessing packs and uploads
-     * (plugin_base.ExtractedConfigSection.max_total_extracted_size). */
-    static constexpr uint64_t MAX_FILE_BYTES = 128ULL << 20;
-    static constexpr uint64_t MAX_TOTAL_BYTES = 4096ULL << 20;
+    /* Against MAX_TOTAL_BYTES */
     uint64_t extracted_total{0};
     bool total_capped{false};
 

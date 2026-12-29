@@ -158,6 +158,8 @@ private:
     output_format_t format;
 
     int sequence_number = 0;
+    uint64_t extracted_total{0};    // the data in all copies, against MAX_TOTAL_BYTES
+    uint64_t holes_total{0};        // what they span beyond it, against MAX_HOLE_BYTES
 
     /* Hooks */
     std::unique_ptr<libhook::SyscallHook> setinformation_hook;
@@ -241,12 +243,18 @@ private:
     bool save_file_chunk(int file_sequence_number,
         void* buffer,
         size_t size);
+    // False when it is not in the copy: over a cap, or not written
     bool save_file_chunk_rb(int file_sequence_number, uint64_t currentoffset,
         const void* buffer,
         size_t size);
+    // Room for a copy of `old_size` in which data is written at `offset`, or whose end is
+    // set there when `size` is 0. Counted when there is, false when it is over a cap.
+    bool grow_copy(uint64_t old_size, uint64_t offset, uint64_t size);
+    void mark_incomplete(drakvuf_trap_info_t*, task_t&, const char* why);
     void read_mem_chunks(uint64_t cr3, addr_t str, uint64_t offset, size_t size,
         const std::function<void(uint64_t, const uint8_t*, size_t)>& sink);
-    void dump_mem_to_file(uint64_t cr3, addr_t str, int idx, uint64_t offset, size_t size);
+    // False when a part of it is not in the copy
+    bool dump_mem_to_file(uint64_t cr3, addr_t str, int idx, uint64_t offset, size_t size);
     uint64_t make_task_id(vmi_pid_t pid, handle_t handle);
     uint64_t make_task_id(task_t&);
     void free_pool(addr_t va);
@@ -267,7 +275,7 @@ private:
     task_t* find_returning_task(drakvuf_trap_info_t*);
     bool is_task_busy(drakvuf_trap_info_t*, task_t*, const char* action);
     void defer_write(vmi_instance_t, drakvuf_trap_info_t*, task_t&, handle_t);
-    void apply_deferred_writes(task_t&);
+    void apply_deferred_writes(drakvuf_trap_info_t*, task_t&);
     void finish_deferred_close(drakvuf_trap_info_t*, task_t&);
     void hook_write_return(drakvuf_trap_info_t*, task_t&, uint64_t str, uint64_t len, uint64_t byteoffset);
     task_t* close_cb_get_task(drakvuf_trap_info_t*);
