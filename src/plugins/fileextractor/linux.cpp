@@ -217,6 +217,8 @@ linux_fileextractor::linux_fileextractor(drakvuf_t drakvuf, const fileextractor_
         drakvuf_get_kernel_struct_member_rva(drakvuf, "inode", "i_mode", &this->inode_i_mode);
     if (!this->has_inode_mode)
         fprintf(stderr, "[FILEEXTRACTOR-LINUX] Warning: the kernel profile lacks file.f_inode or inode.i_mode: writes to sockets and pipes are not told from writes to files\n");
+    this->has_inode_generation =
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "inode", "i_generation", &this->inode_i_generation);
 
     /* Register syscall hook - try do_syscall_64 first (reliable on FRED kernels
      * where x64_sys_call may be called via static_call, bypassing INT3 at entry) */
@@ -352,6 +354,20 @@ addr_t linux_fileextractor::get_file_from_fd(drakvuf_t drakvuf, drakvuf_trap_inf
         return 0;
 
     return file_struct;
+}
+
+linux_fileextractor::open_file_t linux_fileextractor::get_open_file(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int fd)
+{
+    open_file_t opened;
+    opened.file = get_file_from_fd(drakvuf, info, fd);
+    if (!opened.file || !this->has_inode_mode)
+        return opened;
+
+    vmi_reader_guard vmi(drakvuf);
+    if (VMI_SUCCESS == vmi_read_addr_va(vmi, opened.file + this->file_f_inode, 0, &opened.inode) &&
+        opened.inode && this->has_inode_generation)
+        vmi_read_32_va(vmi, opened.inode + this->inode_i_generation, 0, &opened.generation);
+    return opened;
 }
 
 /* The file's path as the kernel resolves it, across mounts (file->f_path).
@@ -506,9 +522,6 @@ void linux_fileextractor::print_extraction_exclusion(drakvuf_t drakvuf, drakvuf_
     );
 }
 
-/* How long a descriptor found to be a pipe, socket or device is skipped for */
-#define IGNORED_FD_US (G_USEC_PER_SEC)
-
 /* Runs on several vCPU threads at once: every other syscall returns without a
  * lock, writes and closes take write_mtx */
 event_response_t linux_fileextractor::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
@@ -633,11 +646,11 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
     if (this->total_capped)
         return;
 
-    gint64 now = g_get_monotonic_time();
+    const open_file_t opened = get_open_file(drakvuf, info, fd);
     auto ignored = ignored_fds.find(file_key);
     if (ignored != ignored_fds.end())
     {
-        if (now - ignored->second < IGNORED_FD_US)
+        if (ignored->second == opened)
             return;
         ignored_fds.erase(ignored);
     }
@@ -647,10 +660,16 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
 
     /* Get or create file tracking info */
     auto it = tracked_files.find(file_key);
+    if (it != tracked_files.end() && !(it->second.opened == opened))
+    {
+        this->followed.remove(it->second.name_bytes());
+        tracked_files.erase(it);
+        it = tracked_files.end();
+    }
     if (it == tracked_files.end())
     {
         /* New file - resolve filename and create tracking entry */
-        addr_t file_struct = get_file_from_fd(drakvuf, info, fd);
+        const addr_t file_struct = opened.file;
         std::string filename = get_filename(drakvuf, file_struct);
 
         /* What is not a file is not extracted, by the inode's type and
@@ -664,7 +683,7 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
         if (get_file_mode(drakvuf, file_struct, &mode) &&
             (S_ISSOCK(mode) || S_ISFIFO(mode) || S_ISCHR(mode) || !(mode & S_IFMT)))
         {
-            ignored_fds[file_key] = now;
+            ignored_fds[file_key] = opened;
             return;
         }
 
@@ -677,11 +696,12 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
         if (filename.find("/proc/") == 0 ||
             filename.find("/sys/") == 0)
         {
-            ignored_fds[file_key] = now;
+            ignored_fds[file_key] = opened;
             return;
         }
 
         file_info_t file_info;
+        file_info.opened = opened;
         file_info.filename = filename;
         file_info.total_bytes = 0;
         file_info.is_new = true;

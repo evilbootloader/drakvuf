@@ -187,10 +187,29 @@ private:
     addr_t file_f_inode{0};
     addr_t inode_i_mode{0};
     bool has_inode_mode{false};
+    addr_t inode_i_generation{0};
+    bool has_inode_generation{false};
+
+    /* What a descriptor is open on. Its number does not say: dup2, close_range
+     * and an exec leave it to another file without a close. Nor do the two
+     * addresses, which the kernel gives out again: a new inode has another
+     * generation. */
+    struct open_file_t
+    {
+        addr_t file{0};     /* struct file, 0 when it could not be looked up */
+        addr_t inode{0};
+        uint32_t generation{0};
+
+        bool operator==(const open_file_t& other) const
+        {
+            return file == other.file && inode == other.inode && generation == other.generation;
+        }
+    };
 
     /* Track files being written: key = (pid, fd), value = file info */
     struct file_info_t
     {
+        open_file_t opened;
         std::string filename;
         std::string dump_path;
         uint64_t total_bytes{0};
@@ -220,9 +239,8 @@ private:
     bool total_capped{false};
 
     /* Descriptors of pipes, sockets and the like, skipped without resolving
-     * their path on every write. Forgotten after a while, since a descriptor
-     * can be reused without a close we see (dup2, exec). */
-    std::map<std::pair<uint64_t, int>, gint64> ignored_fds;
+     * their path on every write, as long as they are open on the same */
+    std::map<std::pair<uint64_t, int>, open_file_t> ignored_fds;
 
     /* The syscall hook runs on several vCPU threads at once, the writes it
      * handles take this for the state above and the dump files */
@@ -247,6 +265,7 @@ private:
 
     /* File operations */
     addr_t get_file_from_fd(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int fd);
+    open_file_t get_open_file(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int fd);
     std::string get_filename(drakvuf_t drakvuf, addr_t file_struct);
     bool get_file_mode(drakvuf_t drakvuf, addr_t file_struct, uint16_t* mode);
     bool read_user_buffer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t user_addr, size_t size, std::vector<uint8_t>& buffer);
