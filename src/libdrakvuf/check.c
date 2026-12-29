@@ -292,7 +292,7 @@ START_TEST(test_path_of_a_file_is_bounded)
     guest_map(0x1000, dentries, sizeof(dentries));
     guest_map(0x20000, name, sizeof(name));
     char* path = linux_get_filepath_from_dentry(drakvuf, 0x1000);
-    ck_assert(path && path[0] == '/' && path[1] == 'a');
+    ck_assert(path && g_str_has_prefix(path, "[cut by DRAKVUF]/a"));
     ck_assert_uint_lt(strlen(path), 2 * sizeof(name));
     g_free(path);
     ck_assert(!linux_prepend_path(drakvuf, 0x1000, 0, 0, 0, b));
@@ -302,9 +302,90 @@ START_TEST(test_path_of_a_file_is_bounded)
     memset(name, 0, sizeof(name));
     memset(name, 'b', 255);
     path = linux_get_filepath_from_dentry(drakvuf, 0x1000);
-    ck_assert_uint_eq(strlen(path), 256 * 256);
+    ck_assert_uint_eq(strlen(path), strlen("[cut by DRAKVUF]") + 256 * 256);
     g_free(path);
     g_string_free(b, TRUE);
+    reader_stop(drakvuf);
+}
+END_TEST
+
+// Directories in one another: dentry i is at DENTRY(i), its parent the next one, the last is the root of the mount
+#define DENTRY(i) (0x100000 + (i) * sizeof(dentries[0]))
+static struct
+{
+    uint64_t parent, name;
+    char text[24];
+} dentries[300];
+static uint64_t mount[] = { 0, 0, 0 };  // mnt_parent, mnt_mountpoint, mnt.mnt_root
+static uint64_t file_path[] = { 0x200010, 0x100000 };   // f_path: mnt, dentry
+
+static void guest_directories(unsigned n, const char* const* names, unsigned n_names)
+{
+    for (unsigned i = 0; i < n; i++)
+    {
+        dentries[i].parent = DENTRY(i + 1 < n ? i + 1 : i);
+        dentries[i].name = DENTRY(i) + 16;
+        g_strlcpy(dentries[i].text, i < n_names ? names[i] : "a", sizeof(dentries[i].text));
+    }
+    mount[0] = 0x200000;
+    mount[2] = DENTRY(n - 1);
+}
+
+static drakvuf_t dentries_start(void)
+{
+    drakvuf_t drakvuf = reader_start();
+    drakvuf->offsets[DENTRY_D_NAME] = 8;
+    drakvuf->offsets[MOUNT_MNT] = 16;
+    drakvuf->offsets[MOUNT_MNT_PARENT] = 0x40; // not 0, which is "not in the profile"
+    drakvuf->offsets[MOUNT_MNT_MOUNTPOINT] = 0x48;
+    drakvuf->offsets[PATH_DENTRY] = 8;
+    guest_map(0x100000, dentries, sizeof(dentries));
+    guest_map(0x200000 + 16, &mount[2], 8);
+    guest_map(0x200000 + 0x40, mount, 16);
+    guest_map(0x300000, file_path, sizeof(file_path));
+    return drakvuf;
+}
+
+// A path that is not whole is no other file's: where the names walked begin is for whoever made the directories to choose
+START_TEST(test_path_without_its_beginning_says_so)
+{
+    static const char* const program[] = { "dpkg", "bin" };
+    static const char cut[] = "[cut by DRAKVUF]/";
+    drakvuf_t drakvuf = dentries_start();
+
+    guest_directories(3, program, 2);
+    char* path = linux_get_filepath_from_path(drakvuf, 0x300000);
+    ck_assert_str_eq(path, "/bin/dpkg");
+    g_free(path);
+    path = linux_get_filepath_from_dentry(drakvuf, DENTRY(0));
+    ck_assert_str_eq(path, "/bin/dpkg");
+    g_free(path);
+
+    guest_directories(250, program, 2);
+    path = linux_get_filepath_from_path(drakvuf, 0x300000);
+    ck_assert(path[0] == '/' && g_str_has_suffix(path, "/a/bin/dpkg"));
+    ck_assert_uint_eq(strlen(path), 247 * strlen("/a") + strlen("/bin/dpkg"));
+    g_free(path);
+
+    // /tmp/x/../usr/a/../a/bin/dpkg, with "usr" where the walk stops
+    guest_directories(290, program, 2);
+    strcpy(dentries[255].text, "usr");
+    path = linux_get_filepath_from_path(drakvuf, 0x300000);
+    ck_assert(g_str_has_prefix(path, "[cut by DRAKVUF]/usr/a/"));
+    g_free(path);
+    path = linux_get_filepath_from_dentry(drakvuf, DENTRY(0));
+    ck_assert(g_str_has_prefix(path, "[cut by DRAKVUF]/usr/a/"));
+    g_free(path);
+
+    // A name on the way that cannot be read
+    guest_directories(5, program, 2);
+    dentries[2].name = 0x666000;
+    path = linux_get_filepath_from_path(drakvuf, 0x300000);
+    ck_assert(g_str_has_prefix(path, cut) && !strcmp(path + strlen(cut), "bin/dpkg"));
+    g_free(path);
+    path = linux_get_filepath_from_dentry(drakvuf, DENTRY(0));
+    ck_assert(g_str_has_prefix(path, cut) && !strcmp(path + strlen(cut), "bin/dpkg"));
+    g_free(path);
     reader_stop(drakvuf);
 }
 END_TEST
@@ -755,6 +836,7 @@ int main(void)
     tcase_add_test(tc_core, test_lists_of_windows_end);
     tcase_add_test(tc_core, test_list_of_linux_ends);
     tcase_add_test(tc_core, test_path_of_a_file_is_bounded);
+    tcase_add_test(tc_core, test_path_without_its_beginning_says_so);
     tcase_add_test(tc_core, test_registry_path);
     tcase_add_test(tc_core, test_symbols_of_a_module);
     tcase_add_test(tc_core, test_build_id_of_a_module);

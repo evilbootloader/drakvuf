@@ -213,13 +213,38 @@ bool linux_get_kernel_symbol_rva(drakvuf_t drakvuf, const char* function, addr_t
     return true;
 }
 
+static char* linux_get_dentry_name(drakvuf_t drakvuf, addr_t dentry)
+{
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = drakvuf->kpgd,
+        .addr = dentry + drakvuf->offsets[DENTRY_D_NAME] + drakvuf->offsets[QSTR_NAME]);
+
+    addr_t name = 0;
+    if (VMI_FAILURE == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &name))
+        return NULL;
+
+    ctx.addr = name;
+    return vmi_read_str(drakvuf_vmi(drakvuf), &ctx);
+}
+
+/*
+ * Names that were walked without reaching a root are the end of a path. Said where the beginning is missing: with
+ * the slash in front it would be another file's, and who makes directories chooses which.
+ */
+static void linux_mark_cut_path(GString* b)
+{
+    if (b->len)
+        g_string_prepend(b, "[cut by DRAKVUF]");
+}
+
 /**
  * @brief Function for extract absolute path from "struct dentry"
  * https://elixir.bootlin.com/linux/v5.9.14/source/fs/d_path.c#L329
  *
  * @param drakvuf drakvuf instanse
  * @param dentry_addr address of "struct dentry"
- * @return char* - absolute path of filename
+ * @return char* - absolute path of filename, "[cut by DRAKVUF]/..." when the walk did not get to the root
 */
 char* linux_get_filepath_from_dentry(drakvuf_t drakvuf, addr_t dentry_addr)
 {
@@ -231,20 +256,18 @@ char* linux_get_filepath_from_dentry(drakvuf_t drakvuf, addr_t dentry_addr)
     GString* b = g_string_new(NULL);
 
     ctx.addr = dentry_addr + drakvuf->offsets[DENTRY_D_PARENT];
-    /* Bounded: the chain is guest memory and may be a cycle. Past the bound
-     * the partial path is returned. */
+    /* Bounded: the chain is guest memory and may be a cycle. */
+    bool whole = false;
     unsigned depth = 0;
-    while (depth++ < DENTRY_WALK_MAX && VMI_SUCCESS == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &parent) && parent != dentry_addr)
+    while (depth++ < DENTRY_WALK_MAX && VMI_SUCCESS == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &parent))
     {
-        gchar* name = NULL;
-        addr_t qstr_str_addr;
-        ctx.addr = dentry_addr + drakvuf->offsets[DENTRY_D_NAME] + drakvuf->offsets[QSTR_NAME];
-        if (VMI_SUCCESS == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &qstr_str_addr))
+        if (parent == dentry_addr)
         {
-            ctx.addr = qstr_str_addr;
-            name = vmi_read_str(drakvuf_vmi(drakvuf), &ctx);
+            whole = true;
+            break;
         }
 
+        gchar* name = linux_get_dentry_name(drakvuf, dentry_addr);
         if (name == NULL)
             break;
 
@@ -263,6 +286,8 @@ char* linux_get_filepath_from_dentry(drakvuf_t drakvuf, addr_t dentry_addr)
         ctx.addr = dentry_addr + drakvuf->offsets[DENTRY_D_PARENT];
     }
 
+    if (!whole)
+        linux_mark_cut_path(b);
     return g_string_free(b, 0);
 }
 
@@ -276,22 +301,8 @@ static bool linux_knows_mounts(drakvuf_t drakvuf)
     return drakvuf->offsets[MOUNT_MNT] && drakvuf->offsets[MOUNT_MNT_PARENT] && drakvuf->offsets[MOUNT_MNT_MOUNTPOINT];
 }
 
-/**
- * @brief The kernel's prepend_path(): the names from `dentry` of mount
- * `vfsmnt` up to a root, prepended to `b`. At a filesystem's root the walk
- * goes on from where it is mounted (mount.mnt_mountpoint in mnt_parent),
- * until the mount that is its own parent: /dev/null is "null" on devtmpfs,
- * which is mounted on "dev" of the root filesystem.
- * https://elixir.bootlin.com/linux/v5.15/source/fs/d_path.c#L94
- *
- * @param root_dentry, root_mnt where to stop before that: a task's
- * fs->root, as d_path() does. 0 for the mount namespace's root.
- * @return true at a root. False for a dentry in no tree (a pipe, a socket,
- * an anon inode: the kernel names those with d_dname), at a failed read or
- * past the bound; `b` holds what was walked. Without a vfsmount, or on a
- * profile without struct mount, the filesystem's root is where it ends.
- */
-bool linux_prepend_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t root_dentry, addr_t root_mnt, GString* b)
+// The walk of linux_prepend_path, which says what it returns
+static bool linux_walk_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t root_dentry, addr_t root_mnt, GString* b)
 {
     vmi_instance_t vmi = drakvuf_vmi(drakvuf);
     ACCESS_CONTEXT(ctx,
@@ -335,16 +346,12 @@ bool linux_prepend_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t 
 
         addr_t parent = 0;
         ctx.addr = dentry + drakvuf->offsets[DENTRY_D_PARENT];
-        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &parent) || parent == dentry)
+        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &parent))
             return false;
+        if (parent == dentry)
+            return !vfsmnt;
 
-        addr_t qstr_str_addr = 0;
-        ctx.addr = dentry + drakvuf->offsets[DENTRY_D_NAME] + drakvuf->offsets[QSTR_NAME];
-        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &qstr_str_addr))
-            return false;
-
-        ctx.addr = qstr_str_addr;
-        gchar* name = vmi_read_str(vmi, &ctx);
+        gchar* name = linux_get_dentry_name(drakvuf, dentry);
         if (!name)
             return false;
 
@@ -365,13 +372,38 @@ bool linux_prepend_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t 
 }
 
 /**
+ * @brief The kernel's prepend_path(): the names from `dentry` of mount
+ * `vfsmnt` up to a root, prepended to `b`. At a filesystem's root the walk
+ * goes on from where it is mounted (mount.mnt_mountpoint in mnt_parent),
+ * until the mount that is its own parent: /dev/null is "null" on devtmpfs,
+ * which is mounted on "dev" of the root filesystem.
+ * https://elixir.bootlin.com/linux/v5.15/source/fs/d_path.c#L94
+ *
+ * @param root_dentry, root_mnt where to stop before that: a task's
+ * fs->root, as d_path() does. 0 for the mount namespace's root.
+ * @return true at a root. False for a dentry in no tree (a pipe, a socket,
+ * an anon inode: the kernel names those with d_dname), at a failed read or
+ * past the bound; `b` then holds what was walked, "[cut by DRAKVUF]/..." if
+ * that is anything. Without a vfsmount, or on a profile without struct mount,
+ * the filesystem's root is where it ends.
+ */
+bool linux_prepend_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t root_dentry, addr_t root_mnt, GString* b)
+{
+    if (linux_walk_path(drakvuf, dentry, vfsmnt, root_dentry, root_mnt, b))
+        return true;
+
+    linux_mark_cut_path(b);
+    return false;
+}
+
+/**
  * @brief The absolute path of a "struct path" -- a file's f_path, a task's
  * fs->pwd -- in its mount namespace, where linux_get_filepath_from_dentry
  * gives the path within the filesystem: "/dev/null" for its "/null".
  *
  * @param path_addr address of "struct path"
  * @return char* - absolute path, "/" for the root itself, "" for a file in
- * no tree as linux_get_filepath_from_dentry returns
+ * no tree as linux_get_filepath_from_dentry returns, cut as there
  */
 char* linux_get_filepath_from_path(drakvuf_t drakvuf, addr_t path_addr)
 {
