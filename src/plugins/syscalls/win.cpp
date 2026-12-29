@@ -130,8 +130,7 @@ static bool enum_modules_cb(drakvuf_t dravkuf, const module_info_t* module_info,
 
     auto plugin   = static_cast<win_syscalls*>(ctx);
     std::lock_guard<std::mutex> lock(plugin->procs_mtx);
-    auto& modules = plugin->procs[module_info->pid];
-    modules.push_back(
+    plugin->procs.add(module_info->pid,
     {
         .name = (const char*)module_info->full_name->contents,
         .base = module_info->base_addr,
@@ -356,18 +355,7 @@ static std::optional<syscalls_module> resolve_module(drakvuf_t drakvuf, addr_t a
     auto lookup = [&]() -> std::optional<syscalls_module>
     {
         std::lock_guard<std::mutex> lock(s->procs_mtx);
-        const auto& mods = s->procs.find(pid);
-        if (mods != s->procs.end())
-        {
-            for (const auto& module : mods->second)
-            {
-                if (addr >= module.base && addr < module.base + module.size)
-                {
-                    return module;
-                }
-            }
-        }
-        return {};
+        return s->procs.find(pid, addr);
     };
     if (auto cached = lookup())
     {
@@ -380,7 +368,7 @@ static std::optional<syscalls_module> resolve_module(drakvuf_t drakvuf, addr_t a
         {
             // Read anew, not added to: an address in no driver would grow the list on every call
             std::lock_guard<std::mutex> lock(s->procs_mtx);
-            s->procs[pid].clear();
+            s->procs.forget(pid);
         }
         if (drakvuf_enumerate_drivers(drakvuf, enum_modules_cb, s))
         {
@@ -416,11 +404,16 @@ static std::optional<syscalls_module> resolve_module(drakvuf_t drakvuf, addr_t a
             std::lock_guard<std::mutex> lock(s->procs_mtx);
             if (is_system_dll(path))
             {
-                auto [known, first] = s->system_dll_bases.emplace(path, module.base);
-                if (!first && known->second != module.base)
+                auto known = s->system_dll_bases.find(path);
+                if (known == s->system_dll_bases.end())
+                {
+                    if (s->system_dll_bases.size() < win_syscalls::MAX_SYSTEM_DLLS)
+                        s->system_dll_bases.emplace(path, module.base);
+                }
+                else if (known->second != module.base)
                     module.copy = module.base;
             }
-            s->procs[pid].push_back(module);
+            s->procs.add(pid, module);
             return module;
         }
     }
@@ -1328,7 +1321,7 @@ event_response_t win_syscalls::delete_process_cb(drakvuf_t drakvuf, drakvuf_trap
     {
         {
             std::lock_guard<std::mutex> lock(this->procs_mtx);
-            this->procs.erase(pid);
+            this->procs.forget(pid);
         }
 
         this->forget_process_syscalls(pid);

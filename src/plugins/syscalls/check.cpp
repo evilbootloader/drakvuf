@@ -473,6 +473,62 @@ Suite* syscall_origin_suite(void)
     return s;
 }
 
+START_TEST(test_module_cache)
+{
+    syscalls_ns::module_cache cache;
+    cache.add(4, { "\\SystemRoot\\system32\\ntoskrnl.exe", 0x1000, 0x1000 });
+    cache.add(8, { "\\Windows\\System32\\ntdll.dll", 0x1000, 0x2000, 0x1000 });
+    ck_assert(cache.find(8, 0x2fff)->name == "\\Windows\\System32\\ntdll.dll");
+    ck_assert(cache.find(8, 0x2fff)->copy == 0x1000);
+    ck_assert(!cache.find(8, 0x3000));
+    ck_assert(!cache.find(12, 0x1000));
+    cache.forget(8);
+    ck_assert(!cache.find(8, 0x1000));
+    ck_assert(cache.find(4, 0x1000));
+    cache.forget(4);
+    ck_assert(cache.held() == 0);
+}
+END_TEST
+
+START_TEST(test_module_cache_has_a_limit)
+{
+    // One file with a long path, mapped again and again by many processes
+    syscalls_ns::module_cache cache;
+    const std::string path(60000, 'n');
+    size_t most = 0;
+    for (vmi_pid_t pid = 100; pid < 110; pid++)
+        for (addr_t i = 0; i < 200; i++)
+        {
+            cache.add(pid, { path, i << 16, 0x1000 });
+            ck_assert(cache.find(pid, i << 16));
+            most = std::max(most, cache.held());
+        }
+    ck_assert(most <= syscalls_ns::module_cache::MAX_BYTES);
+
+    // The kernel's modules are looked for when all have been added: none of them may be missing then
+    for (addr_t i = 0; i < 300; i++)
+        cache.add(4, { "\\SystemRoot\\system32\\drivers\\" + std::to_string(i), i << 16, 0x1000 });
+    for (addr_t i = 0; i < 300; i++)
+        ck_assert(cache.find(4, i << 16));
+
+    // And with a short one
+    cache = {};
+    for (addr_t i = 0; i < 100000; i++)
+        cache.add(100, { "a", i << 16, 0x1000 });
+    ck_assert(cache.held() <= syscalls_ns::module_cache::MAX_PER_PROCESS * (sizeof(syscalls_ns::syscalls_module) + 1));
+}
+END_TEST
+
+Suite* module_cache_suite(void)
+{
+    Suite* s = suite_create("The modules a Windows syscall was made from");
+    TCase* tc = tcase_create("Core");
+    tcase_add_test(tc, test_module_cache);
+    tcase_add_test(tc, test_module_cache_has_a_limit);
+    suite_add_tcase(s, tc);
+    return s;
+}
+
 int main(void)
 {
     int number_failed;
@@ -484,6 +540,7 @@ int main(void)
     srunner_add_suite(sr, syscall_parameters_suite());
     srunner_add_suite(sr, syscall_origin_suite());
     srunner_add_suite(sr, linux_compat_suite());
+    srunner_add_suite(sr, module_cache_suite());
 
     srunner_run_all(sr, CK_NORMAL);
     number_failed = srunner_ntests_failed(sr);

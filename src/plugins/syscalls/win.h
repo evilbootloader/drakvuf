@@ -123,7 +123,7 @@ public:
 
     // Modules by pid, shared by the syscall callbacks of all vCPU threads
     std::mutex procs_mtx;
-    std::unordered_map<vmi_pid_t, std::vector<syscalls_ns::syscalls_module>> procs;
+    syscalls_ns::module_cache procs;
 
     addr_t image_path_name;
     std::string win32k_profile;
@@ -159,7 +159,10 @@ public:
     // _CONTEXT.Eip and .Esp in the 32-bit ntdll's profile; 0 without one
     addr_t wow64_context_eip = 0;
     addr_t wow64_context_esp = 0;
-    // Where Windows mapped each system DLL, by lowercased path: the first mapping seen of it
+    // Where Windows mapped each system DLL, by lowercased path: the first mapping seen of it.
+    // Windows has some thousand; a program can put any number there. Past the limit a second
+    // mapping of one that is not known yet is not told from the first.
+    static constexpr size_t MAX_SYSTEM_DLLS = 16384;
     std::unordered_map<std::string, addr_t> system_dll_bases;
 
     std::unique_ptr<libhook::SyscallHook> load_driver_hook;
