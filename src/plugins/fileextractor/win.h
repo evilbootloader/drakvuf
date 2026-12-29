@@ -108,6 +108,7 @@
 #include "plugins/plugins.h"
 #include "plugins/plugins_ex.h"
 #include "helpers/exclude_matcher.h"
+#include "helpers/pending_returns.h"
 #include "private.h"
 
 #include <functional>
@@ -169,8 +170,8 @@ private:
     std::unique_ptr<libhook::SyscallHook> createfile_hook;
     std::unique_ptr<libhook::SyscallHook> openfile_hook;
     std::unique_ptr<libhook::SyscallHook> delete_process_hook;
-    std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> createfile_ret_hooks;
-    std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> writefile_ret_hooks;
+    pending_returns<std::unique_ptr<libhook::ReturnHook>> createfile_ret_hooks;
+    pending_returns<std::unique_ptr<libhook::ReturnHook>> writefile_ret_hooks;
 
     /* VA of functions to be injected */
     addr_t queryvolumeinfo_va = 0;
@@ -197,6 +198,8 @@ private:
     event_response_t delete_process_cb(drakvuf_t, drakvuf_trap_info_t*);
     event_response_t createfile_ret_cb(drakvuf_t, drakvuf_trap_info_t*);
     void createfile_cb_impl(drakvuf_t, drakvuf_trap_info_t*, addr_t handle, bool, bool);
+    void follow_to_return(drakvuf_trap_info_t*, pending_returns<std::unique_ptr<libhook::ReturnHook>>&,
+        std::unique_ptr<libhook::ReturnHook>);
 
     /* Dispatchers */
     // TODO Maybe remove "response" in flavor of "error"?

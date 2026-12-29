@@ -106,6 +106,7 @@
 #define FILETRACER_WIN_H
 
 #include "plugins/plugins_ex.h"
+#include "plugins/helpers/pending_returns.h"
 #include "private.h"
 
 using namespace filetracer_ns;
@@ -133,9 +134,11 @@ public:
     std::unique_ptr<libhook::SyscallHook> read_file_hook;
     std::unique_ptr<libhook::SyscallHook> write_file_hook;
     std::unique_ptr<libhook::SyscallHook> query_information_file_hook;
+    std::unique_ptr<libhook::SyscallHook> delete_process_hook;
 
     /* Return hooks */
-    std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> ret_hooks;
+    pending_returns<std::unique_ptr<libhook::ReturnHook>> ret_hooks;
+    void follow_to_return(drakvuf_trap_info_t* info, std::unique_ptr<libhook::ReturnHook> hook);
 
     /* Callbacks */
     event_response_t create_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -147,6 +150,7 @@ public:
     event_response_t read_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t write_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t query_information_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t delete_process_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* Return callbacks */
     event_response_t create_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);

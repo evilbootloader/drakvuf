@@ -752,6 +752,25 @@ void win_filetracer::print_eof_file_info(vmi_instance_t vmi, drakvuf_t drakvuf, 
     g_free(filename_);
 }
 
+void win_filetracer::follow_to_return(drakvuf_trap_info_t* info, std::unique_ptr<libhook::ReturnHook> hook)
+{
+    auto params = libhook::GetTrapParams<win_data>(hook->trap_);
+    if (const size_t lost = this->ret_hooks.add(make_hook_id(info, params->target_rsp), std::move(hook)))
+        fmt::print(this->m_output_format, "filetracer", this->drakvuf, nullptr,
+            keyval("Event", fmt::Rstr("calls_dropped")),
+            keyval("Calls", fmt::Nval(lost)),
+            keyval("Reason", fmt::Qstr(std::string("too many calls have not returned: the oldest are not reported")))
+        );
+}
+
+event_response_t win_filetracer::delete_process_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    vmi_pid_t pid = 0;
+    if (drakvuf_get_process_pid(drakvuf, drakvuf_get_function_argument(drakvuf, info, 1), &pid))
+        this->ret_hooks.forget_process(pid);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
 event_response_t win_filetracer::create_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto params = libhook::GetTrapParams<win_data>(info);
@@ -845,8 +864,7 @@ event_response_t win_filetracer::create_file_cb(drakvuf_t drakvuf, drakvuf_trap_
     params->desired_access = desired_access;
     params->rsp = ret_addr;
 
-    auto hookID = make_hook_id(info, params->target_rsp);
-    this->ret_hooks[hookID] = std::move(hook);
+    this->follow_to_return(info, std::move(hook));
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -933,8 +951,7 @@ event_response_t win_filetracer::open_file_cb(drakvuf_t drakvuf, drakvuf_trap_in
     params->desired_access = desired_access;
     params->rsp = ret_addr;
 
-    auto hookID = make_hook_id(info, params->target_rsp);
-    this->ret_hooks[hookID] = std::move(hook);
+    this->follow_to_return(info, std::move(hook));
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -998,8 +1015,7 @@ event_response_t win_filetracer::query_attributes_file_cb(drakvuf_t drakvuf, dra
     params->file_information = file_information;
     params->rsp = ret_addr;
 
-    auto hookID = make_hook_id(info, params->target_rsp);
-    this->ret_hooks[hookID] = std::move(hook);
+    this->follow_to_return(info, std::move(hook));
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -1045,8 +1061,7 @@ event_response_t win_filetracer::query_full_attributes_file_cb(drakvuf_t drakvuf
     params->file_information = file_information;
     params->rsp = ret_addr;
 
-    auto hookID = make_hook_id(info, params->target_rsp);
-    this->ret_hooks[hookID] = std::move(hook);
+    this->follow_to_return(info, std::move(hook));
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -1225,8 +1240,7 @@ event_response_t win_filetracer::query_information_file_cb(drakvuf_t drakvuf, dr
         params->file_information = fileinfo;
         params->file_information_class = fileinfoclass;
 
-        auto hookID = make_hook_id(info, params->target_rsp);
-        this->ret_hooks[hookID] = std::move(hook);
+        this->follow_to_return(info, std::move(hook));
     }
 
     return VMI_EVENT_RESPONSE_NONE;
@@ -1258,4 +1272,5 @@ win_filetracer::win_filetracer(drakvuf_t drakvuf, const filetracer_config* c, ou
     read_file_hook = createSyscallHook("NtReadFile", &win_filetracer::read_file_cb);
     write_file_hook = createSyscallHook("NtWriteFile", &win_filetracer::write_file_cb);
     query_information_file_hook = createSyscallHook("NtQueryInformationFile", &win_filetracer::query_information_file_cb);
+    delete_process_hook = createSyscallHook("PspProcessDelete", &win_filetracer::delete_process_cb);
 }

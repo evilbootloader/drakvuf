@@ -184,8 +184,20 @@ void win_fileextractor::createfile_cb_impl(drakvuf_t,
     params->append = append;
     params->del = del;
 
-    auto hook_id = make_hook_id(info, params->target_rsp);
-    createfile_ret_hooks[hook_id] = std::move(hook);
+    follow_to_return(info, createfile_ret_hooks, std::move(hook));
+}
+
+void win_fileextractor::follow_to_return(drakvuf_trap_info_t* info,
+    pending_returns<std::unique_ptr<libhook::ReturnHook>>& calls,
+    std::unique_ptr<libhook::ReturnHook> hook)
+{
+    auto params = libhook::GetTrapParams<PluginResult>(hook->trap_);
+    if (const size_t lost = calls.add(make_hook_id(info, params->target_rsp), std::move(hook)))
+        fmt::print(this->format, "fileextractor", drakvuf, nullptr,
+            keyval("Event", fmt::Rstr("calls_dropped")),
+            keyval("Calls", fmt::Nval(lost)),
+            keyval("Reason", fmt::Qstr(std::string("too many calls have not returned: what the oldest wrote is not in the copies")))
+        );
 }
 
 event_response_t win_fileextractor::createfile_ret_cb(drakvuf_t,
@@ -521,8 +533,7 @@ void win_fileextractor::hook_write_return(drakvuf_trap_info_t* info,
     params->task_id = make_task_id(task);
     params->file_obj = task.file_obj;
 
-    auto hook_id = make_hook_id(info, params->target_rsp);
-    writefile_ret_hooks[hook_id] = std::move(hook);
+    follow_to_return(info, writefile_ret_hooks, std::move(hook));
 }
 
 // Another thread writes to the handle while an injected call of the task is in flight.
@@ -2024,6 +2035,9 @@ event_response_t win_fileextractor::delete_process_cb(drakvuf_t, drakvuf_trap_in
     if (this->is_stopping() ||
         !drakvuf_get_process_pid(drakvuf, drakvuf_get_function_argument(drakvuf, info, 1), &pid))
         return VMI_EVENT_RESPONSE_NONE;
+
+    createfile_ret_hooks.forget_process(pid);
+    writefile_ret_hooks.forget_process(pid);
 
     for (auto it = tasks.begin(); it != tasks.end();)
     {

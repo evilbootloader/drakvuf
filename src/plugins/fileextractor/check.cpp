@@ -1,4 +1,5 @@
 #include "plugins/plugins_ex.h"
+#include "plugins/helpers/pending_returns.h"
 #include "private.h"
 
 #include <cstdlib>
@@ -108,6 +109,86 @@ START_TEST(test_followed_files_have_a_limit)
 }
 END_TEST
 
+static std::pair<uint64_t, addr_t> call_of(uint64_t pid, uint64_t tid, addr_t rsp)
+{
+    return { pid << 32 | tid, rsp };
+}
+
+START_TEST(test_calls_that_return_leave_nothing)
+{
+    using calls_t = pending_returns<std::shared_ptr<int>>;
+    calls_t calls;
+    auto hook = std::make_shared<int>();
+
+    // As many as a guest has threads, each in a call within a call, with a long name
+    for (int round = 0; round < 3; round++)
+    {
+        for (uint64_t thread = 0; thread < 1000; thread++)
+        {
+            ck_assert_uint_eq(calls.add(call_of(100, thread, 0x9000), hook, 20000), 0);
+            ck_assert_uint_eq(calls.add(call_of(100, thread, 0x8000), hook, 20000), 0);
+        }
+        ck_assert_uint_eq(calls.size(), 2000);
+        for (uint64_t thread = 0; thread < 1000; thread++)
+        {
+            calls.erase(call_of(100, thread, 0x8000));
+            calls.erase(call_of(100, thread, 0x9000));
+        }
+        ck_assert_uint_eq(calls.size(), 0);
+        ck_assert_int_eq(hook.use_count(), 1);
+    }
+}
+END_TEST
+
+START_TEST(test_calls_that_never_return_have_a_limit)
+{
+    using calls_t = pending_returns<std::shared_ptr<int>>;
+    calls_t calls;
+    auto hook = std::make_shared<int>();
+    size_t dropped = 0;
+
+    // Another thread's call is not the one that goes for them
+    ck_assert_uint_eq(calls.add(call_of(4, 1, 0x1000), hook), 0);
+    for (addr_t rsp = 0; rsp < 100000; rsp++)
+        dropped += calls.add(call_of(100, 7, rsp), hook);
+    ck_assert_uint_le(calls.size(), calls_t::MAX_PER_THREAD + 1);
+    ck_assert_uint_eq(dropped + calls.size(), 100001);
+    calls.erase(call_of(4, 1, 0x1000));
+    ck_assert_uint_eq(dropped + calls.size(), 100000);
+
+    // Many threads, and the newest call is always there
+    for (uint64_t thread = 1000; thread < 101000; thread++)
+        dropped += calls.add(call_of(100, thread, 0x1000), hook);
+    ck_assert_uint_le(calls.size(), calls_t::MAX_CALLS);
+    ck_assert_uint_eq(dropped + calls.size(), 200000);
+    const size_t before = calls.size();
+    calls.erase(call_of(100, 100999, 0x1000));
+    ck_assert_uint_eq(calls.size(), before - 1);
+
+    // What they hold counts, and a hook is let go with its call
+    for (uint64_t thread = 0; thread < 1000; thread++)
+        dropped += calls.add(call_of(200, thread, 0x1000), hook, 1 << 20);
+    ck_assert_uint_le(calls.size(), calls_t::MAX_BYTES >> 20);
+    ck_assert_int_eq(hook.use_count(), 1 + calls.size());
+}
+END_TEST
+
+START_TEST(test_calls_of_an_ended_process_go)
+{
+    pending_returns<std::shared_ptr<int>> calls;
+    auto hook = std::make_shared<int>();
+    for (uint64_t pid = 99; pid <= 101; pid++)
+        for (uint64_t thread = 0; thread < 10; thread++)
+            ck_assert_uint_eq(calls.add(call_of(pid, thread, 0x1000), hook), 0);
+    calls.forget_process(100);
+    ck_assert_uint_eq(calls.size(), 20);
+    ck_assert_int_eq(hook.use_count(), 21);
+    calls.erase(call_of(99, 9, 0x1000));
+    calls.erase(call_of(101, 0, 0x1000));
+    ck_assert_uint_eq(calls.size(), 18);
+}
+END_TEST
+
 static Suite* fileextractor_suite(void)
 {
     Suite* s = suite_create("fileextractor");
@@ -116,6 +197,9 @@ static Suite* fileextractor_suite(void)
     tcase_add_test(tc_core, test_waiting_writes_have_a_limit);
     tcase_add_test(tc_core, test_small_waiting_writes_count_whole);
     tcase_add_test(tc_core, test_followed_files_have_a_limit);
+    tcase_add_test(tc_core, test_calls_that_return_leave_nothing);
+    tcase_add_test(tc_core, test_calls_that_never_return_have_a_limit);
+    tcase_add_test(tc_core, test_calls_of_an_ended_process_go);
     suite_add_tcase(s, tc_core);
     return s;
 }
