@@ -106,6 +106,7 @@
 #define FILEDELETE_PRIVATE_H
 
 #include <map>
+#include <optional>
 
 #include "../plugin_utils.h"
 
@@ -404,11 +405,8 @@ public:
     uint64_t file_size{0};
     std::string file_sha256{""};
     uint64_t file_offset{0};
-    addr_t write_offset_addr{0};
-    uint64_t write_offset{0};
     uint64_t bytes_to_read{0};
     handle_t section_handle{0};
-    uint64_t currentbyteoffset{0};
     addr_t view_base{0};
     uint64_t pid{0};
     uint64_t ppid{0};
@@ -418,6 +416,7 @@ public:
     // information that is used after extracting the file to complete first NtWriteFile.
     addr_t first_len{0};
     addr_t first_str{0};
+    std::optional<uint64_t> first_offset;
 
     uint64_t new_eof{0};
 

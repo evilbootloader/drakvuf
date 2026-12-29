@@ -110,6 +110,7 @@
 #include <sstream>
 #include <string>
 #include <algorithm>
+#include <optional>
 #include <vector>
 #include <iterator>
 
@@ -423,10 +424,7 @@ event_response_t win_fileextractor::writefile_cb(drakvuf_t,
             // save data needed to complete the first NtWriteFile
             task->first_len = len;
             task->first_str = str;
-            task->write_offset_addr = offset;
-            get_file_object_currentbyteoffset(vmi, info, task->file_obj, &task->currentbyteoffset);
-            if (task->write_offset_addr)
-                get_write_offset(vmi, info, task->write_offset_addr, &task->write_offset);
+            task->first_offset = get_write_position(vmi, info, *task, offset);
         }
 
         auto status = dispatch_task(vmi, info, *task);
@@ -472,7 +470,7 @@ event_response_t win_fileextractor::writefile_cb(drakvuf_t,
             free_resources(info, *task);
             task->extracted = true;
             apply_deferred_writes(info, *task);
-            writefile_cb_impl(drakvuf, info, *task, task->first_str, task->first_len);
+            hook_write_return(info, *task, task->first_str, task->first_len, task->first_offset);
             // The handle is gone, so the first write fails in the guest
             if (task->close_deferred)
                 finish_deferred_close(info, *task);
@@ -481,11 +479,7 @@ event_response_t win_fileextractor::writefile_cb(drakvuf_t,
     // file update
     else
     {
-        task->write_offset_addr = offset;
-        if (task->write_offset_addr)
-            get_write_offset(vmi, info, task->write_offset_addr, &task->write_offset);
-        get_file_object_currentbyteoffset(vmi, info, task->file_obj, &task->currentbyteoffset);
-        writefile_cb_impl(drakvuf, info, *task, str, len);
+        hook_write_return(info, *task, str, len, get_write_position(vmi, info, *task, offset));
     }
 
     PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] On NtWriteFile handled\n"
@@ -496,41 +490,50 @@ event_response_t win_fileextractor::writefile_cb(drakvuf_t,
     return VMI_EVENT_RESPONSE_NONE;
 }
 
-static uint64_t get_write_byteoffset(bool append, addr_t write_offset_addr,
-    uint64_t write_offset, uint64_t currentbyteoffset)
+// Where a write goes, nothing when that could not be read
+std::optional<uint64_t> win_fileextractor::get_write_position(vmi_instance_t vmi, drakvuf_trap_info_t* info,
+    const task_t& task, addr_t write_offset_addr)
 {
-    if (append)
+    if (task.append)
         return FILE_WRITE_TO_END_OF_FILE;
 
+    uint64_t write_offset = 0;
+    if (write_offset_addr && !get_write_offset(vmi, info, write_offset_addr, &write_offset))
+        return {};
+
     // check for special offset
-    if (!write_offset_addr || !((write_offset & 0xffffffff) ^ FILE_USE_FILE_POINTER_POSITION))
-        return currentbyteoffset;
+    if (write_offset_addr && (write_offset & 0xffffffff) != FILE_USE_FILE_POINTER_POSITION)
+        return write_offset;
 
-    return write_offset;
-}
-
-void win_fileextractor::writefile_cb_impl(drakvuf_t,
-    drakvuf_trap_info_t* info,
-    task_t& task, uint64_t str, uint64_t len)
-{
-    hook_write_return(info, task, str, len,
-        get_write_byteoffset(task.append, task.write_offset_addr, task.write_offset, task.currentbyteoffset));
+    uint64_t currentbyteoffset = 0;
+    if (!get_file_object_currentbyteoffset(vmi, info, task.file_obj, &currentbyteoffset))
+        return {};
+    return currentbyteoffset;
 }
 
 void win_fileextractor::hook_write_return(drakvuf_trap_info_t* info,
-    task_t& task, uint64_t str, uint64_t len, uint64_t byteoffset)
+    task_t& task, uint64_t str, uint64_t len, std::optional<uint64_t> byteoffset)
 {
+    if (!byteoffset)
+    {
+        task.changed_unseen = true;
+        return;
+    }
+
     // return hook setup
     auto hook = createReturnHook<writefile_result_t>(info,
             &win_fileextractor::writefile_ret_cb);
     if (!hook)
+    {
+        task.changed_unseen = true;
         return;
+    }
     auto params = libhook::GetTrapParams<writefile_result_t>(hook->trap_);
 
     params->len = len;
     params->str = str;
     params->idx = task.idx;
-    params->byteoffset = byteoffset;
+    params->byteoffset = *byteoffset;
     params->file_obj = task.file_obj;
     params->task_number = task.number;
 
@@ -548,14 +551,7 @@ void win_fileextractor::defer_write(vmi_instance_t vmi, drakvuf_trap_info_t* inf
     uint32_t len = drakvuf_get_function_argument(drakvuf, info, 7);
     addr_t write_offset_addr = drakvuf_get_function_argument(drakvuf, info, 8);
 
-    uint64_t write_offset = 0;
-    uint64_t currentbyteoffset = 0;
-    if (write_offset_addr)
-        get_write_offset(vmi, info, write_offset_addr, &write_offset);
-    get_file_object_currentbyteoffset(vmi, info, task.file_obj, &currentbyteoffset);
-
-    hook_write_return(info, task, str, len,
-        get_write_byteoffset(task.append, write_offset_addr, write_offset, currentbyteoffset));
+    hook_write_return(info, task, str, len, get_write_position(vmi, info, task, write_offset_addr));
 }
 
 void win_fileextractor::apply_deferred_writes(drakvuf_trap_info_t* info, task_t& task)
@@ -636,17 +632,20 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
                     "Writes during extraction exceeded the deferred-write cap; the copy is incomplete");
             task->deferred_dropped = true;
             task->incomplete = true;
+            task->changed_unseen = true;
             PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] Dropped a deferred NtWriteFile of %" PRIu64 " bytes\n"
                 , info->event_uid
                 , info->attached_proc_data.pid, info->attached_proc_data.tid, len
             );
             return VMI_EVENT_RESPONSE_NONE;
         }
-        read_mem_chunks(info->regs->cr3, str, byteoffset, len,
-            [&](uint64_t chunk_offset, const uint8_t* data, size_t chunk_size)
+        const bool read = read_mem_chunks(info->regs->cr3, str, byteoffset, len,
+                [&](uint64_t chunk_offset, const uint8_t* data, size_t chunk_size)
         {
             task->defer(chunk_offset, data, chunk_size, this->deferred_total);
         });
+        if (!read)
+            task->changed_unseen = true;
         PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] Deferred NtWriteFile return\n"
             , info->event_uid
             , info->attached_proc_data.pid, info->attached_proc_data.tid
@@ -659,8 +658,18 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
     if (!idx)
         return VMI_EVENT_RESPONSE_NONE;
 
-    if (!dump_mem_to_file(info->regs->cr3, str, idx, byteoffset, len) && task)
+    // Before up to 4 GiB of the guest are mapped
+    bool stored = len <= MAX_FILE_BYTES;
+    const bool read = !stored || read_mem_chunks(info->regs->cr3, str, byteoffset, len,
+            [&](uint64_t chunk_offset, const uint8_t* data, size_t chunk_size)
+    {
+        stored = stored && save_file_chunk_rb(idx, chunk_offset, data, chunk_size);
+    });
+    if (task && !stored)
         mark_incomplete(info, *task, WRITE_LOST);
+    // The kernel has it, and so has the file when it is closed
+    if (task && !read)
+        task->changed_unseen = true;
 
     PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] On NtWriteFile return handled\n"
         , info->event_uid
@@ -1893,7 +1902,7 @@ void win_fileextractor::update_file_metadata(drakvuf_trap_info_t* info,
 }
 
 bool win_fileextractor::save_file_chunk(int file_sequence_number,
-    void* buffer,
+    const void* buffer,
     size_t size)
 {
     auto file = get_data_filename(this->dump_folder, file_sequence_number);
@@ -1958,23 +1967,9 @@ bool win_fileextractor::save_file_chunk_rb(int file_sequence_number, uint64_t cu
     return (bool)success;
 }
 
-bool win_fileextractor::dump_mem_to_file(uint64_t cr3, addr_t str, int idx, uint64_t offset, size_t size)
-{
-    // Before up to 4 GiB of the guest are mapped
-    if (size > MAX_FILE_BYTES)
-        return false;
-
-    bool complete = true;
-    read_mem_chunks(cr3, str, offset, size,
-        [&](uint64_t chunk_offset, const uint8_t* data, size_t chunk_size)
-    {
-        complete = complete && save_file_chunk_rb(idx, chunk_offset, data, chunk_size);
-    });
-    return complete;
-}
-
-// Passes the readable pages of a write's buffer to sink with their file offsets
-void win_fileextractor::read_mem_chunks(uint64_t cr3, addr_t str, uint64_t offset, size_t size,
+// Passes the pages of a write's buffer to sink with their file offsets. False when one could not be
+// read: it is passed as zeros, so that the ones after it are where they belong.
+bool win_fileextractor::read_mem_chunks(uint64_t cr3, addr_t str, uint64_t offset, size_t size,
     const std::function<void(uint64_t, const uint8_t*, size_t)>& sink)
 {
     vmi_lock_guard vmi(drakvuf);
@@ -1998,11 +1993,13 @@ void win_fileextractor::read_mem_chunks(uint64_t cr3, addr_t str, uint64_t offse
 
     try
     {
+        static const uint8_t zeros[VMI_PS_4KB] = {};
         std::vector<void*> access_ptrs(num_pages, nullptr);
 
         if (VMI_SUCCESS != vmi_mmap_guest(vmi, &ctx, num_pages, PROT_READ, access_ptrs.data()))
-            return;
+            std::fill(access_ptrs.begin(), access_ptrs.end(), nullptr);
 
+        bool complete = true;
         for (size_t i = 0; i < num_pages; i++)
         {
             size_t write_size = size;
@@ -2010,26 +2007,27 @@ void win_fileextractor::read_mem_chunks(uint64_t cr3, addr_t str, uint64_t offse
             if (write_size > VMI_PS_4KB - intra_page_offset)
                 write_size = VMI_PS_4KB - intra_page_offset;
 
+            const auto page = access_ptrs[i] ? static_cast<const uint8_t*>(access_ptrs[i]) : zeros;
+            sink(currentbyteoffset, page + intra_page_offset, write_size);
+            // check for special offset
+            if (((currentbyteoffset & 0xffffffff) ^ FILE_WRITE_TO_END_OF_FILE))
+                currentbyteoffset += write_size;
+
             if (access_ptrs[i])
-            {
-                sink(currentbyteoffset, static_cast<uint8_t*>(access_ptrs[i]) + intra_page_offset, write_size);
-                // check for special offset
-                if (((currentbyteoffset & 0xffffffff) ^ FILE_WRITE_TO_END_OF_FILE))
-                    currentbyteoffset += write_size;
                 munmap(access_ptrs[i], VMI_PS_4KB);
-            }
+            else
+                complete = false;
 
             intra_page_offset = 0;
             size -= write_size;
         }
+        return complete;
     }
     catch (const std::exception& ex)
     {
         PRINT_DEBUG("[FILEEXTRACTOR] failed to read memory buffer: %s\n", ex.what());
-        return;
+        return false;
     }
-
-    return;
 }
 
 // The task of the file that a handle is open on. A handle's number does not say which file: it is
@@ -2234,20 +2232,23 @@ void win_fileextractor::read_vm(vmi_instance_t vmi,
     auto num_pages = size / VMI_PS_4KB;
     if (num_pages * VMI_PS_4KB < size)
         ++num_pages;
-    auto access_ptrs = new void* [num_pages] { 0 };
+    static const uint8_t zeros[VMI_PS_4KB] = {};
+    std::vector<void*> access_ptrs(num_pages, nullptr);
+    if (VMI_SUCCESS != vmi_mmap_guest(vmi, &ctx, num_pages, PROT_READ, access_ptrs.data()))
+        std::fill(access_ptrs.begin(), access_ptrs.end(), nullptr);
 
     uint64_t bytes_read = 0;
-    if (VMI_SUCCESS == vmi_mmap_guest(vmi, &ctx, num_pages, PROT_READ, access_ptrs))
-        for (size_t i = 0; i < num_pages; ++i)
-            if (access_ptrs[i])
-            {
-                uint64_t bytes_to_read = std::min((uint64_t)VMI_PS_4KB, size - bytes_read);
-                bytes_read += bytes_to_read;
-                save_file_chunk(task.idx, static_cast<uint8_t*>(access_ptrs[i]), bytes_to_read);
-                munmap(access_ptrs[i], VMI_PS_4KB);
-            }
-
-    delete[] access_ptrs;
+    bool complete = true;
+    for (size_t i = 0; i < num_pages; ++i)
+    {
+        const uint64_t bytes_to_read = std::min((uint64_t)VMI_PS_4KB, size - bytes_read);
+        bytes_read += bytes_to_read;
+        complete = save_file_chunk(task.idx, access_ptrs[i] ?: zeros, bytes_to_read) && access_ptrs[i] && complete;
+        if (access_ptrs[i])
+            munmap(access_ptrs[i], VMI_PS_4KB);
+    }
+    if (!complete)
+        mark_incomplete(info, task, "A part of the file could not be read or stored; the copy is incomplete");
 }
 
 bool win_fileextractor::is_handle_valid(handle_t handle)
