@@ -245,6 +245,50 @@ START_TEST(test_page_tables_without_end)
 }
 END_TEST
 
+START_TEST(test_mappings_of_a_linux_process)
+{
+    // Fifty thousand libraries are not too many, and neither is the longest list that the ELF headers can count
+    mapping_limits limits;
+    for (size_t i = 0; i < MAX_MAPPINGS; i++)
+    {
+        ck_assert(limits.take_mapping());
+        ck_assert(limits.room_for_name());
+        limits.name_bytes += 200;
+    }
+    ck_assert(!limits.cut);
+    ck_assert(!limits.take_mapping());
+    ck_assert(limits.cut);
+
+    // One file with the longest path there is, mapped again and again
+    limits = {};
+    size_t names = 0;
+    while (limits.take_mapping())
+        if (limits.room_for_name())
+        {
+            limits.name_bytes += 65536;
+            names++;
+        }
+    ck_assert_uint_eq(names, 256);
+    ck_assert_uint_eq(limits.mappings, MAX_MAPPINGS);
+
+    // A node of the maple tree that is its own child
+    limits = {};
+    unsigned entered = 0;
+    while (limits.enter_node())
+        entered++;
+    ck_assert_uint_eq(entered, 31);
+    ck_assert(limits.cut);
+    limits.leave_node();
+    limits.cut = false;
+    ck_assert(limits.enter_node());
+
+    // A mapping that is its own next one
+    limits = {};
+    while (limits.visit());
+    ck_assert_uint_eq(limits.visited, MAX_VISITED);
+}
+END_TEST
+
 static Suite* procdump2_suite(void)
 {
     Suite* s = suite_create("procdump2");
@@ -255,6 +299,7 @@ static Suite* procdump2_suite(void)
     tcase_add_test(tc_core, test_large_region_is_dumped_where_it_is_used);
     tcase_add_test(tc_core, test_empty_regions_do_not_keep_the_code_out);
     tcase_add_test(tc_core, test_page_tables_without_end);
+    tcase_add_test(tc_core, test_mappings_of_a_linux_process);
     suite_add_tcase(s, tc_core);
     return s;
 }

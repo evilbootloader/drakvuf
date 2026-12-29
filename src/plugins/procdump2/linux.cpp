@@ -107,7 +107,6 @@
 #include <sys/stat.h>
 
 #include "linux.h"
-#include "dump_limits.h"
 
 #include "plugins/output_format.h"
 #include "plugins/plugin_utils.h"
@@ -154,11 +153,14 @@ void linux_procdump::save_file_metadata(std::shared_ptr<linux_procdump_task_t> t
     json_object_object_add(jobj, "TargetPID", json_object_new_int(task->process_data.pid));
     json_object_object_add(jobj, "TargetName", json_object_new_string(task->process_data.name));
     json_object_object_add(jobj, "Compression", json_object_new_string(dump_compression_name(dump_compression)));
-    json_object_object_add(jobj, "Status", json_object_new_string("Success"));
+    json_object_object_add(jobj, "Status", json_object_new_string(task->missing ? "Truncated" : "Success"));
     json_object_object_add(jobj, "DataFileName", json_object_new_string(task->data_file_name.data()));
     json_object_object_add(jobj, "SequenceNumber", json_object_new_int(task->idx));
-    if (task->truncated)
+    if (task->missing)
+    {
         json_object_object_add(jobj, "Truncated", json_object_new_boolean(true));
+        json_object_object_add(jobj, "Reason", json_object_new_string(task->missing));
+    }
 
     fprintf(fp, "%s\n", json_object_get_string(jobj));
     fclose(fp);
@@ -172,7 +174,7 @@ void linux_procdump::dump_zero_page(std::shared_ptr<linux_procdump_task_t> task)
     task->writer->append(zeros, VMI_PS_4KB);
 }
 
-void linux_procdump::read_vm(drakvuf_t drakvuf, vmi_instance_t vmi, vm_area_info vm_area, std::shared_ptr<linux_procdump_task_t> task)
+void linux_procdump::read_vm(drakvuf_t drakvuf, vmi_instance_t vmi, const vm_area_info& vm_area, std::shared_ptr<linux_procdump_task_t> task)
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
@@ -212,7 +214,7 @@ void linux_procdump::read_vm(drakvuf_t drakvuf, vmi_instance_t vmi, vm_area_info
     }
 }
 
-void linux_procdump::write_program_headers(std::shared_ptr<linux_procdump_task_t> task, std::vector<vm_area_info> vma_list)
+void linux_procdump::write_program_headers(std::shared_ptr<linux_procdump_task_t> task, const std::vector<vm_area_info>& vma_list)
 {
     //add PT_NOTE program header for notes
     struct elf64_program_header note_program_header(PT_NOTE, 0, task->note_offset, 0, 0, task->note_aligned, 0);
@@ -226,7 +228,7 @@ void linux_procdump::write_program_headers(std::shared_ptr<linux_procdump_task_t
     }
 }
 
-void linux_procdump::write_section_headers(std::shared_ptr<linux_procdump_task_t> task, std::vector<vm_area_info> vma_list)
+void linux_procdump::write_section_headers(std::shared_ptr<linux_procdump_task_t> task, const std::vector<vm_area_info>& vma_list)
 {
     //add STRTAB section into dump file. it contains the names of all sections
     //String Table format: https://refspecs.linuxbase.org/elf/elf.pdf#page=31
@@ -253,7 +255,7 @@ void linux_procdump::write_section_headers(std::shared_ptr<linux_procdump_task_t
     task->writer->append((const uint8_t*)&string_table_section_header, sizeof(struct elf64_section_header));
 }
 
-void linux_procdump::calc_note_size_and_count(std::vector<vm_area_info> vma_list, uint64_t* note_size, uint64_t* note_count)
+void linux_procdump::calc_note_size_and_count(const std::vector<vm_area_info>& vma_list, uint64_t* note_size, uint64_t* note_count)
 {
     //for now notes contain only NT_FILE with mapped filenames
     *note_size += sizeof(struct elf64_note_header);
@@ -269,7 +271,7 @@ void linux_procdump::calc_note_size_and_count(std::vector<vm_area_info> vma_list
     }
 }
 
-void linux_procdump::write_notes(std::shared_ptr<linux_procdump_task_t> task, std::vector<vm_area_info> vma_list)
+void linux_procdump::write_notes(std::shared_ptr<linux_procdump_task_t> task, const std::vector<vm_area_info>& vma_list)
 {
     //all notes header
     struct elf64_note_header note_header(task->note_size - sizeof(struct elf64_note_header));
@@ -303,7 +305,7 @@ void linux_procdump::write_notes(std::shared_ptr<linux_procdump_task_t> task, st
         task->writer->append((const uint8_t*)&null, sizeof(uint8_t));
 }
 
-void linux_procdump::start_copy_memory(drakvuf_t drakvuf, vmi_instance_t vmi, std::shared_ptr<linux_procdump_task_t> task, std::vector<vm_area_info> vma_list)
+void linux_procdump::start_copy_memory(drakvuf_t drakvuf, vmi_instance_t vmi, std::shared_ptr<linux_procdump_task_t> task, const std::vector<vm_area_info>& vma_list)
 {
     calc_note_size_and_count(vma_list, &task->note_size, &task->note_count);
 
@@ -328,7 +330,8 @@ void linux_procdump::start_copy_memory(drakvuf_t drakvuf, vmi_instance_t vmi, st
 
     write_notes(task, vma_list);
     write_section_headers(task, vma_list);
-    task->writer->finish();
+    if ((!task->writer->finish() || task->writer->failed()) && !task->missing)
+        task->missing = "the dump could not be written to its end";
     task->dump_size = task->writer->data_size();
 }
 
@@ -393,13 +396,18 @@ void linux_procdump::print_dump_info(std::shared_ptr<linux_procdump_task_t> task
     info.trap = &trap;
     info.proc_data = task->process_data;
 
+    std::optional<fmt::Qstr<const char*>> reason;
+    if (task->missing)
+        reason = fmt::Qstr(task->missing);
+
     fmt::print(m_output_format, "procdump", drakvuf, &info,
         keyval("TargetPID", fmt::Nval(task->process_data.pid)),
         keyval("TargetName", fmt::Estr(task->process_data.name)),
         keyval("DumpReason", task->reason ? fmt::Estr("TerminateProcess") : fmt::Estr("FinishAnalysis")),
         keyval("DumpSize", fmt::Nval(task->dump_size)),
         keyval("SN", fmt::Nval(task->idx)),
-        keyval("Status", fmt::Estr("Success"))
+        keyval("Status", fmt::Estr(task->missing ? "Truncated" : "Success")),
+        keyval("Reason", reason)
     );
 
     g_free(const_cast<char*>(info.proc_data.name));
@@ -431,7 +439,7 @@ static void convert_flags(vm_area_info& info, uint32_t flags)
 }
 
 // read vm_area_info from given address
-void linux_procdump::read_vma_info(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t vm_area, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list)
+void linux_procdump::read_vma_info(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t vm_area, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits)
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,
@@ -466,7 +474,7 @@ void linux_procdump::read_vma_info(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t
 
     convert_flags(info, flags);
 
-    if (!info.segment_flags)
+    if (!info.segment_flags || !limits.take_mapping())
         return;
 
     ctx.addr = vm_area + this->offsets[VM_AREA_STRUCT_VM_FILE];
@@ -478,8 +486,9 @@ void linux_procdump::read_vma_info(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t
 
     //get mapped filename if file has been mapped: across mounts, as the
     //process's own path is
-    char* tmp = vm_file ? drakvuf_get_filepath_from_path(drakvuf, vm_file + this->offsets[_FILE_F_PATH]) : nullptr;
+    char* tmp = vm_file && limits.room_for_name() ? drakvuf_get_filepath_from_path(drakvuf, vm_file + this->offsets[_FILE_F_PATH]) : nullptr;
     info.filename = tmp ?: "";
+    limits.name_bytes += info.filename.size();
     g_free(tmp);
 
     if (!info.filename.empty())
@@ -496,7 +505,7 @@ void linux_procdump::read_vma_info(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t
 }
 
 // leafes stored in maple_range_64, but slots are pointers to vm_area_struct
-void linux_procdump::read_range_leafes(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list)
+void linux_procdump::read_range_leafes(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits)
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,
@@ -516,13 +525,13 @@ void linux_procdump::read_range_leafes(drakvuf_t drakvuf, vmi_instance_t vmi, ad
         // last slot sometimes filled with used slot counter
         if (slot > MAPLE_RANGE64_SLOTS)
         {
-            read_vma_info(drakvuf, vmi, slot, process_data, vma_list);
+            read_vma_info(drakvuf, vmi, slot, process_data, vma_list, limits);
         }
         ctx.addr += 8;
     }
 }
 
-void linux_procdump::read_range_node_impl(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, int count, uint64_t offset)
+void linux_procdump::read_range_node_impl(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits, int count, uint64_t offset)
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,
@@ -531,6 +540,9 @@ void linux_procdump::read_range_node_impl(drakvuf_t drakvuf, vmi_instance_t vmi,
 
     addr_t slot = 0;
 
+    if (!limits.enter_node())
+        return;
+
     // get all non-zero slots
     for (int i = 0; i < count; i++)
     {
@@ -538,20 +550,20 @@ void linux_procdump::read_range_node_impl(drakvuf_t drakvuf, vmi_instance_t vmi,
         if (VMI_FAILURE == vmi_read_64(vmi, &ctx, &slot))
         {
             PRINT_DEBUG("[PROCDUMP] Failed to read slot\n");
-            return;
+            break;
         }
         if (slot)
         {
             switch (node_type(slot))
             {
                 case MAPLE_ARANGE_64:
-                    read_arange_node(drakvuf, vmi, slot, process_data, vma_list);
+                    read_arange_node(drakvuf, vmi, slot, process_data, vma_list, limits);
                     break;
                 case MAPLE_RANGE_64:
-                    read_range_node(drakvuf, vmi, slot, process_data, vma_list);
+                    read_range_node(drakvuf, vmi, slot, process_data, vma_list, limits);
                     break;
                 case MAPLE_LEAF_64:
-                    read_range_leafes(drakvuf, vmi, slot, process_data, vma_list);
+                    read_range_leafes(drakvuf, vmi, slot, process_data, vma_list, limits);
                     break;
                 default:
                     PRINT_DEBUG("[PROCDUMP] Unsupported node type\n");
@@ -560,18 +572,19 @@ void linux_procdump::read_range_node_impl(drakvuf_t drakvuf, vmi_instance_t vmi,
         }
         ctx.addr += 8;
     }
+    limits.leave_node();
 }
 
 // Read range node and go deeper into the tree
-void linux_procdump::read_range_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list)
+void linux_procdump::read_range_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits)
 {
-    read_range_node_impl(drakvuf, vmi, node_addr, process_data, vma_list, MAPLE_RANGE64_SLOTS, this->tree_offsets[MAPLE_RANGE_SLOT]);
+    read_range_node_impl(drakvuf, vmi, node_addr, process_data, vma_list, limits, MAPLE_RANGE64_SLOTS, this->tree_offsets[MAPLE_RANGE_SLOT]);
 }
 
 // Read arange node and go deeper into the tree
-void linux_procdump::read_arange_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list)
+void linux_procdump::read_arange_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits)
 {
-    read_range_node_impl(drakvuf, vmi, node_addr, process_data, vma_list, MAPLE_ARANGE64_SLOTS, this->tree_offsets[MAPLE_ARANGE_SLOT]);
+    read_range_node_impl(drakvuf, vmi, node_addr, process_data, vma_list, limits, MAPLE_ARANGE64_SLOTS, this->tree_offsets[MAPLE_ARANGE_SLOT]);
 }
 
 /* Non-leaf nodes store the type of the node pointed to (enum maple_type in bits 3-6)
@@ -581,7 +594,7 @@ void linux_procdump::read_arange_node(drakvuf_t drakvuf, vmi_instance_t vmi, add
     otherwise they will point to incorrect data.
 */
 
-std::vector<vm_area_info> linux_procdump::get_vmas_from_maple_tree(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm)
+std::vector<vm_area_info> linux_procdump::get_vmas_from_maple_tree(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm, mapping_limits& limits)
 {
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_PID,
@@ -605,19 +618,19 @@ std::vector<vm_area_info> linux_procdump::get_vmas_from_maple_tree(drakvuf_t dra
     }
 
     std::vector<vm_area_info> vma_list;
-    vma_list.reserve(map_count);
+    vma_list.reserve(std::min<size_t>(map_count, MAX_MAPPINGS));
 
     // Start VMA search from maple tree root
     switch (node_type(ma_root))
     {
         case MAPLE_ARANGE_64:
-            read_arange_node(drakvuf, vmi, ma_root, process_data, vma_list);
+            read_arange_node(drakvuf, vmi, ma_root, process_data, vma_list, limits);
             break;
         case MAPLE_RANGE_64:
-            read_range_node(drakvuf, vmi, ma_root, process_data, vma_list);
+            read_range_node(drakvuf, vmi, ma_root, process_data, vma_list, limits);
             break;
         case MAPLE_LEAF_64:
-            read_range_leafes(drakvuf, vmi, ma_root, process_data, vma_list);
+            read_range_leafes(drakvuf, vmi, ma_root, process_data, vma_list, limits);
             break;
         default:
             PRINT_DEBUG("[PROCDUMP] Unsupported root type\n");
@@ -628,7 +641,7 @@ std::vector<vm_area_info> linux_procdump::get_vmas_from_maple_tree(drakvuf_t dra
 }
 
 //get important information for every memory region from task_struct
-std::vector<vm_area_info> linux_procdump::get_vmas_from_list(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm)
+std::vector<vm_area_info> linux_procdump::get_vmas_from_list(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm, mapping_limits& limits)
 {
     uint32_t map_count = 0;
     addr_t vm_area = 0;
@@ -652,11 +665,11 @@ std::vector<vm_area_info> linux_procdump::get_vmas_from_list(drakvuf_t drakvuf, 
     }
 
     std::vector<vm_area_info> vma_list;
-    vma_list.reserve(map_count);
+    vma_list.reserve(std::min<size_t>(map_count, MAX_MAPPINGS));
 
-    for (uint32_t i = 0; i < map_count; i++ )
+    for (uint32_t i = 0; i < map_count && vm_area && limits.visit(); i++ )
     {
-        read_vma_info(drakvuf, vmi, vm_area, process_data, vma_list);
+        read_vma_info(drakvuf, vmi, vm_area, process_data, vma_list, limits);
 
         ctx.addr = vm_area + this->list_offsets[VM_AREA_STRUCT_VM_NEXT];
         if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &vm_area))
@@ -730,12 +743,17 @@ void linux_procdump::dump_process(drakvuf_t drakvuf, std::shared_ptr<linux_procd
     auto vmi = vmi_lock_guard(drakvuf);
     std::vector<vm_area_info> vma_list;
 
-    if (use_maple_tree)
-        vma_list = get_vmas_from_maple_tree(drakvuf, vmi, task->process_data, task->mm);
-    else
-        vma_list = get_vmas_from_list(drakvuf, vmi, task->process_data, task->mm);
+    mapping_limits limits;
 
-    task->truncated = limit_size(vmi, task->dtb, vma_list);
+    if (use_maple_tree)
+        vma_list = get_vmas_from_maple_tree(drakvuf, vmi, task->process_data, task->mm, limits);
+    else
+        vma_list = get_vmas_from_list(drakvuf, vmi, task->process_data, task->mm, limits);
+
+    if (limit_size(vmi, task->dtb, vma_list))
+        task->missing = "the process has more memory than the limit for one mapping (256 MiB) or one dump (2 GiB)";
+    else if (limits.cut)
+        task->missing = "the process has more mappings, or longer names of the files in them, than a dump lists";
     calculate_offset(vma_list, &task->note_offset);
 
     if (vma_list.empty())

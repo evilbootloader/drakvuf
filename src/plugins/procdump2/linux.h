@@ -155,28 +155,28 @@ private:
     int address_width = drakvuf_get_address_width(drakvuf) * 8;
     uint32_t begin_stop_at{0};
 
-    void read_vma_info(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t leaf_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list);
-    void read_range_node_impl(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, int count, uint64_t offset);
-    void read_range_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list);
-    void read_range_leafes(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list);
-    void read_arange_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list);
-    std::vector<vm_area_info> get_vmas_from_maple_tree(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm);
-    std::vector<vm_area_info> get_vmas_from_list(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm);
+    void read_vma_info(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t leaf_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits);
+    void read_range_node_impl(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits, int count, uint64_t offset);
+    void read_range_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits);
+    void read_range_leafes(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits);
+    void read_arange_node(drakvuf_t drakvuf, vmi_instance_t vmi, addr_t node_addr, proc_data_t const& process_data, std::vector<vm_area_info>& vma_list, mapping_limits& limits);
+    std::vector<vm_area_info> get_vmas_from_maple_tree(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm, mapping_limits& limits);
+    std::vector<vm_area_info> get_vmas_from_list(drakvuf_t drakvuf, vmi_instance_t vmi, proc_data_t const& process_data, addr_t mm, mapping_limits& limits);
 
-    void start_copy_memory(drakvuf_t drakvuf, vmi_instance_t vmi, std::shared_ptr<linux_procdump_task_t> task, std::vector<vm_area_info> vma_list);
+    void start_copy_memory(drakvuf_t drakvuf, vmi_instance_t vmi, std::shared_ptr<linux_procdump_task_t> task, const std::vector<vm_area_info>& vma_list);
     void start_dump_process(vmi_pid_t pid, bool reason);
     void start_dump_process(const linux_process& process, bool reason);
     bool read_mm(addr_t task, addr_t* mm);
 
     bool is_process_handled(vmi_pid_t pid);
     void dump_zero_page(std::shared_ptr<linux_procdump_task_t> task);
-    void read_vm(drakvuf_t drakvuf, vmi_instance_t vmi, vm_area_info vm_area, std::shared_ptr<linux_procdump_task_t> task);
+    void read_vm(drakvuf_t drakvuf, vmi_instance_t vmi, const vm_area_info& vm_area, std::shared_ptr<linux_procdump_task_t> task);
     void dump_process(drakvuf_t drakvuf, std::shared_ptr<linux_procdump_task_t> task);
 
-    void write_program_headers(std::shared_ptr<linux_procdump_task_t> task, std::vector<vm_area_info> vma_list);
-    void write_section_headers(std::shared_ptr<linux_procdump_task_t> task, std::vector<vm_area_info> vma_list);
-    void calc_note_size_and_count(std::vector<vm_area_info> vma_list, uint64_t* note_size, uint64_t* note_count);
-    void write_notes(std::shared_ptr<linux_procdump_task_t> task, std::vector<vm_area_info> vma_list);
+    void write_program_headers(std::shared_ptr<linux_procdump_task_t> task, const std::vector<vm_area_info>& vma_list);
+    void write_section_headers(std::shared_ptr<linux_procdump_task_t> task, const std::vector<vm_area_info>& vma_list);
+    void calc_note_size_and_count(const std::vector<vm_area_info>& vma_list, uint64_t* note_size, uint64_t* note_count);
+    void write_notes(std::shared_ptr<linux_procdump_task_t> task, const std::vector<vm_area_info>& vma_list);
 
     void print_dump_exclusion(drakvuf_trap_info_t* info);
     void print_dump_failure(addr_t process_base, const std::string& message);

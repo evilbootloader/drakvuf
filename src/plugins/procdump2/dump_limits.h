@@ -22,6 +22,71 @@ static constexpr uint64_t MAX_DUMP_BYTES = 2ULL << 30;
 // On Windows a program's image, which sandboxd reads out of the dump as one range (stagehints.py)
 static constexpr uint64_t MAX_IMAGE_BYTES = 1ULL << 30;
 
+// The mappings of a Linux process in a dump: what the ELF headers can count, with the note and
+// the three sections that come on top. The kernel's own limit is 65530 (vm.max_map_count), which
+// root in the guest can raise, and a kernel module can write any number and any list.
+static constexpr size_t MAX_MAPPINGS = 0xff00 - 3;
+// The file names of all of them. 65,000 libraries' would be 6 MiB; one can be 64 KiB long, and a
+// file can be mapped as often as anything else.
+static constexpr size_t MAX_NAME_BYTES = 16ULL << 20;
+// What is looked at for them: the mappings that a dump leaves out, as a guard page, and the nodes of
+// the tree they are in
+static constexpr size_t MAX_VISITED = 2 * MAX_MAPPINGS;
+
+/*
+ * What is kept of a process's mappings while they are read, and where that ends.
+ */
+struct mapping_limits
+{
+    size_t mappings = 0;
+    size_t name_bytes = 0;
+    size_t visited = 0;
+    unsigned depth = 0;     // in the maple tree
+    bool cut = false;       // something was left out
+
+    bool take_mapping()
+    {
+        return count(mappings, MAX_MAPPINGS);
+    }
+
+    // Whether there is room for one more name, whatever its length turns out to be
+    bool room_for_name()
+    {
+        cut = cut || name_bytes >= MAX_NAME_BYTES;
+        return name_bytes < MAX_NAME_BYTES;
+    }
+
+    // One more of the list or the tree. One that leads to itself need not have a mapping to count.
+    bool visit()
+    {
+        return count(visited, MAX_VISITED);
+    }
+
+    // The kernel's trees are at most 31 high
+    bool enter_node()
+    {
+        if (depth >= 31 || !visit())
+        {
+            cut = true;
+            return false;
+        }
+        depth++;
+        return true;
+    }
+
+    void leave_node()
+    {
+        depth--;
+    }
+
+private:
+    bool count(size_t& what, size_t limit)
+    {
+        cut = cut || what >= limit;
+        return what < limit && ++what;
+    }
+};
+
 /*
  * Where a program has put something, in memory or swapped out. Where a table is
  * missing all it would cover is skipped, so a terabyte takes a few thousand

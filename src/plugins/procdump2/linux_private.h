@@ -107,6 +107,7 @@
 
 #include <string>
 #include <set>
+#include "dump_limits.h"
 #include "writer.h"
 
 using namespace std::string_literals;
@@ -164,7 +165,7 @@ struct linux_procdump_task_t
     addr_t mm = 0;
     addr_t dtb = 0;
     std::string name;           // where it can't be read from the task any more
-    bool truncated = false;     // part of its memory is left out for its size
+    const char* missing = nullptr;  // why the dump doesn't hold all of its memory, none if it does
     const uint64_t idx = 0;
     bool reason = 0;
     std::unique_ptr<ProcdumpWriter> writer;
