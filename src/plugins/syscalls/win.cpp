@@ -114,6 +114,7 @@
 
 #include "win.h"
 #include "origin.h"
+#include "plugins/helpers/counted_string.h"
 #include "plugins/helpers/object_attributes.h"
 
 using namespace syscalls_ns;
@@ -188,7 +189,7 @@ std::string win_syscalls::object_name(drakvuf_t drakvuf, drakvuf_trap_info_t* in
     unicode_string_t* us = header ? drakvuf_get_object_name(drakvuf, header + this->object_body) : nullptr;
     if (!us)
         return {};
-    std::string name = us->contents ? (const char*)us->contents : "";
+    std::string name = counted_text(us);
     vmi_free_unicode_str(us);
     return name;
 }

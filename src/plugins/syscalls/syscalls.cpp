@@ -114,6 +114,7 @@
 
 #include "syscalls.h"
 #include "private.h"
+#include "plugins/helpers/counted_string.h"
 
 using namespace syscalls_ns;
 
@@ -145,13 +146,10 @@ std::string syscalls_base::parse_argument(drakvuf_t drakvuf, drakvuf_trap_info_t
             case PUNICODE_STRING:
             {
                 unicode_string_t* us = drakvuf_read_unicode(drakvuf, info, val);
+                std::string text = counted_text(us);
                 if ( us )
-                {
-                    cstr = (char*)us->contents;
-                    us->contents = nullptr;
                     vmi_free_unicode_str(us);
-                }
-                break;
+                return text;
             }
             case PCHAR:
             case linux_char_ptr:

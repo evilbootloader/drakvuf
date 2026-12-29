@@ -120,6 +120,7 @@
 #include "in_progress.h"
 #include "traced_calls.h"
 #include "plugins/helpers/linux_compat_syscall.h"
+#include "plugins/helpers/counted_string.h"
 
 START_TEST(test_syscall_arg_type_parameters)
 {
@@ -373,6 +374,24 @@ START_TEST(test_origin_other_service)
 }
 END_TEST
 
+// What a program hides behind a NUL in a counted string
+START_TEST(test_counted_text)
+{
+    const auto text = [](std::string contents)
+    {
+        unicode_string_t us{};
+        us.contents = reinterpret_cast<uint8_t*>(contents.data());
+        us.length = contents.size();
+        return counted_text(&us);
+    };
+    ck_assert(text("Updater") == "Updater");
+    ck_assert(text(std::string("Updater\0x", 9)) == "Updater\\x00x");
+    ck_assert(text(std::string("\0\0Run\0", 6)) == "\\x00\\x00Run\\x00");
+    ck_assert(text("").empty());
+    ck_assert(counted_text(nullptr).empty());
+}
+END_TEST
+
 // A frame's module in a JSON record: "" for memory no file backs, null when not looked up
 START_TEST(test_origin_module_printed)
 {
@@ -585,6 +604,7 @@ Suite* syscall_origin_suite(void)
     tcase_add_test(tc, test_origin_wow64);
     tcase_add_test(tc, test_origin_other_service);
     tcase_add_test(tc, test_origin_module_printed);
+    tcase_add_test(tc, test_counted_text);
     suite_add_tcase(s, tc);
     return s;
 }
