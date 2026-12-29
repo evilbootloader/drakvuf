@@ -13,6 +13,8 @@ static int stop_loop_ends_with;
 static uint64_t refused;
 static int plugins_running;
 static bool plugins_stopped;
+static int failing_plugin = -1;
+static bool waited_for_others;
 
 drakvuf_c::drakvuf_c(const char*, const char*, const char*, output_format_t output, bool leave_paused, bool, addr_t, bool,
     uint64_t, const std::set<uint64_t>&, bool, bool)
@@ -51,14 +53,20 @@ int drakvuf_c::start_plugins(const bool*, const plugins_options*)
     return 1;
 }
 
-int drakvuf_c::stop_plugins(const bool*)
+// As the real one: a failure of one is the answer for all it was asked for
+int drakvuf_c::stop_plugins(const bool* plugin_list)
 {
     plugins_stopped = true;
+    if (failing_plugin >= 0 && plugin_list[failing_plugin])
+        return -1;
     return plugins_running;
 }
 
-void drakvuf_c::plugin_stop_loop(int, const bool*)
+void drakvuf_c::plugin_stop_loop(int, const bool* plugin_list)
 {
+    waited_for_others = true;
+    for (int i = 0; i < __DRAKVUF_PLUGIN_LIST_MAX; i++)
+        waited_for_others &= plugin_list[i] == (i != failing_plugin);
     interrupted = stop_loop_ends_with;
 }
 
@@ -130,6 +138,25 @@ START_TEST(test_a_trace_that_ended_on_an_error)
 }
 END_TEST
 
+// The guest can make one plugin's stop fail: the others still get the time to write their dumps and files
+START_TEST(test_a_plugin_that_fails_to_stop)
+{
+    failing_plugin = 3;
+    waited_for_others = false;
+    ck_assert_int_eq(trace(SIGDRAKVUFTIMEOUT), FAIL);
+    ck_assert(!waited_for_others);
+
+    plugins_running = 1;
+    ck_assert_int_eq(trace(SIGDRAKVUFTIMEOUT), FAIL);
+    ck_assert(waited_for_others);
+    stop_loop_ends_with = SIGDRAKVUFTIMEOUT;
+    ck_assert_int_eq(trace(SIGDRAKVUFTIMEOUT), PLUGINS_STOP_TIMEOUT);
+    stop_loop_ends_with = 0;
+    plugins_running = 0;
+    failing_plugin = -1;
+}
+END_TEST
+
 START_TEST(test_a_trace_with_breakpoints_left_out)
 {
     refused = 3;
@@ -144,6 +171,7 @@ int main()
     TCase* tc_core = tcase_create("Exit status");
     tcase_add_test(tc_core, test_a_trace_that_ran_to_its_end);
     tcase_add_test(tc_core, test_a_trace_that_ended_on_an_error);
+    tcase_add_test(tc_core, test_a_plugin_that_fails_to_stop);
     tcase_add_test(tc_core, test_a_trace_with_breakpoints_left_out);
     suite_add_tcase(s, tc_core);
 

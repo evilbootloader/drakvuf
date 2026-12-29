@@ -1304,11 +1304,33 @@ int main(int argc, char** argv)
         incomplete = true;
     }
 
-    int rc = drakvuf->stop_plugins(plugin_list);
-    if (rc < 0)
-        return drakvuf_exit_code_t::FAIL;
-    else if (rc == 0)
+    // One by one, to know which of them failed: the guest can make one fail, and the others still have dumps and files
+    // to write. The one that did is not stopped again
+    bool failed = false;
+    bool pending = false;
+    for (int i = 0; i < __DRAKVUF_PLUGIN_LIST_MAX; i++)
+    {
+        if (!plugin_list[i])
+            continue;
+
+        bool only[__DRAKVUF_PLUGIN_LIST_MAX] = {};
+        only[i] = true;
+        int rc = drakvuf->stop_plugins(only);
+        if (rc < 0)
+        {
+            failed = true;
+            plugin_list[i] = false;
+        }
+        else if (rc > 0)
+            pending = true;
+    }
+
+    if (!pending)
+    {
+        if (failed)
+            return drakvuf_exit_code_t::FAIL;
         return incomplete ? drakvuf_exit_code_t::TRACE_INCOMPLETE : drakvuf_exit_code_t::SUCCESS;
+    }
 
     if (wait_stop_plugins)
         drakvuf->plugin_stop_loop(wait_stop_plugins_timeout, plugin_list);
@@ -1317,6 +1339,8 @@ int main(int argc, char** argv)
 
     if (SIGDRAKVUFTIMEOUT == drakvuf->is_interrupted())
         return drakvuf_exit_code_t::PLUGINS_STOP_TIMEOUT;
+    else if (failed)
+        return drakvuf_exit_code_t::FAIL;
     else if (incomplete || SIGDRAKVUFERROR == drakvuf->is_interrupted())
         return drakvuf_exit_code_t::TRACE_INCOMPLETE;
     else
