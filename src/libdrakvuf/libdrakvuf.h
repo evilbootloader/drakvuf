@@ -511,7 +511,16 @@ uint64_t drakvuf_get_refused_breakpoints(drakvuf_t drakvuf) NOEXCEPT;
 bool drakvuf_pause (drakvuf_t drakvuf) NOEXCEPT;
 bool drakvuf_resume (drakvuf_t drakvuf) NOEXCEPT;
 
+/* The object header of a handle of the process, 0 when its table has no such
+ * entry. One with bit 31 set is taken as the kernel's own. */
 addr_t drakvuf_get_obj_by_handle(drakvuf_t drakvuf,
+    addr_t process,
+    uint64_t handle) NOEXCEPT;
+
+/* The same for a handle the current thread gave to a system service: one of
+ * the kernel's own is 0 when the call came from user mode, as it is refused. */
+addr_t drakvuf_get_obj_by_caller_handle(drakvuf_t drakvuf,
+    drakvuf_trap_info_t* info,
     addr_t process,
     uint64_t handle) NOEXCEPT;
 

@@ -132,6 +132,14 @@ static addr_t drakvuf_get_obj_by_handle_impl(drakvuf_t drakvuf, addr_t process, 
     if ( VMI_FAILURE == vmi_read_addr_va(vmi, handletable + drakvuf->offsets[HANDLE_TABLE_TABLECODE], 0, &tablecode) )
         return 0;
 
+    // Behind the pages the table has is other memory, which is no entry of it. A profile without the member leaves its
+    // offset at 0, where TableCode is on the older Windows
+    const addr_t next_rva = drakvuf->offsets[HANDLE_TABLE_NEXTHANDLENEEDINGPOOL];
+    uint32_t next = 0;
+    if ( next_rva != drakvuf->offsets[HANDLE_TABLE_TABLECODE] &&
+        ( VMI_FAILURE == vmi_read_32_va(vmi, handletable + next_rva, 0, &next) || handle >= next ) )
+        return 0;
+
     // _EX_FAST_REF-style pointer, last three bits are used for storing the number of levels
     addr_t table_base = tablecode & ~HANDLE_MASK;
     uint32_t table_levels = tablecode & HANDLE_MASK;
@@ -226,6 +234,16 @@ addr_t drakvuf_get_obj_by_handle(drakvuf_t drakvuf, addr_t process, uint64_t han
     return drakvuf_get_obj_by_handle_impl(drakvuf, process, handle);
 }
 
+addr_t drakvuf_get_obj_by_caller_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t process, uint64_t handle)
+{
+    privilege_mode_t mode;
+
+    if (VMI_GET_BIT(handle, 31) && drakvuf_get_current_thread_previous_mode(drakvuf, info, &mode) && mode == USER_MODE)
+        return 0;
+
+    return drakvuf_get_obj_by_handle(drakvuf, process, handle);
+}
+
 /////////////////////////////////////////////////////////////////////////////////////////////
 
 bool drakvuf_obj_ref_by_handle( drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t current_eprocess,
@@ -234,7 +252,7 @@ bool drakvuf_obj_ref_by_handle( drakvuf_t drakvuf, drakvuf_trap_info_t* info, ad
     bool ret        = false ;
     addr_t obj_addr = 0 ;
 
-    obj_addr = drakvuf_get_obj_by_handle( drakvuf, current_eprocess, handle );
+    obj_addr = drakvuf_get_obj_by_caller_handle( drakvuf, info, current_eprocess, handle );
 
     if ( obj_addr )
     {

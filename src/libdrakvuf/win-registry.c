@@ -313,7 +313,7 @@ gchar* win_reg_keyhandle_path( drakvuf_t drakvuf, drakvuf_trap_info_t* info, uin
 
     if ( !process ) return NULL;
 
-    addr_t obj = drakvuf_get_obj_by_handle( drakvuf, process, key_handle );
+    addr_t obj = drakvuf_get_obj_by_caller_handle( drakvuf, info, process, key_handle );
 
     if ( obj )
     {

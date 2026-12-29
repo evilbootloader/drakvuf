@@ -423,6 +423,59 @@ START_TEST(test_wow64_thread_of_a_process_in_no_list)
 }
 END_TEST
 
+static privilege_mode_t caller_mode;
+static bool mode_of_the_caller(drakvuf_t drakvuf, drakvuf_trap_info_t* info, privilege_mode_t* mode)
+{
+    *mode = caller_mode;
+    return true;
+}
+
+static bool the_system_process(drakvuf_t drakvuf, vmi_pid_t pid, const char* name, addr_t* process)
+{
+    *process = 0x11000;
+    return pid == 4;
+}
+
+// What the kernel refuses is no handle: one of its own from user mode, and one past the end of the table
+START_TEST(test_handles_the_kernel_refuses)
+{
+    enum { TABLECODE = 0, NEXT = 0x5c, KERNEL_HANDLE = 0x80000004 };
+    static uint64_t object_table[2] = { 0x20000, 0x21000 };         // of the caller, and of the System process
+    static const uint64_t tables[2] = { 0x30000, 0x31000 };         // their TableCode
+    static const uint32_t next = 16;
+    static const uint64_t entries_of[2][8] = { { 0, 0x100, 0x200, 0x300, 0x400, 0x500 }, { 0, 0x900 } };
+    drakvuf_t drakvuf = reader_start();
+    drakvuf_trap_info_t info = { 0 };
+
+    drakvuf->sizes[HANDLE_TABLE_ENTRY] = 8;
+    drakvuf->offsets[HANDLE_TABLE_NEXTHANDLENEEDINGPOOL] = NEXT;
+    drakvuf->osi.get_current_thread_previous_mode = mode_of_the_caller;
+    drakvuf->osi.find_process = the_system_process;
+    for (int i = 0; i < 2; i++)
+    {
+        guest_map(0x10000 + i * 0x1000, &object_table[i], 8);
+        guest_map(object_table[i] + TABLECODE, &tables[i], 8);
+        guest_map(object_table[i] + NEXT, &next, 4);
+        guest_map(tables[i], entries_of[i], sizeof(entries_of[i]));
+    }
+
+    caller_mode = USER_MODE;
+    ck_assert_uint_eq(drakvuf_get_obj_by_caller_handle(drakvuf, &info, 0x10000, 4), 0x100);
+    ck_assert_uint_eq(drakvuf_get_obj_by_caller_handle(drakvuf, &info, 0x10000, 12 + 3), 0x300);
+    ck_assert_uint_eq(drakvuf_get_obj_by_caller_handle(drakvuf, &info, 0x10000, 16), 0);
+    ck_assert_uint_eq(drakvuf_get_obj_by_caller_handle(drakvuf, &info, 0x10000, KERNEL_HANDLE), 0);
+    caller_mode = KERNEL_MODE;
+    ck_assert_uint_eq(drakvuf_get_obj_by_caller_handle(drakvuf, &info, 0x10000, KERNEL_HANDLE), 0x900);
+    ck_assert_uint_eq(drakvuf_get_obj_by_caller_handle(drakvuf, &info, 0x10000, 0xffffffff80000004), 0x900);
+    ck_assert_uint_eq(drakvuf_get_obj_by_handle(drakvuf, 0x10000, 16), 0);
+
+    // A profile that does not say where the table ends
+    drakvuf->offsets[HANDLE_TABLE_NEXTHANDLENEEDINGPOOL] = 0;
+    ck_assert_uint_eq(drakvuf_get_obj_by_handle(drakvuf, 0x10000, 16), 0x400);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 // The process of a handle is the object it names, wherever the lists of processes lead
 START_TEST(test_process_of_a_handle)
 {
@@ -1067,6 +1120,7 @@ int main(void)
     tcase_add_test(tc_core, test_memory_map_of_a_process_ends);
     tcase_add_test(tc_core, test_directory_with_an_object_that_cannot_be_read);
     tcase_add_test(tc_core, test_wow64_thread_of_a_process_in_no_list);
+    tcase_add_test(tc_core, test_handles_the_kernel_refuses);
     tcase_add_test(tc_core, test_process_of_a_handle);
     tcase_add_test(tc_core, test_list_of_linux_ends);
     tcase_add_test(tc_core, test_path_of_a_file_is_bounded);

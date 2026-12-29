@@ -1993,7 +1993,7 @@ bool win_get_pid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
         return false;
     }
 
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf, info->proc_data.base_addr, handle);
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info, info->proc_data.base_addr, handle);
     if (!obj)
     {
         return false;
@@ -2008,7 +2008,7 @@ bool win_get_process_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, a
     if (!info->proc_data.base_addr)
         return false;
 
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf, info->proc_data.base_addr, handle);
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info, info->proc_data.base_addr, handle);
     if (!obj)
         return false;
 
@@ -2034,7 +2034,7 @@ bool win_get_tid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
         return false;
     }
 
-    addr_t obj = drakvuf_get_obj_by_handle(drakvuf, info->proc_data.base_addr, handle);
+    addr_t obj = drakvuf_get_obj_by_caller_handle(drakvuf, info, info->proc_data.base_addr, handle);
     if (!obj)
     {
         return false;
