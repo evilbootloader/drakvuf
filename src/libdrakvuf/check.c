@@ -360,6 +360,47 @@ START_TEST(test_memory_map_of_a_process_ends)
 }
 END_TEST
 
+static void count_object(drakvuf_t drakvuf, const object_info_t* object, void* count)
+{
+    ++*(unsigned*)count;
+}
+
+// One entry at the head of a directory whose object cannot be read does not hide the others in it
+START_TEST(test_directory_with_an_object_that_cannot_be_read)
+{
+    enum { ROOT = 0x1000, SUB = 0x2008, DRIVER = 0x3008, NOTHING = 0x666000, LINKS = 0x4000, TYPES = 0x5000 };
+    static uint64_t root[37], sub[1 + 37] = { 1 };                  // the index of its type is before an object
+    static const uint64_t driver[] = { 2 }, types[] = { 0, 0x6000, 0x6100 };
+    static const uint16_t directory_type[] = u"Directory", driver_type[] = u"Driver\0\0";
+    static const uint64_t links[][2] =                              // ChainLink, Object
+    {
+        { LINKS + 16, NOTHING }, { 0, DRIVER }, { LINKS + 48, 0 }, { 0, SUB }, { LINKS + 80, NOTHING }, { 0, DRIVER }
+    };
+    drakvuf_t drakvuf = reader_start();
+    unsigned n = 0;
+
+    drakvuf->address_width = 8;
+    drakvuf->sizes[OBJECT_HEADER] = 16;
+    drakvuf->offsets[OBJECT_DIRECTORY_ENTRY_OBJECT] = 8;
+    drakvuf->ob_type_table = TYPES;
+    guest.ksym = ROOT;
+    guest.unicode_length = 18;
+    root[0] = LINKS;
+    root[36] = LINKS + 32;
+    sub[1 + 7] = LINKS + 64;
+    guest_map(ROOT, root, sizeof(root));
+    guest_map(SUB - 8, sub, sizeof(sub));
+    guest_map(DRIVER - 8, driver, sizeof(driver));
+    guest_map(LINKS, links, sizeof(links));
+    guest_map(TYPES, types, sizeof(types));
+    guest_map(0x6000, directory_type, 18);
+    guest_map(0x6100, driver_type, 18);
+    ck_assert(win_enumerate_object_directory(drakvuf, count_object, &n));
+    ck_assert_uint_eq(n, 3);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 // A driver took the process out of the list of processes: what the kernel's objects say of it is all there still
 START_TEST(test_wow64_thread_of_a_process_in_no_list)
 {
@@ -990,6 +1031,7 @@ int main(void)
     tcase_add_test(tc_core, test_int3_of_the_guest_does_not_end_the_trace);
     tcase_add_test(tc_core, test_lists_of_windows_end);
     tcase_add_test(tc_core, test_memory_map_of_a_process_ends);
+    tcase_add_test(tc_core, test_directory_with_an_object_that_cannot_be_read);
     tcase_add_test(tc_core, test_wow64_thread_of_a_process_in_no_list);
     tcase_add_test(tc_core, test_list_of_linux_ends);
     tcase_add_test(tc_core, test_path_of_a_file_is_bounded);

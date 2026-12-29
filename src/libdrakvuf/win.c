@@ -548,7 +548,13 @@ bool win_get_object_type_index(drakvuf_t drakvuf, access_context_t* object_heade
 // Directories in one another. \Sessions\1\AppContainerNamedObjects\<SID>\RPC Control is a deep one
 #define MAX_DIRECTORY_DEPTH 32
 
-static bool enumerate_directory(drakvuf_t drakvuf, addr_t directory, void (*visitor_func)(drakvuf_t drakvuf, const object_info_t* object_info, void* visitor_ctx), void* visitor_ctx, unsigned depth, unsigned* seen)
+struct directory_walk
+{
+    unsigned seen;
+    unsigned unreadable;
+};
+
+static bool enumerate_directory(drakvuf_t drakvuf, addr_t directory, void (*visitor_func)(drakvuf_t drakvuf, const object_info_t* object_info, void* visitor_ctx), void* visitor_ctx, unsigned depth, struct directory_walk* walk)
 {
     if (depth > MAX_DIRECTORY_DEPTH)
         return false;
@@ -566,27 +572,28 @@ static bool enumerate_directory(drakvuf_t drakvuf, addr_t directory, void (*visi
 
         while (true)
         {
-            if (++*seen > GUEST_LIST_MAX)
+            if (++walk->seen > GUEST_LIST_MAX)
                 return false;
 
             addr_t object = 0;
-            if (VMI_SUCCESS != vmi_read_addr_va(drakvuf_vmi(drakvuf), bucket + drakvuf->offsets[OBJECT_DIRECTORY_ENTRY_OBJECT], 0, &object) || !object)
-                break;
+            unicode_string_t* name = NULL;
+            if (VMI_SUCCESS == vmi_read_addr_va(drakvuf_vmi(drakvuf), bucket + drakvuf->offsets[OBJECT_DIRECTORY_ENTRY_OBJECT], 0, &object) && object)
+                name = win_get_object_type_name(drakvuf, object);
 
-            unicode_string_t* name = win_get_object_type_name(drakvuf, object);
-            if (!name)
+            // An entry that cannot be read is one less, and not the end of its directory
+            if (name)
             {
-                return false;
-            }
+                object_info_t object_info = { .base_addr = object, .name = name };
+                visitor_func(drakvuf, &object_info, visitor_ctx);
 
-            object_info_t object_info = { .base_addr = object, .name = name };
-            visitor_func(drakvuf, &object_info, visitor_ctx);
-
-            if (!strcmp((const char*)name->contents, "Directory"))
-            {
-                enumerate_directory(drakvuf, object, visitor_func, visitor_ctx, depth + 1, seen);
+                if (!strcmp((const char*)name->contents, "Directory"))
+                {
+                    enumerate_directory(drakvuf, object, visitor_func, visitor_ctx, depth + 1, walk);
+                }
+                vmi_free_unicode_str(name);
             }
-            vmi_free_unicode_str(name);
+            else
+                walk->unreadable++;
 
             if (VMI_SUCCESS != vmi_read_addr_va(drakvuf_vmi(drakvuf), bucket + drakvuf->offsets[OBJECT_DIRECTORY_ENTRY_CHAINLINK], 0, &bucket) || !bucket)
                 break;
@@ -602,8 +609,11 @@ bool win_enumerate_object_directory(drakvuf_t drakvuf, void (*visitor_func)(drak
     {
         return false;
     }
-    unsigned seen = 0;
-    return enumerate_directory(drakvuf, root_directory_object, visitor_func, visitor_ctx, 0, &seen);
+    struct directory_walk walk = { 0 };
+    bool ret = enumerate_directory(drakvuf, root_directory_object, visitor_func, visitor_ctx, 0, &walk);
+    if (walk.unreadable)
+        fprintf(stderr, "%u entries of the guest's object directories cannot be read: those objects are not looked at\n", walk.unreadable);
+    return ret;
 }
 
 bool win_is_wow64(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
