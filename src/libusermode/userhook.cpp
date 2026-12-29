@@ -866,8 +866,12 @@ namespace
 {
 struct ntdll_mmvad_visitor_ctx_t
 {
-    std::string name;
-    mmvad_info_t mmvad;
+    const userhook* plugin;
+    // The system's file, not whatever is called ntdll.dll: who starts a process
+    // can map images into it before it runs, below its ntdll too
+    const char* path;
+    std::optional<mmvad_info_t> mmvad;
+    std::optional<mmvad_info_t> elsewhere;  // the first that is only called so
 };
 } // namespace
 
@@ -881,16 +885,22 @@ static bool find_ntdll_mmvad_visitor(drakvuf_t drakvuf, mmvad_info_t* mmvad, voi
     if (drakvuf_mmvad_type(drakvuf, mmvad) != VAD_TYPE_DLL)
         return false;
 
-    if (auto name = drakvuf_read_unicode(drakvuf, mmvad->file_name_ptr); !name.empty())
+    const auto name = drakvuf_read_unicode(drakvuf, mmvad->file_name_ptr);
+    if (g_ascii_strcasecmp(name.c_str(), vctx->path))
     {
-        if (is_dll_name_matched(name, vctx->name))
-        {
-            vctx->mmvad = *mmvad;
-            return true;
-        }
+        if (!vctx->elsewhere && !name.empty() && is_dll_name_matched(name, "ntdll.dll"))
+            vctx->elsewhere = *mmvad;
+        return false;
     }
 
-    return false;
+    // Another view of the same file can lie below it: ntdll is at the address
+    // where other processes have it. The first view until one has been hooked.
+    if (!vctx->mmvad)
+        vctx->mmvad = *mmvad;
+    if (!vctx->plugin->shared_images.count({ mmvad->prototype_pte, mmvad->starting_vpn << 12 }))
+        return false;
+    vctx->mmvad = *mmvad;
+    return true;
 }
 
 static void try_hook_ntdll(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhook* plugin)
@@ -916,9 +926,15 @@ static void try_hook_ntdll(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhoo
     }
     else if (!plugin->is_stopping())
     {
-        ntdll_mmvad_visitor_ctx_t vctx{ "ntdll.dll", {} };
+        // Of the two a WoW64 process has, the 32-bit one is what its code calls
+        const bool wow64 = proc_data.bitness == PROC_TYPE_32 && drakvuf_get_page_mode(drakvuf) == VMI_PM_IA32E;
+        ntdll_mmvad_visitor_ctx_t vctx{ plugin, wow64 ? "\\Windows\\SysWOW64\\ntdll.dll" : "\\Windows\\System32\\ntdll.dll", {}, {} };
         auto& entry = plugin->proc_ntdll[proc_data.pid];
-        if (drakvuf_traverse_mmvad(drakvuf, proc_data.base_addr, find_ntdll_mmvad_visitor, &vctx))
+        drakvuf_traverse_mmvad(drakvuf, proc_data.base_addr, find_ntdll_mmvad_visitor, &vctx);
+        // A Windows that has it in another directory: by its name, in the end
+        if (!vctx.mmvad && entry.ntdll_lookup_retries + 1 >= max_ntdll_lookup_retries)
+            vctx.mmvad = vctx.elsewhere;
+        if (vctx.mmvad)
         {
             entry.mmvad = vctx.mmvad;
         }
@@ -950,27 +966,19 @@ static void try_hook_ntdll(drakvuf_t drakvuf, drakvuf_trap_info_t* info, userhoo
     }
 }
 
-static bool find_main_image_mmvad_visitor(drakvuf_t drakvuf, mmvad_info_t* mmvad, void* callback_data)
+// The VAD at the address the kernel mapped the program to: a file whose path is
+// the end of the program's can be mapped below it before the process runs
+static std::optional<mmvad_info_t> find_main_image(drakvuf_t drakvuf, addr_t eprocess)
 {
-    auto* vctx = reinterpret_cast<ntdll_mmvad_visitor_ctx_t*>(callback_data);
-
-    if (!mmvad->file_name_ptr || drakvuf_mmvad_type(drakvuf, mmvad) != VAD_TYPE_DLL)
-        return false;
-
-    // The VAD names the file from its volume's root (\Users\u\s.exe), the
-    // process with the device before that
-    auto name = drakvuf_read_unicode(drakvuf, mmvad->file_name_ptr);
-    if (name.empty() || name.size() > vctx->name.size())
-        return false;
-    auto same = [](char x, char y)
+    addr_t rva = 0, base = 0;
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_EPROCESS", "SectionBaseAddress", &rva))
+        return {};
     {
-        return std::toupper(x) == std::toupper(y);
-    };
-    if (!std::equal(name.rbegin(), name.rend(), vctx->name.rbegin(), same))
-        return false;
-
-    vctx->mmvad = *mmvad;
-    return true;
+        auto vmi = vmi_lock_guard(drakvuf);
+        if (VMI_SUCCESS != vmi_read_addr_va(vmi, eprocess + rva, 0, &base) || !base)
+            return {};
+    }
+    return get_module_mmvad(drakvuf, eprocess, base);
 }
 
 /*
@@ -986,7 +994,7 @@ static void try_hook_main_image(drakvuf_t drakvuf, drakvuf_trap_info_t* info, us
     constexpr unsigned int max_lookups = 20;
 
     auto proc_data = get_proc_data(drakvuf, info);
-    if (!proc_data.name || plugin->is_stopping())
+    if (plugin->is_stopping())
         return;
 
     auto ntdll = plugin->proc_ntdll.find(proc_data.pid);
@@ -999,18 +1007,18 @@ static void try_hook_main_image(drakvuf_t drakvuf, drakvuf_trap_info_t* info, us
     if (state.lookups >= max_lookups)
         return;
 
-    ntdll_mmvad_visitor_ctx_t vctx{ proc_data.name, {} };
-    if (!drakvuf_traverse_mmvad(drakvuf, proc_data.base_addr, find_main_image_mmvad_visitor, &vctx))
+    auto mmvad = find_main_image(drakvuf, proc_data.base_addr);
+    if (!mmvad)
     {
         state.lookups++;
         return;
     }
     state.lookups = max_lookups;
 
-    if (is_already_hooked(drakvuf, info, plugin, &vctx.mmvad))
+    if (is_already_hooked(drakvuf, info, plugin, &*mmvad))
         return;
 
-    if (auto dll_meta = create_dll_meta(drakvuf, info, plugin, &vctx.mmvad); dll_meta)
+    if (auto dll_meta = create_dll_meta(drakvuf, info, plugin, &*mmvad); dll_meta)
         if (!join_shared_image(drakvuf, plugin, dll_meta, proc_data.pid))
             perform_hooking(drakvuf, info, plugin, dll_meta);
 }
