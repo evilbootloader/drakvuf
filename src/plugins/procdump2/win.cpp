@@ -853,6 +853,12 @@ void win_procdump2::dispatch_active_copy_memory(drakvuf_trap_info_t* info,
 {
     uint32_t read_bytes = 0;
     size_t size = dispatch_active_copy_memory_get_size(info, ctx, read_bytes);
+    if (!size)
+    {
+        ctx->gave_up = true;
+        dispatch_active_copy_memory_finish(info, ctx);
+        return;
+    }
 
     // Dump data region (not memory-mapped file) with zeroes
     if (size < ctx->current_dump_size &&
@@ -887,6 +893,14 @@ size_t win_procdump2::dispatch_active_copy_memory_get_size(
     vmi_lock_guard vmi(drakvuf);
     // skip bad block
     (void)vmi_read_32(vmi, &vmi_ctx, &read_bytes);
+
+    /* The count is on the stack of a thread in the guest, where a driver can change it. With more
+     * than was asked for the rest of the region would have a size below zero: nearly 2^64 bytes.
+     */
+    if (read_bytes > ctx->current_dump_size)
+        return 0;
+    // Pages are copied, so that what follows stays where it belongs in the file
+    read_bytes &= ~(VMI_PS_4KB - 1);
 
     if (read_bytes == ctx->current_dump_size)
     {
