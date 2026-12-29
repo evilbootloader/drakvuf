@@ -107,12 +107,13 @@
 #include <map>
 #include <vector>
 
-#include <check.h>
-
 #include "plugins/output_format.h"
 #include "linux_utils.h"
 #include "privileges.h"
 #include "winnt.h"
+
+// Last: its macro `fail` is a member's name in the C++ streams
+#include <check.h>
 
 START_TEST(test_protection_attributes_stringify)
 {
