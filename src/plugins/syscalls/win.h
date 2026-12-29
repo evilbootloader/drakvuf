@@ -275,14 +275,41 @@ public:
     addr_t process_object_table = 0;    // _EPROCESS.ObjectTable
     addr_t handle_table_next = 0;       // _HANDLE_TABLE.NextHandleNeedingPool
     bool handle_table_known = false;
-    // The process the handle is open on, nothing where none was read
+    // The process the handle is open on, nothing where none was read. closed_by: as in print_syscall.
     std::optional<vmi_pid_t> add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::syscall_t* sc,
-        const std::vector<uint64_t>& args, std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>>& out);
+        const std::vector<uint64_t>& args, std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>>& out, uint32_t closed_by);
+    addr_t handle_object(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle);
+
+    /*
+     * A call whose handle another thread closes while the call is in progress (handles_in_progress)
+     * is printed once more, right after: `TargetPID`, and `TargetTID` of a thread's, `null`, since
+     * what the kernel found under the number is not known, and `HandleClosedBy` that thread. The
+     * first record says what the handle was open on until then. In an ordinary trace this is next
+     * to none: of 1,300 such calls in two Windows jobs one.
+     */
+    struct handle_call
+    {
+        uint16_t num;
+        const char* module;
+        const syscalls_ns::syscall_t* sc;
+        std::vector<uint64_t> args;
+        syscall_origin origin;
+        addr_t process;
+        vmi_pid_t pid;
+        uint32_t tid;
+        addr_t cr3;
+    };
+    std::mutex handles_mtx;
+    syscalls_ns::handles_in_progress<handle_call> handles;
+    void follow_handles(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint16_t num, const char* module, const syscalls_ns::syscall_t* sc,
+        const std::vector<uint64_t>& args, const syscall_origin& origin);
+    void handle_was_closed(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const handle_call& call, uint32_t closed_by);
 
     // object_name: printed as the name of the object in place of the one in the caller's memory.
-    // Returns what add_handle_target does.
+    // closed_by: the thread that closed the call's handle meanwhile, 0 for none. Returns what
+    // add_handle_target does.
     std::optional<vmi_pid_t> print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int nr, const char* module, const syscalls_ns::syscall_t* sc, std::vector<uint64_t> args, const syscall_origin& origin,
-        const std::string& object_name = {});
+        const std::string& object_name = {}, uint32_t closed_by = 0);
 
     win_syscalls(drakvuf_t drakvuf, const syscalls_config* config, output_format_t output);
     ~win_syscalls();

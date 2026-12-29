@@ -2,7 +2,10 @@
 #define SYSCALLS_IN_PROGRESS_H
 
 #include <cstdint>
+#include <iterator>
+#include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <libvmi/libvmi.h>
@@ -81,6 +84,126 @@ private:
     std::unordered_map<uint32_t, std::vector<range>> threads;
     uint64_t begun_ = 0;
     bool too_many = false;
+};
+
+/*
+ * Windows: the calls in progress that were printed with what their handle is open on, and the
+ * handles being closed. The kernel looks the handle up after it was read here, so another thread
+ * that closes it and opens something else under its number has the call act on that. A number is
+ * given out again only when it was closed, and that is a call too.
+ *
+ * `Call` is what is needed to print one again. Each is told of once.
+ */
+template<class Call>
+class handles_in_progress
+{
+public:
+    static constexpr size_t MAX = 65536;        // threads, as above
+
+    // The thread makes another call
+    void next_call(uint32_t tid)
+    {
+        if (!used.empty())
+            used.erase(tid);
+        if (!closed.empty())
+            closed.erase(tid);
+    }
+
+    // Before the handle is read: one closed from here on is known
+    void enter(uint32_t tid, vmi_pid_t pid, addr_t handle)
+    {
+        user call{ { pid, entry_of(handle) }, 0, {} };
+        for (const auto& [closer, which] : closed)
+            if (which == call.which)
+                call.closed_by = closer;
+        used[tid] = std::move(call);
+    }
+
+    // Nothing was read under it: the call was printed as one whose target is not known
+    void leave(uint32_t tid)
+    {
+        used.erase(tid);
+    }
+
+    bool entered(uint32_t tid) const
+    {
+        return !used.empty() && used.count(tid);
+    }
+
+    // After the call was printed: the thread that has been closing its handle since, 0 for none
+    uint32_t printed(uint32_t tid, const Call& call)
+    {
+        auto it = used.find(tid);
+        if (it == used.end())
+            return 0;
+        const uint32_t closed_by = it->second.closed_by;
+        if (closed_by)
+            used.erase(it);
+        else
+            it->second.call = call;
+        return closed_by;
+    }
+
+    // Thread `tid` closes a handle of process `pid`: the calls that were printed with it
+    std::vector<Call> close(uint32_t tid, vmi_pid_t pid, addr_t handle)
+    {
+        const which_handle which{ pid, entry_of(handle) };
+        closed[tid] = which;
+
+        std::vector<Call> out;
+        for (auto it = used.begin(); it != used.end();)
+        {
+            if (it->second.which != which)
+                ++it;
+            else if (it->second.call)
+            {
+                out.push_back(std::move(*it->second.call));
+                it = used.erase(it);
+            }
+            else
+            {
+                it->second.closed_by = tid;
+                ++it;
+            }
+        }
+        return out;
+    }
+
+    void forget_process(vmi_pid_t pid)
+    {
+        for (auto it = used.begin(); it != used.end();)
+            it = it->second.which.first == pid ? used.erase(it) : std::next(it);
+        for (auto it = closed.begin(); it != closed.end();)
+            it = it->second.first == pid ? closed.erase(it) : std::next(it);
+    }
+
+    // Whether there were too many, and it was started over
+    bool started_over()
+    {
+        if (used.size() < MAX && closed.size() < MAX)
+            return false;
+        used.clear();
+        closed.clear();
+        return true;
+    }
+
+private:
+    using which_handle = std::pair<vmi_pid_t, addr_t>;
+    struct user
+    {
+        which_handle which;
+        uint32_t closed_by = 0;
+        std::optional<Call> call;
+    };
+
+    // The low two bits of a handle are the program's own
+    static addr_t entry_of(addr_t handle)
+    {
+        return handle & ~static_cast<addr_t>(3);
+    }
+
+    std::unordered_map<uint32_t, user> used;
+    std::unordered_map<uint32_t, which_handle> closed;
 };
 
 } // namespace syscalls_ns

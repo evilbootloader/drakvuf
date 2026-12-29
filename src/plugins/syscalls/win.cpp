@@ -198,6 +198,10 @@ static addr_t syscall_return_address(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
 // The thread makes a call from user mode: the one it made before is done
 void win_syscalls::next_call(drakvuf_trap_info_t* info)
 {
+    {
+        std::lock_guard<std::mutex> lock(this->handles_mtx);
+        this->handles.next_call(info->proc_data.tid);
+    }
     std::lock_guard<std::mutex> lock(this->procs_mtx);
     // Another thread may have had it read again while its process was not known
     for (const auto& range : this->unmaps.end(info->proc_data.tid))
@@ -214,7 +218,8 @@ static bool is_pseudo_handle(addr_t handle)
 /*
  * What a call unmaps is looked up again: a program can put code of its own where a DLL was, and its
  * calls were said to come from the DLL. The kernel takes any address in the view. `target` is the
- * process of the call's handle; where that could not be read, it is whichever has a module there.
+ * process of the call's handle; where that could not be read, or another thread has closed the
+ * handle since, it is whichever has a module there.
  */
 void win_syscalls::follow_unmap(drakvuf_trap_info_t* info, const syscall_t* sc, const std::vector<uint64_t>& args, privilege_mode_t mode,
     std::optional<vmi_pid_t> target)
@@ -771,6 +776,7 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     auto origin = get_syscall_origin(drakvuf, info, s, w->num, !strcmp(w->type, "nt"));
     const auto target = s->print_syscall(drakvuf, info, w->num, w->type, sc, args, origin);
     s->follow_unmap(info, sc, args, origin.mode, target);
+    s->follow_handles(drakvuf, info, w->num, w->type, sc, args, origin);
     s->follow_named_call(drakvuf, info, w->num, w->type, sc, args, origin);
 
     if (s->disable_sysret || s->is_stopping())
@@ -938,6 +944,7 @@ event_response_t win_syscalls::dispatcher_cb(drakvuf_t drakvuf, drakvuf_trap_inf
     named_info.trap = &trap;
     const auto handle_of = this->print_syscall(drakvuf, &named_info, target.num, type, target.sc, args, origin);
     this->follow_unmap(info, target.sc, args, mode, handle_of);
+    this->follow_handles(drakvuf, info, target.num, type, target.sc, args, origin);
     this->follow_named_call(drakvuf, info, target.num, type, target.sc, args, origin);
 
     if (this->disable_sysret || this->is_stopping())
@@ -1376,6 +1383,11 @@ event_response_t win_syscalls::delete_process_cb(drakvuf_t drakvuf, drakvuf_trap
             this->procs.forget(pid);
         }
 
+        {
+            std::lock_guard<std::mutex> lock(this->handles_mtx);
+            this->handles.forget_process(pid);
+        }
+
         this->forget_process_syscalls(pid);
         // Once the plugin stops their breakpoints are gone
         if (!this->is_stopping())
@@ -1488,8 +1500,104 @@ bool in_handle_table(drakvuf_t drakvuf, addr_t process, addr_t object_table, add
 
 } // namespace
 
+/*
+ * The body of the object that a handle of the caller's is open on, 0 where there is none. A handle
+ * with bit 31 or any above it set, from a caller in user mode, has no entry in its table.
+ * drakvuf_get_obj_by_handle reads one with bit 31 set from the System process's table by its low 31
+ * bits, as the kernel does for its own callers and for no other: the record named a process the
+ * caller has no handle to. Nor has one past the end of the caller's table, which it reads from the
+ * memory after it.
+ */
+addr_t win_syscalls::handle_object(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle)
+{
+    const addr_t process = info->attached_proc_data.base_addr;
+    if ((handle >> 31) || !process || !this->object_body || !this->handle_table_known ||
+        !in_handle_table(drakvuf, process, this->process_object_table, this->handle_table_next, handle))
+        return 0;
+    const addr_t header = drakvuf_get_obj_by_handle(drakvuf, process, handle);
+    return header ? header + this->object_body : 0;
+}
+
+// After a call from user mode was printed: is its handle being closed, or does it close another's?
+void win_syscalls::follow_handles(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint16_t num, const char* module, const syscall_t* sc,
+    const std::vector<uint64_t>& args, const syscall_origin& origin)
+{
+    constexpr uint64_t duplicate_close_source = 1;
+
+    if (origin.mode != USER_MODE || !sc)
+        return;
+
+    const uint32_t tid = info->proc_data.tid;
+    addr_t handle = 0;
+    std::optional<vmi_pid_t> of;
+    if (sc == &NtClose && !args.empty())
+    {
+        handle = args[0];
+        of = info->attached_proc_data.pid;
+    }
+    else if (sc == &NtDuplicateObject && args.size() > 6 && (args[6] & duplicate_close_source))
+    {
+        handle = args[1];
+        vmi_pid_t pid = 0;
+        if (is_pseudo_handle(args[0]))
+            of = info->attached_proc_data.pid;
+        else if (const addr_t body = this->handle_object(drakvuf, info, args[0]); body &&
+            drakvuf_is_process(drakvuf, info->regs->cr3, body) && drakvuf_get_process_pid(drakvuf, body, &pid))
+            of = pid;
+    }
+
+    // The calls to print once more, and who closed their handle
+    std::vector<handle_call> calls;
+    uint32_t closed_by = tid;
+    bool started_over = false;
+    {
+        std::lock_guard<std::mutex> lock(this->handles_mtx);
+        if (this->handles.entered(tid))
+        {
+            handle_call call{ num, module, sc, args, origin, info->attached_proc_data.base_addr, info->attached_proc_data.pid, tid, info->regs->cr3 };
+            closed_by = this->handles.printed(tid, call);
+            if (closed_by)
+                calls.push_back(std::move(call));
+        }
+        else if (of && !is_pseudo_handle(handle))
+            calls = this->handles.close(tid, *of, handle);
+        else
+            return;
+        started_over = this->handles.started_over();
+    }
+
+    for (const auto& call : calls)
+        this->handle_was_closed(drakvuf, info, call, closed_by);
+    if (started_over)
+        fmt::print(this->m_output_format, "syscall_fail", drakvuf, nullptr,
+            keyval("Message", fmt::Qstr(std::string("too many threads are in a call: a handle closed during one of those before is not seen")))
+        );
+}
+
+void win_syscalls::handle_was_closed(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const handle_call& call, uint32_t closed_by)
+{
+    // The event of the call's thread, not of the one that closes the handle
+    proc_data_t data = {};
+    drakvuf_get_process_data(drakvuf, call.process, &data);
+    data.base_addr = call.process;
+    data.pid = call.pid;
+    data.tid = call.tid;
+    x86_registers_t regs = *info->regs;
+    regs.cr3 = call.cr3;
+    drakvuf_trap_t trap = *info->trap;
+    trap.name = call.sc->name;
+    drakvuf_trap_info_t caller = *info;
+    caller.trap = &trap;
+    caller.regs = &regs;
+    caller.proc_data = caller.attached_proc_data = data;
+
+    this->print_syscall(drakvuf, &caller, call.num, call.module, call.sc, call.args, call.origin, {}, closed_by);
+    this->follow_unmap(&caller, call.sc, call.args, USER_MODE, {});
+    g_free(const_cast<char*>(data.name));
+}
+
 std::optional<vmi_pid_t> win_syscalls::add_handle_target(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscall_t* sc,
-    const std::vector<uint64_t>& args, std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>>& out)
+    const std::vector<uint64_t>& args, std::vector<std::pair<char const*, std::optional<fmt::Nval<unsigned long>>>>& out, uint32_t closed_by)
 {
     const target_handle* wanted = nullptr;
     for (const auto& candidate : target_handles)
@@ -1516,19 +1624,25 @@ std::optional<vmi_pid_t> win_syscalls::add_handle_target(drakvuf_t drakvuf, drak
         if (!this->object_body || !this->handle_table_known || (wanted->thread && !this->thread_cid_known))
             return {};
 
-        // The object's body, and whether it is what the service takes: the dispatcher header a
-        // process and a thread begin with says which, on every Windows. A handle of another kind
-        // is refused by the kernel, and names nobody here. So is one with bit 31 or any above it
-        // set, from a caller in user mode, whose table has no such entry. drakvuf_get_obj_by_handle
-        // reads one with bit 31 set from the System process's table by its low 31 bits, as the
-        // kernel does for its own callers and for no other: the record named a process the caller
-        // has no handle to. Nor one past the end of the caller's table, which it reads from the
-        // memory after it.
-        const addr_t process = info->attached_proc_data.base_addr;
-        const bool in_own_table = !(handle >> 31) && process &&
-            in_handle_table(drakvuf, process, this->process_object_table, this->handle_table_next, handle);
-        const addr_t header = in_own_table ? drakvuf_get_obj_by_handle(drakvuf, process, handle) : 0;
-        const addr_t body = header ? header + this->object_body : 0;
+        // A number, or null where it could not be read: both unlike a record without the field
+        using number = std::optional<fmt::Nval<unsigned long>>;
+        if (closed_by)
+        {
+            out.emplace_back("TargetPID", number());
+            if (wanted->thread)
+                out.emplace_back("TargetTID", number());
+            out.emplace_back("HandleClosedBy", number(fmt::Nval<unsigned long>(closed_by)));
+            return {};
+        }
+        {
+            std::lock_guard<std::mutex> lock(this->handles_mtx);
+            this->handles.enter(info->proc_data.tid, info->attached_proc_data.pid, handle);
+        }
+
+        // Whether the object is what the service takes: the dispatcher header a process and a
+        // thread begin with says which, on every Windows. A handle of another kind is refused by
+        // the kernel, and names nobody here.
+        const addr_t body = this->handle_object(drakvuf, info, handle);
         bool found = false;
         unsigned long pid = 0, tid = 0;
         if (body && wanted->thread)
@@ -1550,8 +1664,12 @@ std::optional<vmi_pid_t> win_syscalls::add_handle_target(drakvuf_t drakvuf, drak
             pid = static_cast<uint32_t>(read);
         }
 
-        // A number, or null where it could not be read: both unlike a record without the field
-        using number = std::optional<fmt::Nval<unsigned long>>;
+        if (!found)
+        {
+            std::lock_guard<std::mutex> lock(this->handles_mtx);
+            this->handles.leave(info->proc_data.tid);
+        }
+
         out.emplace_back("TargetPID", found ? number(fmt::Nval(pid)) : number());
 
         // A write into another process: whether what it lands in may run (1 or 0). Bytes put into
@@ -1585,7 +1703,7 @@ std::optional<vmi_pid_t> win_syscalls::add_handle_target(drakvuf_t drakvuf, drak
 std::optional<vmi_pid_t> win_syscalls::print_syscall(
     drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     int nr, const char* module, const syscall_t* sc,
-    std::vector<uint64_t> args, const syscall_origin& origin, const std::string& object_name
+    std::vector<uint64_t> args, const syscall_origin& origin, const std::string& object_name, uint32_t closed_by
 )
 {
     // The trap is already named after the syscall when it is known
@@ -1597,7 +1715,7 @@ std::optional<vmi_pid_t> win_syscalls::print_syscall(
     if (sc)
     {
         if (origin.mode == USER_MODE)
-            target_pid = this->add_handle_target(drakvuf, info, sc, args, target);
+            target_pid = this->add_handle_target(drakvuf, info, sc, args, target, closed_by);
         for (size_t i = 0; i < args.size(); ++i)
         {
             uint64_t val = transform_value(drakvuf, info, sc->args[i], args[i]);

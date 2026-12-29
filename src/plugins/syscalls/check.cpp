@@ -703,6 +703,60 @@ START_TEST(test_linux_unmapping_calls)
 }
 END_TEST
 
+// Windows: the handle of a call that another thread closes before the kernel has looked it up
+START_TEST(test_handles_in_progress)
+{
+    using calls = std::vector<std::string>;
+    constexpr vmi_pid_t pid = 100, other = 200;
+    syscalls_ns::handles_in_progress<std::string> handles;
+    const auto enters = [&](uint32_t tid, addr_t handle, const char* name)
+    {
+        handles.next_call(tid);
+        handles.enter(tid, pid, handle);
+        return handles.printed(tid, name);
+    };
+    const auto closes = [&](uint32_t tid, vmi_pid_t of, addr_t handle)
+    {
+        handles.next_call(tid);
+        return handles.close(tid, of, handle);
+    };
+
+    // After it was printed: told once, whatever the low bits of the handle are
+    ck_assert(enters(1, 0x40, "write") == 0);
+    ck_assert(closes(2, pid, 0x44).empty() && closes(2, other, 0x40).empty());
+    ck_assert(closes(2, pid, 0x43) == calls{ "write" });
+    ck_assert(closes(3, pid, 0x40).empty());
+
+    // Closed by a call that is in progress still, and by one that is done
+    ck_assert(enters(1, 0x40, "write") != 0);
+    handles.next_call(2);
+    handles.next_call(3);
+    ck_assert(enters(1, 0x40, "write") == 0);
+
+    // Between the look at the handle and the record
+    handles.next_call(1);
+    handles.enter(1, pid, 0x40);
+    ck_assert(closes(2, pid, 0x40).empty());
+    ck_assert(handles.printed(1, "write") == 2);
+    handles.next_call(2);
+
+    // The call was done before; its process is gone
+    ck_assert(enters(1, 0x40, "write") == 0);
+    handles.next_call(1);
+    ck_assert(closes(2, pid, 0x40).empty());
+    handles.next_call(2);
+    ck_assert(enters(1, 0x40, "write") == 0);
+    handles.forget_process(pid);
+    ck_assert(closes(2, pid, 0x40).empty());
+
+    // A limit, which is told
+    ck_assert(!handles.started_over());
+    for (uint32_t tid = 0; tid < handles.MAX; tid++)
+        closes(tid, pid, 0x40);
+    ck_assert(handles.started_over() && !handles.started_over());
+}
+END_TEST
+
 Suite* module_cache_suite(void)
 {
     Suite* s = suite_create("The modules a Windows syscall was made from");
@@ -712,6 +766,7 @@ Suite* module_cache_suite(void)
     tcase_add_test(tc, test_module_cache_forgets_what_is_unmapped);
     tcase_add_test(tc, test_unmaps_in_progress);
     tcase_add_test(tc, test_linux_unmapping_calls);
+    tcase_add_test(tc, test_handles_in_progress);
     suite_add_tcase(s, tc);
     return s;
 }
