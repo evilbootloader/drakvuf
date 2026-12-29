@@ -112,7 +112,7 @@
 #include <utility>
 
 #include <libusermode/userhook.hpp>
-#include "plugins/plugins.h"
+#include "plugins/plugins_ex.h"
 #include "private.h"
 
 struct socketmon_config
@@ -120,13 +120,21 @@ struct socketmon_config
     const char* tcpip_profile;
 };
 
-class socketmon: public plugin
+// An AFD socket's local or remote end
+struct afd_address
+{
+    addr_t socket = 0;      // its FILE_OBJECT: a handle is used again
+    std::string ip;
+    int port = 0;
+    bool confirmed = true;  // AFD took the request
+};
+
+class socketmon: public pluginex
 {
 public:
     page_mode_t pm;
     output_format_t format;
     win_build_info_t build;
-    drakvuf_t drakvuf;
     wanted_hooks_t wanted_hooks;
 
     drakvuf_trap_t tcpip_trap[2] =
@@ -169,8 +177,8 @@ public:
     // a listen's local end and a send's remote end. The trap is mt_safe --
     // every device request on the guest passes it -- so these are locked.
     std::mutex afd_mtx;
-    std::map<std::pair<vmi_pid_t, uint64_t>, std::pair<std::string, int>> afd_bound;
-    std::map<std::pair<vmi_pid_t, uint64_t>, std::pair<std::string, int>> afd_peers;
+    std::map<std::pair<vmi_pid_t, uint64_t>, afd_address> afd_bound;
+    std::map<std::pair<vmi_pid_t, uint64_t>, afd_address> afd_peers;
 
     drakvuf_trap_t dnsapi_traps[6] =
     {

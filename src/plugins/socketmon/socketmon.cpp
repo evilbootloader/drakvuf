@@ -888,7 +888,7 @@ static bool is_text(const std::vector<uint8_t>& data)
  * one of AFD, which stays: its address is all that is compared once it is
  * known, by its driver, or by its own name.
  */
-static bool is_afd_socket(socketmon* s, drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle)
+static bool is_afd_socket(socketmon* s, drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, addr_t* socket)
 {
     const addr_t process = drakvuf_get_current_process(drakvuf, info);
     const addr_t object = process ? drakvuf_get_obj_by_handle(drakvuf, process, handle) : 0;
@@ -896,6 +896,7 @@ static bool is_afd_socket(socketmon* s, drakvuf_t drakvuf, drakvuf_trap_info_t* 
         return false;
 
     const addr_t file = object + s->object_header_body;
+    *socket = file;
     addr_t device = 0, driver = 0;
     {
         vmi_reader_guard vmi(drakvuf);
@@ -942,6 +943,92 @@ static bool is_afd_socket(socketmon* s, drakvuf_t drakvuf, drakvuf_trap_info_t* 
     return afd;
 }
 
+// A bind or a connect that has not returned
+struct afd_result_t : public call_result_t
+{
+    std::pair<vmi_pid_t, uint64_t> key;
+    afd_address address;
+    bool bind = false;
+    unsigned others = 0;    // returns of other calls that came here meanwhile
+};
+
+/*
+ * AFD refuses a second connect of a connected stream socket, and a second bind
+ * of a bound one, and says so at the return: until then a request is only what
+ * the program asks for. One that is under way (STATUS_PENDING) was not refused.
+ *
+ * Every system call returns through this address. A request of Winsock's is
+ * back at once. One on a handle opened for synchronous I/O waits for the
+ * other side, and its thread can end there: it is given up after so many
+ * returns of others, and what it asked for is then said to be unconfirmed.
+ */
+#define AFD_RETURN_MAX_OTHERS   4096
+
+static void afd_settle(socketmon* s, const afd_result_t& call, bool returned, bool success)
+{
+    std::lock_guard<std::mutex> lock(s->afd_mtx);
+    auto& known = call.bind ? s->afd_bound : s->afd_peers;
+    if (!returned)
+    {
+        // The one from before stays, where there is one of this socket: a connected socket would refuse
+        auto it = known.find(call.key);
+        if (it == known.end() || it->second.socket != call.address.socket)
+            it = known.insert_or_assign(call.key, call.address).first;
+        it->second.confirmed = false;
+        return;
+    }
+    if (!success)
+        return;
+    known.insert_or_assign(call.key, call.address);
+    // A socket is bound before it is connected: a handle that was another's until now
+    if (call.bind)
+        s->afd_peers.erase(call.key);
+}
+
+static event_response_t afd_return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto s = get_trap_plugin<socketmon>(info);
+    auto call = get_trap_params<afd_result_t>(info);
+    const bool returned = call->verify_result_call_params(drakvuf, info);
+    if (!returned && ++call->others < AFD_RETURN_MAX_OTHERS)
+        return VMI_EVENT_RESPONSE_NONE;
+
+    afd_settle(s, *call, returned, static_cast<int32_t>(info->regs->rax) >= 0);
+    s->destroy_trap(info->trap);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+static void afd_wait(socketmon* s, drakvuf_trap_info_t* info, const std::pair<vmi_pid_t, uint64_t>& key, const afd_address& address, bool bind)
+{
+    afd_result_t call;
+    call.key = key;
+    call.address = address;
+    call.bind = bind;
+    call.set_result_call_params(info);
+    auto trap = s->register_prepared_trap<afd_result_t>(info, afd_return_cb, breakpoint_by_dtb_searcher(), "AFD request return",
+            [&](drakvuf_trap_t*, afd_result_t* params)
+    {
+        *params = call;
+    });
+    if (!trap)
+        afd_settle(s, call, false, false);
+}
+
+// Where this socket was bound or connected, nothing if that is not known. Call with afd_mtx held.
+static const afd_address* afd_find(const std::map<std::pair<vmi_pid_t, uint64_t>, afd_address>& known, const std::pair<vmi_pid_t, uint64_t>& key, addr_t socket)
+{
+    auto it = known.find(key);
+    return it != known.end() && it->second.socket == socket ? &it->second : nullptr;
+}
+
+// No key where the address is the kernel's word
+static std::vector<std::pair<std::string, fmt::Nval<int>>> unconfirmed(const afd_address* address)
+{
+    if (!address || address->confirmed)
+        return {};
+    return { keyval("Unconfirmed", fmt::Nval(1)) };
+}
+
 /*
  * NTSTATUS NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext,
  *     IoStatusBlock, IoControlCode, InputBuffer, InputBufferLength, ...)
@@ -971,12 +1058,14 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
         return VMI_EVENT_RESPONSE_NONE;
 
     // The same codes on another device are another driver's
-    if (!is_afd_socket(s, drakvuf, info, handle))
+    addr_t socket = 0;
+    if (!is_afd_socket(s, drakvuf, info, handle, &socket))
         return VMI_EVENT_RESPONSE_NONE;
 
     const bool is32 = drakvuf_get_address_width(drakvuf) == 4 || drakvuf_is_wow64(drakvuf, info);
     const size_t ptr_size = is32 ? 4 : 8;
-    const auto key = std::make_pair(info->proc_data.pid, (uint64_t)handle);
+    // The kernel does not look at a handle's two low bits
+    const auto key = std::make_pair(info->proc_data.pid, (uint64_t)handle & ~3ULL);
 
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
@@ -1030,7 +1119,7 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
     drakvuf_trap_info_t call_info = *info;
     call_info.trap = &trap;
 
-    std::lock_guard<std::mutex> lock(s->afd_mtx);
+    std::unique_lock<std::mutex> lock(s->afd_mtx);
     if (s->afd_bound.size() > 4096)
         s->afd_bound.clear();
     if (s->afd_peers.size() > 4096)
@@ -1042,7 +1131,8 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
             // { ULONG ShareType; SOCKADDR Address; }
             if (!read_sockaddr(4))
                 break;
-            s->afd_bound[key] = { ip, port };
+            lock.unlock();
+            afd_wait(s, info, key, { socket, ip, port }, true);
             trap.name = "AfdBind";
             fmt::print(s->format, "socketmon", drakvuf, &call_info,
                 keyval("LocalIp", fmt::Estr(ip)),
@@ -1054,7 +1144,8 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
             // RemoteAddress; }, each field pointer-aligned
             if (!read_sockaddr(3 * ptr_size))
                 break;
-            s->afd_peers[key] = { ip, port };
+            lock.unlock();
+            afd_wait(s, info, key, { socket, ip, port }, false);
             trap.name = "AfdConnect";
             fmt::print(s->format, "socketmon", drakvuf, &call_info,
                 keyval("RemoteIp", fmt::Estr(ip)),
@@ -1066,13 +1157,14 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
             // { BOOLEAN UseSAN; ULONG Backlog; BOOLEAN UseDelayedAcceptance; }
             uint32_t backlog = 0;
             read_32(input + 4, backlog);
-            auto bound = s->afd_bound.find(key);
+            auto bound = afd_find(s->afd_bound, key, socket);
             trap.name = "AfdListen";
-            if (bound != s->afd_bound.end())
+            if (bound)
                 fmt::print(s->format, "socketmon", drakvuf, &call_info,
-                    keyval("LocalIp", fmt::Estr(bound->second.first)),
-                    keyval("LocalPort", fmt::Nval(bound->second.second)),
-                    keyval("Backlog", fmt::Nval(backlog))
+                    keyval("LocalIp", fmt::Estr(bound->ip)),
+                    keyval("LocalPort", fmt::Nval(bound->port)),
+                    keyval("Backlog", fmt::Nval(backlog)),
+                    unconfirmed(bound)
                 );
             else
                 fmt::print(s->format, "socketmon", drakvuf, &call_info,
@@ -1115,22 +1207,24 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
             }
             data.resize(got);
             trap.name = "AfdSend";
-            auto peer = s->afd_peers.find(key);
-            const std::string rip = peer != s->afd_peers.end() ? peer->second.first : "";
-            const int rport = peer != s->afd_peers.end() ? peer->second.second : 0;
+            auto peer = afd_find(s->afd_peers, key, socket);
+            const std::string rip = peer ? peer->ip : "";
+            const int rport = peer ? peer->port : 0;
             if (is_text(data))
                 fmt::print(s->format, "socketmon", drakvuf, &call_info,
                     keyval("RemoteIp", fmt::Estr(rip)),
                     keyval("RemotePort", fmt::Nval(rport)),
                     keyval("Size", fmt::Nval(size)),
-                    keyval("Value", fmt::Estr(std::string(data.begin(), data.end())))
+                    keyval("Value", fmt::Estr(std::string(data.begin(), data.end()))),
+                    unconfirmed(peer)
                 );
             else
                 fmt::print(s->format, "socketmon", drakvuf, &call_info,
                     keyval("RemoteIp", fmt::Estr(rip)),
                     keyval("RemotePort", fmt::Nval(rport)),
                     keyval("Size", fmt::Nval(size)),
-                    keyval("Value", fmt::BinaryString(data.data(), data.size()))
+                    keyval("Value", fmt::BinaryString(data.data(), data.size())),
+                    unconfirmed(peer)
                 );
             break;
         }
@@ -1212,8 +1306,8 @@ static void on_dll_hooked(drakvuf_t drakvuf, const dll_view_t* dll, const std::v
 }
 
 socketmon::socketmon(drakvuf_t drakvuf_, const socketmon_config* c, output_format_t output)
-    : format{output}
-    , drakvuf{drakvuf_}
+    : pluginex(drakvuf_, output)
+    , format{output}
 {
     if (!drakvuf_are_userhooks_supported(drakvuf))
     {
@@ -1335,5 +1429,6 @@ bool socketmon::stop_impl()
     drakvuf_remove_trap(drakvuf, &this->tcpip_trap[1], nullptr);
     if (this->afd_hooked)
         drakvuf_remove_trap(drakvuf, &this->afd_trap, nullptr);
+    destroy_all_traps();
     return drakvuf_stop_userhooks(drakvuf);
 }
