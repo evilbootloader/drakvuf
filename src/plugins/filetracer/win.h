@@ -157,6 +157,7 @@ public:
     event_response_t open_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t query_attributes_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t query_full_attributes_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t set_information_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t query_information_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* File info parsing */
@@ -169,6 +170,11 @@ public:
     bool get_opened_attrs(drakvuf_trap_info_t* info, win_data* params, uint32_t handle);
 
     /* Helper functions */
+    bool print_set_information(drakvuf_trap_info_t* info, uint32_t handle, const char* file, addr_t fileinfo, uint32_t fileinfoclass);
+    bool print_delete_file_info(drakvuf_trap_info_t* info, uint32_t handle, const char* file, addr_t fileinfo);
+    bool print_delete_file_info_ex(drakvuf_trap_info_t* info, uint32_t handle, const char* file, addr_t fileinfo);
+    bool print_rename_file_info(drakvuf_trap_info_t* info, uint32_t src_file_handle, const char* src_file, addr_t fileinfo, uint32_t fileinfoclass);
+    bool print_eof_file_info(drakvuf_trap_info_t* info, uint32_t src_file_handle, const char* file, addr_t fileinfo);
     void print_unread(drakvuf_trap_info_t* info, const char* message);
     void print_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs);
     void print_create_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle, uint32_t io_information, const win_objattrs_t& attrs, win_data* params, uint64_t status);
@@ -176,12 +182,8 @@ public:
     void print_file_read_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle);
     void print_file_query_full_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_network_open_information_t& file_info, uint64_t status);
     void print_file_query_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_basic_information_t& file_info, uint64_t status);
-    void print_delete_file_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle, addr_t fileinfo);
-    void print_delete_file_info_ex(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle, file_disposition_information_ex_t& fileinfo);
     void print_basic_file_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, const file_basic_information_t& basic_file_info, uint64_t status);
     void print_file_net_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, const file_network_open_information_t& file_info, uint64_t status);
-    void print_rename_file_info(vmi_instance_t vmi, drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, addr_t fileinfo, uint32_t fileinfoclass);
-    void print_eof_file_info(vmi_instance_t vmi, drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, addr_t fileinfo);
 
     win_filetracer(drakvuf_t drakvuf, const filetracer_config* config, output_format_t output);
     win_filetracer(const win_filetracer&) = delete;

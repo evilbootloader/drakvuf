@@ -2489,6 +2489,7 @@ task_t* win_fileextractor::get_task_for_delete(vmi_instance_t vmi,
     if (!is_handle_valid(handle))
         return nullptr;
 
+    // A flag that is not in memory yet, in a view that nothing has touched, may ask for it
     bool delete_requested = false;
     ACCESS_CONTEXT(ctx);
     ctx.translate_mechanism = VMI_TM_PROCESS_DTB;
@@ -2500,14 +2501,14 @@ task_t* win_fileextractor::get_task_for_delete(vmi_instance_t vmi,
         case FILE_DISPOSITION_INFORMATION:
         {
             uint8_t delete_file = 0;
-            delete_requested = VMI_SUCCESS == vmi_read_8(vmi, &ctx, &delete_file) &&
+            delete_requested = VMI_SUCCESS != vmi_read_8(vmi, &ctx, &delete_file) ||
                 delete_file;
             break;
         }
         case FILE_DISPOSITION_INFORMATION_EX:
         {
             uint32_t flags = 0;
-            delete_requested = VMI_SUCCESS == vmi_read_32(vmi, &ctx, &flags) &&
+            delete_requested = VMI_SUCCESS != vmi_read_32(vmi, &ctx, &flags) ||
                 (flags & FILE_DISPOSITION_DELETE);
             break;
         }
@@ -2533,12 +2534,16 @@ task_t* win_fileextractor::get_task_for_eof(vmi_instance_t vmi,
     ctx.dtb = info->regs->cr3;
     ctx.addr = fileinfo;
 
-    if ( VMI_SUCCESS != vmi_read_64(vmi, &ctx, &eof) )
-        return nullptr;
-
+    const bool read = VMI_SUCCESS == vmi_read_64(vmi, &ctx, &eof);
     task_t* task = get_task(vmi, info, handle, task_t::task_reason::write);
     if (!task)
         return nullptr;
+
+    if (!read)
+    {
+        task->changed_unseen = true;
+        return nullptr;
+    }
 
     if (task->extracted || is_task_busy(info, task, "Skip NtSetInformationFile"))
     {
@@ -2647,6 +2652,8 @@ task_t* win_fileextractor::setinformation_cb_get_task(drakvuf_trap_info_t* info)
                 uint64_t allocation = 0;
                 if (get_write_offset(vmi, info, fileinfo, &allocation))
                     hook_eof_return(info, *task, allocation, true);
+                else
+                    task->changed_unseen = true;
             }
             return nullptr;
     }

@@ -112,6 +112,8 @@ using namespace filetracer_ns;
 
 extern const flags_str_t generic_ar;
 
+static constexpr const char* UNKNOWN_NAME = "<UNKNOWN>";
+
 static uint64_t windows_tick_to_unix(long long windowsTicks)
 {
     uint64_t windows_tick = 10000000UL;
@@ -465,10 +467,8 @@ static char* get_parent_folder(char const* file_name)
     return g_strdup("\\");
 }
 
-void win_filetracer::print_delete_file_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle, addr_t fileinfo)
+bool win_filetracer::print_delete_file_info(drakvuf_trap_info_t* info, uint32_t handle, const char* file, addr_t fileinfo)
 {
-    const char* operation_name = "FileDispositionInformation";
-
     // FILE_DISPOSITION_INFORMATION.DeleteFile: FALSE takes a pending delete
     // back, so the class alone does not say the file is deleted.
     uint8_t delete_file = 0;
@@ -480,50 +480,40 @@ void win_filetracer::print_delete_file_info(drakvuf_t drakvuf, drakvuf_trap_info
             .addr = fileinfo
         );
         if ( VMI_FAILURE == vmi_read_8(vmi, &ctx, &delete_file) )
-        {
-            PRINT_DEBUG("[FILETRACER] failed to read FILE_DISPOSITION_INFORMATION\n");
-            return;
-        }
+            return false;
     }
 
-    char* file = drakvuf_get_filename_from_handle(drakvuf, info, handle);
-    if ( !file )
-        return;
-
     fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-        keyval("Operation", fmt::Rstr(operation_name)),
+        keyval("Operation", fmt::Rstr("FileDispositionInformation")),
         keyval("FileName", fmt::Qstr(file)),
         keyval("FileHandle", fmt::Xval(handle)),
         // A BOOLEAN: any non-zero byte deletes. As an int -- Nval of a
         // uint8_t writes the byte itself, which is not a JSON number.
         keyval("DeleteFile", fmt::Nval(static_cast<int>(delete_file != 0)))
     );
-
-    g_free(file);
+    return true;
 }
 
-void win_filetracer::print_delete_file_info_ex(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle, file_disposition_information_ex_t& fileinfo)
+bool win_filetracer::print_delete_file_info_ex(drakvuf_trap_info_t* info, uint32_t handle, const char* file, addr_t fileinfo)
 {
-    const char* operation_name = "FileDispositionInformationEx";
-    char* file = drakvuf_get_filename_from_handle(drakvuf, info, handle);
-    if ( !file )
-        return;
+    auto [succ, disposition_info] = file_disposition_information_ex_read(drakvuf, info, fileinfo);
+    if (!succ)
+        return false;
 
     fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-        keyval("Operation", fmt::Rstr(operation_name)),
+        keyval("Operation", fmt::Rstr("FileDispositionInformationEx")),
         keyval("FileName", fmt::Qstr(file)),
         keyval("FileHandle", fmt::Xval(handle)),
-        flagsval("Flags", fileinfo.flags)
+        flagsval("Flags", disposition_info.flags)
     );
-
-    g_free(file);
+    return true;
 }
 
 void win_filetracer::print_basic_file_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, const file_basic_information_t& basic_file_info, uint64_t status)
 {
     const char* operation_name = "FileBasicInformation";
     char* filename_ = drakvuf_get_filename_from_handle(drakvuf, info, src_file_handle);
-    const char* filename = filename_ ? : "<UNKNOWN>";
+    const char* filename = filename_ ?: UNKNOWN_NAME;
     if (!status)
     {
         fmt::print(this->m_output_format, "filetracer", drakvuf, info,
@@ -554,7 +544,7 @@ void win_filetracer::print_file_net_info(drakvuf_t drakvuf, drakvuf_trap_info_t*
 {
     const char* operation_name = "FileNetworkInformation";
     char* filename_ = drakvuf_get_filename_from_handle(drakvuf, info, src_file_handle);
-    const char* filename = filename_ ? : "<UNKNOWN>";
+    const char* filename = filename_ ?: UNKNOWN_NAME;
 
     if (!status)
     {
@@ -652,12 +642,21 @@ void win_filetracer::print_file_query_full_attributes(drakvuf_t drakvuf, drakvuf
 #define FILE_RENAME_INFORMATION_EX 65
 #define FILE_LINK_INFORMATION_EX 72
 
-// The classes that give a file another name. RootDirectory, FileNameLength and
-// FileName are at the same offsets in all four structures.
-static char const* new_name_operation(uint32_t fileinfoclass)
+// The classes of NtSetInformationFile that have a record, by its `Operation`
+static char const* operation_name(uint32_t fileinfoclass)
 {
     switch (fileinfoclass)
     {
+        case FILE_BASIC_INFORMATION:
+            return "FileBasicInformation";
+        case FILE_DISPOSITION_INFORMATION:
+            return "FileDispositionInformation";
+        case FILE_DISPOSITION_INFORMATION_EX:
+            return "FileDispositionInformationEx";
+        case FILE_END_OF_FILE_INFORMATION:
+            return "FileEndOfFileInformation";
+        case FILE_RENAME_INFORMATION:
+            return "FileRenameInformation";
         case FILE_LINK_INFORMATION:
             return "FileLinkInformation";
         case FILE_RENAME_INFORMATION_EX:
@@ -665,16 +664,21 @@ static char const* new_name_operation(uint32_t fileinfoclass)
         case FILE_LINK_INFORMATION_EX:
             return "FileLinkInformationEx";
         default:
-            return "FileRenameInformation";
+            return nullptr;
     }
 }
 
-void win_filetracer::print_rename_file_info(vmi_instance_t vmi, drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, addr_t fileinfo, uint32_t fileinfoclass)
+// Those of them that give a file another name. RootDirectory, FileNameLength and
+// FileName are at the same offsets in all four structures.
+static bool is_new_name(uint32_t fileinfoclass)
 {
-    if (!this->has_ole32) return;
+    return fileinfoclass == FILE_RENAME_INFORMATION || fileinfoclass == FILE_RENAME_INFORMATION_EX
+        || fileinfoclass == FILE_LINK_INFORMATION || fileinfoclass == FILE_LINK_INFORMATION_EX;
+}
 
-    const char* operation_name = new_name_operation(fileinfoclass);
-
+bool win_filetracer::print_rename_file_info(drakvuf_trap_info_t* info, uint32_t src_file_handle, const char* src_file, addr_t fileinfo, uint32_t fileinfoclass)
+{
+    auto vmi = vmi_lock_guard(drakvuf);
     ACCESS_CONTEXT(ctx);
     ctx.translate_mechanism = VMI_TM_PROCESS_DTB;
     ctx.dtb = info->regs->cr3;
@@ -682,12 +686,12 @@ void win_filetracer::print_rename_file_info(vmi_instance_t vmi, drakvuf_t drakvu
     addr_t dst_file_root_handle = 0;
     ctx.addr = fileinfo + this->ole32_offsets[_FILE_RENAME_INFORMATION_RootDirectory];
     if ( VMI_FAILURE == vmi_read_addr(vmi, &ctx, &dst_file_root_handle) )
-        return;
+        return false;
 
     uint32_t dst_file_name_length = 0;
     ctx.addr = fileinfo + this->ole32_offsets[_FILE_RENAME_INFORMATION_FileNameLength];
     if ( VMI_FAILURE == vmi_read_32(vmi, &ctx, &dst_file_name_length) )
-        return;
+        return false;
 
     // convert length in bytes to length in wchar symbols
     dst_file_name_length /= 2;
@@ -695,14 +699,7 @@ void win_filetracer::print_rename_file_info(vmi_instance_t vmi, drakvuf_t drakvu
     ctx.addr = fileinfo + this->ole32_offsets[_FILE_RENAME_INFORMATION_FileName];
     unicode_string_t* dst_file_name_us = drakvuf_read_wchar_array(drakvuf, &ctx, dst_file_name_length);
     if ( !dst_file_name_us )
-        return;
-
-    char* src_file = drakvuf_get_filename_from_handle(drakvuf, info, src_file_handle);
-    if ( !src_file )
-    {
-        vmi_free_unicode_str(dst_file_name_us);
-        return;
-    }
+        return false;
 
     char* dst_file_p = NULL;
     if (dst_file_root_handle)
@@ -724,20 +721,19 @@ void win_filetracer::print_rename_file_info(vmi_instance_t vmi, drakvuf_t drakvu
     vmi_free_unicode_str(dst_file_name_us);
 
     fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-        keyval("Operation", fmt::Rstr(operation_name)),
+        keyval("Operation", fmt::Rstr(operation_name(fileinfoclass))),
         keyval("FileSrc", fmt::Qstr(src_file)),
         keyval("FileDst", fmt::Qstr(dst_file_p)),
         keyval("FileHandle", fmt::Xval(src_file_handle))
     );
 
     g_free(dst_file_p);
-    g_free(src_file);
+    return true;
 }
 
-void win_filetracer::print_eof_file_info(vmi_instance_t vmi, drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, addr_t fileinfo)
+bool win_filetracer::print_eof_file_info(drakvuf_trap_info_t* info, uint32_t src_file_handle, const char* file, addr_t fileinfo)
 {
-    const char* operation_name = "FileEndOfFileInformation";
-
+    auto vmi = vmi_lock_guard(drakvuf);
     ACCESS_CONTEXT(ctx);
     ctx.translate_mechanism = VMI_TM_PROCESS_DTB;
     ctx.addr = fileinfo;
@@ -745,19 +741,38 @@ void win_filetracer::print_eof_file_info(vmi_instance_t vmi, drakvuf_t drakvuf, 
 
     uint64_t file_size = 0;
     if ( VMI_FAILURE == vmi_read_64(vmi, &ctx, &file_size))
-        return;
-
-    char* filename_ = drakvuf_get_filename_from_handle(drakvuf, info, src_file_handle);
-    const char* filename = filename_ ? : "<UNKNOWN>";
+        return false;
 
     fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-        keyval("Operation", fmt::Rstr(operation_name)),
+        keyval("Operation", fmt::Rstr("FileEndOfFileInformation")),
         keyval("FileHandle", fmt::Xval(src_file_handle)),
-        keyval("FileName", fmt::Qstr(filename)),
+        keyval("FileName", fmt::Qstr(file)),
         keyval("FileSize", fmt::Nval(file_size))
     );
+    return true;
+}
 
-    g_free(filename_);
+// False when the argument, or the name of the file that it is about, could not be read
+bool win_filetracer::print_set_information(drakvuf_trap_info_t* info, uint32_t handle, const char* file, addr_t fileinfo, uint32_t fileinfoclass)
+{
+    if (fileinfoclass == FILE_BASIC_INFORMATION)
+    {
+        auto [succ, file_info] = basic_file_info_read(drakvuf, info, fileinfo);
+        if (succ)
+            print_basic_file_info(drakvuf, info, handle, file_info, 0);
+        return succ;
+    }
+
+    if (fileinfoclass == FILE_END_OF_FILE_INFORMATION)
+        return print_eof_file_info(info, handle, file ?: UNKNOWN_NAME, fileinfo);
+
+    if (!file)
+        return false;
+    if (fileinfoclass == FILE_DISPOSITION_INFORMATION)
+        return print_delete_file_info(info, handle, file, fileinfo);
+    if (fileinfoclass == FILE_DISPOSITION_INFORMATION_EX)
+        return print_delete_file_info_ex(info, handle, file, fileinfo);
+    return print_rename_file_info(info, handle, file, fileinfo, fileinfoclass);
 }
 
 static bool NT_SUCCESS(uint64_t status)
@@ -804,7 +819,7 @@ void win_filetracer::follow_to_return(drakvuf_trap_info_t* info, std::unique_ptr
 {
     auto params = libhook::GetTrapParams<win_data>(hook->trap_);
     const auto& attrs = params->attrs;
-    const size_t held = attrs.file_path.size() + attrs.owner.size() + attrs.group.size() + attrs.sacl.size() + attrs.dacl.size();
+    const size_t held = params->file_name.size() + attrs.file_path.size() + attrs.owner.size() + attrs.group.size() + attrs.sacl.size() + attrs.dacl.size();
     if (const size_t lost = this->ret_hooks.add(make_hook_id(info, params->target_rsp), std::move(hook), held))
         fmt::print(this->m_output_format, "filetracer", this->drakvuf, nullptr,
             keyval("Event", fmt::Rstr("calls_dropped")),
@@ -1120,61 +1135,73 @@ event_response_t win_filetracer::query_full_attributes_file_cb(drakvuf_t drakvuf
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+event_response_t win_filetracer::set_information_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto params = libhook::GetTrapParams<win_data>(info);
+
+    if (NT_SUCCESS(info->regs->rax))
+    {
+        const uint32_t handle = params->handle, fileinfoclass = params->file_information_class;
+        if (params->file_name.empty())
+            if (char* file = drakvuf_get_filename_from_handle(drakvuf, info, handle))
+            {
+                params->file_name = file;
+                g_free(file);
+            }
+        const char* file = params->file_name.empty() ? UNKNOWN_NAME : params->file_name.c_str();
+
+        if (!print_set_information(info, handle, file, params->file_information, fileinfoclass))
+        {
+            print_unread(info, "What a call of NtSetInformationFile did to its file could not be read");
+            if (is_new_name(fileinfoclass))
+                fmt::print(this->m_output_format, "filetracer", drakvuf, info,
+                    keyval("Operation", fmt::Rstr(operation_name(fileinfoclass))),
+                    keyval("FileSrc", fmt::Qstr(file)),
+                    keyval("FileDst", name_or_null("")),
+                    keyval("FileHandle", fmt::Xval(handle))
+                );
+            else
+                fmt::print(this->m_output_format, "filetracer", drakvuf, info,
+                    keyval("Operation", fmt::Rstr(operation_name(fileinfoclass))),
+                    keyval("FileName", fmt::Qstr(file)),
+                    keyval("FileHandle", fmt::Xval(handle))
+                );
+        }
+    }
+
+    auto hookID = make_hook_id(info, params->target_rsp);
+    this->ret_hooks.erase(hookID);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
 event_response_t win_filetracer::set_information_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     addr_t handle = drakvuf_get_function_argument(drakvuf, info, 1);
     addr_t fileinfo = drakvuf_get_function_argument(drakvuf, info, 3);
     uint32_t fileinfoclass = drakvuf_get_function_argument(drakvuf, info, 5);
 
+    if (!operation_name(fileinfoclass) || (is_new_name(fileinfoclass) && !this->has_ole32))
+        return VMI_EVENT_RESPONSE_NONE;
 
-    switch (fileinfoclass)
+    // The basic information's record looks it up itself
+    char* file = fileinfoclass == FILE_BASIC_INFORMATION ? nullptr : drakvuf_get_filename_from_handle(drakvuf, info, handle);
+    if (!print_set_information(info, handle, file, fileinfo, fileinfoclass))
     {
-        case FILE_BASIC_INFORMATION:
+        // Not in memory: a page of a view that nothing has touched yet. The kernel fetches it.
+        auto hook = this->createReturnHook<win_data>(info, &win_filetracer::set_information_file_ret_cb, info->trap->name);
+        if (hook)
         {
-            auto [succ, file_info] = basic_file_info_read(drakvuf, info, fileinfo);
-            if (succ)
-                print_basic_file_info(drakvuf, info, handle, file_info, 0);
+            auto params = libhook::GetTrapParams<win_data>(hook->trap_);
+            params->handle = handle;
+            params->file_information = fileinfo;
+            params->file_information_class = fileinfoclass;
+            // After a rename it may be the new one
+            params->file_name = file ?: "";
+            this->follow_to_return(info, std::move(hook));
         }
-        break;
-
-        case FILE_RENAME_INFORMATION:
-        case FILE_LINK_INFORMATION:
-        case FILE_RENAME_INFORMATION_EX:
-        case FILE_LINK_INFORMATION_EX:
-            if (this->has_ole32)
-            {
-                auto vmi = vmi_lock_guard(drakvuf);
-                print_rename_file_info(vmi, drakvuf, info, handle, fileinfo, fileinfoclass);
-            }
-            break;
-
-        case FILE_DISPOSITION_INFORMATION:
-        {
-            print_delete_file_info(drakvuf, info, handle, fileinfo);
-        }
-        break;
-
-        case FILE_DISPOSITION_INFORMATION_EX:
-        {
-            auto [succ, file_info] = file_disposition_information_ex_read(drakvuf, info, fileinfo);
-            if (succ)
-            {
-                print_delete_file_info_ex(drakvuf, info, handle, file_info);
-            }
-        }
-        break;
-
-        case FILE_END_OF_FILE_INFORMATION:
-        {
-            auto vmi = vmi_lock_guard(drakvuf);
-            print_eof_file_info(vmi, drakvuf, info, handle, fileinfo);
-        }
-        break;
-        default:
-            break;
-    };
-
-    return 0;
+    }
+    g_free(file);
+    return VMI_EVENT_RESPONSE_NONE;
 }
 
 event_response_t win_filetracer::read_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)

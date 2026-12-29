@@ -186,6 +186,7 @@ struct win_data : PluginResult
 
     addr_t file_information;
     uint32_t file_information_class;
+    std::string file_name;
 
     // The object attributes as they are at the call: at the return the program can have changed
     // them, by another thread or by where it told the kernel to put the handle
