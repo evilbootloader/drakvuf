@@ -201,6 +201,14 @@ bool win_procdump2::stop_impl()
     return false;
 }
 
+bool win_procdump2::has_room(addr_t process_base, vmi_pid_t pid)
+{
+    if (this->pending.size() < MAX_WAITING_DUMPS)
+        return true;
+    print_dump_failure(process_base, pid, "Too many processes wait to be dumped");
+    return false;
+}
+
 void win_procdump2::start_dump_process(vmi_pid_t pid)
 {
     // TODO Possibly move after getting correct process base
@@ -228,6 +236,11 @@ void win_procdump2::start_dump_process(vmi_pid_t pid)
         print_dump_exclusion(&info);
 
         g_free(const_cast<char*>(info.attached_proc_data.name));
+        return;
+    }
+    if (!has_room(process_base, pid))
+    {
+        g_free(proc_name);
         return;
     }
 
@@ -566,6 +579,9 @@ bool win_procdump2::dispatch_new(drakvuf_trap_info_t* info)
     std::shared_ptr<win_procdump2_ctx> ctx;
     if (!this->is_pending_process(target_process_pid))
     {
+        if (!has_room(target_process_base, target_process_pid))
+            return false;
+
         new_task = true;
         ctx = std::make_shared<win_procdump2_ctx>(
                 is_hosted,
@@ -1617,26 +1633,30 @@ std::shared_ptr<win_procdump2_ctx> win_procdump2::continues_task(drakvuf_trap_in
 void win_procdump2::finish_task(drakvuf_trap_info_t* info,
     std::shared_ptr<win_procdump2_ctx> ctx)
 {
-    ctx->close(is_timeouted());
-    save_file_metadata(ctx, &info->attached_proc_data);
-
-    std::optional<fmt::Qstr<const char*>> reason;
-    std::optional<fmt::Nval<uint64_t>> written;
-    if (ctx->missing)
+    if (ctx->close(is_timeouted()))
     {
-        reason = fmt::Qstr(ctx->missing);
-        written = fmt::Nval(ctx->writer->data_size());
+        save_file_metadata(ctx, &info->attached_proc_data);
+
+        std::optional<fmt::Qstr<const char*>> reason;
+        std::optional<fmt::Nval<uint64_t>> written;
+        if (ctx->missing)
+        {
+            reason = fmt::Qstr(ctx->missing);
+            written = fmt::Nval(ctx->writer->data_size());
+        }
+        fmt::print(m_output_format, "procdump", drakvuf, info,
+            keyval("TargetPID", fmt::Nval(ctx->target_process_pid)),
+            keyval("TargetName", fmt::Estr(ctx->target_process_name)),
+            keyval("DumpReason", fmt::Estr(ctx->dump_reason)),
+            keyval("DumpSize", fmt::Nval(ctx->size)),
+            keyval("SN", fmt::Nval(ctx->idx)),
+            keyval("Status", fmt::Estr(ctx->status())),
+            keyval("Reason", reason),
+            keyval("WrittenSize", written)
+        );
     }
-    fmt::print(m_output_format, "procdump", drakvuf, info,
-        keyval("TargetPID", fmt::Nval(ctx->target_process_pid)),
-        keyval("TargetName", fmt::Estr(ctx->target_process_name)),
-        keyval("DumpReason", fmt::Estr(ctx->dump_reason)),
-        keyval("DumpSize", fmt::Nval(ctx->size)),
-        keyval("SN", fmt::Nval(ctx->idx)),
-        keyval("Status", fmt::Estr(ctx->status())),
-        keyval("Reason", reason),
-        keyval("WrittenSize", written)
-    );
+    else
+        print_dump_failure(ctx->target_process_base(), ctx->target_process_pid, "The file of the dump could not be created");
 
     this->finished.insert(ctx->target_process_pid);
     if (ctx->pool)
@@ -1654,6 +1674,19 @@ void win_procdump2::print_dump_exclusion(drakvuf_trap_info_t* info)
     fmt::print(m_output_format, "procdump_skip", drakvuf, info,
         keyval("Message", fmt::Rstr("Excluded by filter"))
     );
+}
+
+// Of the process that has no dump, not of the thread in whose hook that turned out
+void win_procdump2::print_dump_failure(addr_t process_base, vmi_pid_t pid, const char* message)
+{
+    proc_data_t target = {};
+    if (!drakvuf_get_process_data(drakvuf, process_base, &target))
+        target.pid = pid;
+
+    fmt::print_proc_data(m_output_format, "procdump_fail", drakvuf, target,
+        keyval("Message", fmt::Rstr(message))
+    );
+    g_free(const_cast<char*>(target.name));
 }
 
 std::pair<addr_t, size_t> win_procdump2::get_memory_region(drakvuf_trap_info_t* info,
@@ -1807,6 +1840,8 @@ void win_procdump2::collect_regions(std::shared_ptr<win_procdump2_ctx> ctx)
 bool win_procdump2::prepare_minidump(drakvuf_trap_info_t* info, std::shared_ptr<win_procdump2_ctx> ctx)
 {
     ctx->stage(procdump_stage::prepare_minidump);
+    if (!ctx->open())
+        return false;
     // Get virtual address space map of the process
     collect_regions(ctx);
     if (ctx->vads.empty())

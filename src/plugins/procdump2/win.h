@@ -290,6 +290,9 @@ private:
      */
     void finish_task(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     void print_dump_exclusion(drakvuf_trap_info_t*);
+    void print_dump_failure(addr_t process_base, vmi_pid_t pid, const char* message);
+    // Whether one more task can wait. Says so in the trace when not.
+    bool has_room(addr_t process_base, vmi_pid_t pid);
     std::pair<addr_t, size_t> get_memory_region(drakvuf_trap_info_t*, std::shared_ptr<procdump2_ns::win_procdump2_ctx>);
     bool is_active_process(vmi_pid_t);
     std::shared_ptr<procdump2_ns::win_procdump2_ctx> get_active_task(drakvuf_trap_info_t*);

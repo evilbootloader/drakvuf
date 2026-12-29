@@ -268,6 +268,10 @@ public:
     }
 };
 
+// Tasks that wait for a worker. A trace has some 50 processes that end, and each waits suspended
+// until its turn comes, some seconds later: a sample can have a thousand end at once.
+static constexpr size_t MAX_WAITING_DUMPS = 512;
+
 // TODO Rename into "task"
 // TODO Move stage transition logic here
 struct win_procdump2_ctx
@@ -350,6 +354,9 @@ public:
     /* Backup file context */
     string                          data_file_name;
     const uint64_t                  idx{0};
+    const std::string               path;
+    const dump_compression_t        compression;
+    // None until the copy begins: a file for each task that waits is more than DRAKVUF may have open
     std::unique_ptr<ProcdumpWriter> writer;
 
     win_procdump2_ctx(bool is_hosted,
@@ -365,12 +372,26 @@ public:
         , target_process_name(name)
         , target_process_pid(pid)
         , dump_reason{dump_reason}
+        , data_file_name("procdump."s + std::to_string(idx_))
         , idx(idx_)
+        , path(procdump_dir + "/"s + data_file_name)
+        , compression(dump_compression)
     {
-        data_file_name = "procdump."s + std::to_string(idx);
-        writer = ProcdumpWriterFactory::build(
-                procdump_dir + "/"s + data_file_name,
-                dump_compression);
+    }
+
+    // False if the file can't be made. Called in the hook of a call of the guest, which nothing may be thrown out of.
+    bool open()
+    {
+        try
+        {
+            if (!writer)
+                writer = ProcdumpWriterFactory::build(path, compression);
+        }
+        catch (int)
+        {
+            PRINT_DEBUG("[PROCDUMP] Failed to create %s\n", path.c_str());
+        }
+        return writer != nullptr;
     }
 
     ~win_procdump2_ctx()
@@ -388,13 +409,16 @@ public:
             return false;
     }
 
-    /* The task is over: is all there? */
-    void close(bool timeout)
+    /* The task is over: is all there? False if there is not even a file. */
+    bool close(bool timeout)
     {
+        // One that was not begun leaves an empty file, by which it is listed
+        if (!open())
+            return false;
         const bool written = writer->finish() && !writer->failed();
 
         if (missing)
-            return;
+            return true;
         if (size && gave_up)
             missing = "the memory could not be copied to its end";
         else if (timeout && !copied_all)
@@ -403,6 +427,7 @@ public:
             missing = "the process was resumed while it was dumped";
         else if (size && !written)
             missing = "the dump could not be written to its end";
+        return true;
     }
 
     const char* status() const

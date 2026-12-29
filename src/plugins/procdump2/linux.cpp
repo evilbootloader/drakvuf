@@ -835,6 +835,11 @@ void linux_procdump::start_dump_process(const linux_process& process, bool reaso
     task->name = process.name;
 
     g_free(proc_name);
+    if (!task->writer)
+    {
+        print_dump_failure(process_base, "The file of the dump could not be created");
+        return;
+    }
     dump_process(drakvuf, task);
 }
 

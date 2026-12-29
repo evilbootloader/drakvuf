@@ -188,9 +188,16 @@ struct linux_procdump_task_t
         , reason(reason)
     {
         data_file_name = "procdump."s + std::to_string(idx);
-        writer = ProcdumpWriterFactory::build(
-                procdump_dir + "/"s + data_file_name,
-                dump_compression);
+        try
+        {
+            writer = ProcdumpWriterFactory::build(
+                    procdump_dir + "/"s + data_file_name,
+                    dump_compression);
+        }
+        catch (int)
+        {
+            // In the hook of a call of the guest, which nothing may be thrown out of: there is no writer then
+        }
     }
 };
 

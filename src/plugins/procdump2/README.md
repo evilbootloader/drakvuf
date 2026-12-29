@@ -107,7 +107,10 @@ If target process not been suspended one have to inject `PsSuspendProcess`.
 
 ### Why `procdump_fail` occur?
 
-* On buffer allocation error (`ExAllocatePoolWithTag` return `NULL`).
-  E.g. many tasks have been queued while waiting for working process.
-* On empty process memory map.
-  Memory map is constructed based on VAD tree.
+The record is of the process that has no dump, and its `Message` says why:
+
+* The file of the dump could not be created.
+* On Windows: 512 processes wait to be dumped already. Each is suspended until a
+  working thread has copied its memory. A task has no file open while it waits.
+* On Linux: its memory map could not be read, or the time for the dumps
+  (`--procdump-timeout`) was over.

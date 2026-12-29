@@ -111,6 +111,31 @@ START_TEST(test_cut_dump_is_no_success)
 }
 END_TEST
 
+START_TEST(test_waiting_dump_has_no_file)
+{
+    auto task = [](const std::string& where)
+    {
+        return std::make_unique<win_procdump2_ctx>(false, 0, "a.exe", 1, 0, where, DUMP_COMPRESSION_GZIP, "TerminateProcess");
+    };
+
+    auto ctx = task(directory);
+    ck_assert(access(ctx->path.c_str(), F_OK) != 0);
+    ck_assert(ctx->open());
+    ck_assert_int_eq(access(ctx->path.c_str(), F_OK), 0);
+
+    // One that ends before its copy began leaves an empty one
+    unlink(ctx->path.c_str());
+    ctx = task(directory);
+    ck_assert(ctx->close(true));
+    ck_assert_int_eq(access(ctx->path.c_str(), F_OK), 0);
+
+    // No more files can be opened, or there is no room for one
+    ctx = task(directory + "/none");
+    ck_assert(!ctx->open());
+    ck_assert(!ctx->close(false));
+}
+END_TEST
+
 // A process's page tables, made up out of the pages it has used
 struct fake_tables
 {
@@ -295,6 +320,7 @@ static Suite* procdump2_suite(void)
     TCase* tc_core = tcase_create("Core");
     tcase_add_test(tc_core, test_whole_dump_is_a_success);
     tcase_add_test(tc_core, test_cut_dump_is_no_success);
+    tcase_add_test(tc_core, test_waiting_dump_has_no_file);
     tcase_add_test(tc_core, test_regions_of_an_ordinary_process);
     tcase_add_test(tc_core, test_large_region_is_dumped_where_it_is_used);
     tcase_add_test(tc_core, test_empty_regions_do_not_keep_the_code_out);
