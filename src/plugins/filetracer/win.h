@@ -114,6 +114,7 @@ using namespace filetracer_ns;
 struct filetracer_config
 {
     const char* ole32_profile;
+    bool disable_sysret;    // Linux: no breakpoint where system calls return, which every one of them would hit
 };
 
 class win_filetracer : public pluginex

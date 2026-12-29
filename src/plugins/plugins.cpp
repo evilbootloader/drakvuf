@@ -203,6 +203,7 @@ int drakvuf_plugins::start(const drakvuf_plugin_t plugin_id,
                     filetracer_config config =
                     {
                         .ole32_profile = options->ole32_profile,
+                        .disable_sysret = options->disable_sysret,
                     };
                     this->plugins[plugin_id] = std::make_unique<filetracer>(this->drakvuf, &config, this->output);
                     break;
