@@ -178,7 +178,7 @@ private:
      * resolved before. 0: not resolvable yet, the symbol table could not be
      * read; ~0: the library doesn't define the symbol.
      */
-    std::vector<addr_t> resolve_symbols(drakvuf_t drakvuf, addr_t proc_base, addr_t so_base,
+    std::vector<addr_t> resolve_symbols(drakvuf_t drakvuf, addr_t proc_base, addr_t dtb, addr_t so_base,
         const std::string& build_id, const std::vector<const plugin_target_config_entry_t*>& entries);
 
     // Returns false if the page is not resident, in which case the caller
@@ -292,9 +292,10 @@ private:
     // through a process that has them resident.
     std::map<vmi_pid_t, process_libs> libs;
 
-    // Symbol offsets from the load address per GNU build ID, so every other
-    // mapping of the same file skips the symbol table. 0: not defined there.
-    std::map<std::string, std::map<const plugin_target_config_entry_t*, addr_t>> symbol_offsets;
+    // Symbol offsets from the load address per file, so every other mapping of
+    // it skips the symbol table: by GNU build ID and the physical page its
+    // headers are on. 0: not defined there.
+    std::map<std::pair<std::string, addr_t>, std::map<const plugin_target_config_entry_t*, addr_t>> symbol_offsets;
 
     // The calls in progress, matched to their returns
     return_tracker<pending_call> returns;

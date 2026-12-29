@@ -283,12 +283,23 @@ std::string libmon::read_build_id(drakvuf_t drakvuf, addr_t proc_base, addr_t so
     return hex;
 }
 
-std::vector<addr_t> libmon::resolve_symbols(drakvuf_t drakvuf, addr_t proc_base, addr_t so_base,
+std::vector<addr_t> libmon::resolve_symbols(drakvuf_t drakvuf, addr_t proc_base, addr_t dtb, addr_t so_base,
     const std::string& build_id, const std::vector<const plugin_target_config_entry_t*>& entries)
 {
     std::vector<addr_t> vas(entries.size(), 0);
     std::vector<size_t> lookup;
-    auto known = build_id.empty() ? this->symbol_offsets.end() : this->symbol_offsets.find(build_id);
+
+    // The ID is read from memory the process can write, and one it made up
+    // would say what the real library defines for everybody else. The page the
+    // headers are on is the page cache's, one for a file whoever maps it.
+    std::pair<std::string, addr_t> file{ build_id, 0 };
+    if (!build_id.empty())
+    {
+        vmi_lock_guard vmi(drakvuf);
+        if (VMI_SUCCESS != vmi_pagetable_lookup(vmi, dtb, so_base, &file.second))
+            file.first.clear();
+    }
+    auto known = file.first.empty() ? this->symbol_offsets.end() : this->symbol_offsets.find(file);
 
     for (size_t i = 0; i < entries.size(); i++)
     {
@@ -327,7 +338,7 @@ std::vector<addr_t> libmon::resolve_symbols(drakvuf_t drakvuf, addr_t proc_base,
     bool complete = drakvuf_exportsyms_to_va_at_base(drakvuf, proc_base, so_base,
             names.data(), names.size(), found.data());
 
-    if (this->symbol_offsets.size() >= MAX_SYMBOL_TABLES && !this->symbol_offsets.count(build_id))
+    if (this->symbol_offsets.size() >= MAX_SYMBOL_TABLES && !this->symbol_offsets.count(file))
         this->symbol_offsets.clear();
 
     for (size_t k = 0; k < lookup.size(); k++)
@@ -343,8 +354,8 @@ std::vector<addr_t> libmon::resolve_symbols(drakvuf_t drakvuf, addr_t proc_base,
             // lookup in it at once. Retry later.
             continue;
 
-        if (!build_id.empty())
-            this->symbol_offsets[build_id][entries[i]] = found[k] ? found[k] - so_base : 0;
+        if (!file.first.empty())
+            this->symbol_offsets[file][entries[i]] = found[k] ? found[k] - so_base : 0;
     }
 
     return vas;
@@ -397,7 +408,7 @@ void libmon::on_so_discovered(drakvuf_t drakvuf, drakvuf_trap_info_t* info, cons
         return;
     }
 
-    auto vas = this->resolve_symbols(drakvuf, so.proc_base, so.base, build_id, entries);
+    auto vas = this->resolve_symbols(drakvuf, so.proc_base, so.dtb, so.base, build_id, entries);
 
     for (size_t i = 0; i < entries.size(); i++)
     {
@@ -964,7 +975,7 @@ void libmon::flush_deferred(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pi
             for (auto hook : hooks)
                 entries.push_back(hook->config);
 
-            auto vas = this->resolve_symbols(drakvuf, hooks[0]->proc_base, so_base, hooks[0]->build_id, entries);
+            auto vas = this->resolve_symbols(drakvuf, hooks[0]->proc_base, hooks[0]->dtb, so_base, hooks[0]->build_id, entries);
             for (size_t i = 0; i < hooks.size(); i++)
                 hooks[i]->va = vas[i];
         }
