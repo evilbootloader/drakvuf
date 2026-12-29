@@ -165,7 +165,11 @@ public:
     std::tuple<bool, file_network_open_information_t> net_file_info_read(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t net_file_info);
     std::tuple<bool, file_disposition_information_ex_t> file_disposition_information_ex_read(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t disposition_info);
 
+    void read_attrs(drakvuf_trap_info_t* info, win_data* params);
+    bool get_opened_attrs(drakvuf_trap_info_t* info, win_data* params, uint32_t handle);
+
     /* Helper functions */
+    void print_unread(drakvuf_trap_info_t* info, const char* message);
     void print_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs);
     void print_create_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle, uint32_t io_information, const win_objattrs_t& attrs, win_data* params, uint64_t status);
     void print_open_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle, uint32_t io_information, const win_objattrs_t& attrs, win_data* params, uint64_t status);

@@ -146,6 +146,14 @@ void win_filetracer::print_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t*
     );
 }
 
+// null where there is none, "(null)" would be a file of that name in the report
+static std::optional<fmt::Estr<std::string>> name_or_null(const std::string& name)
+{
+    if (name.empty())
+        return {};
+    return fmt::Estr(name);
+}
+
 void win_filetracer::print_create_file_obj_info(drakvuf_t drakvuf,
     drakvuf_trap_info_t* info,
     uint32_t handle,
@@ -167,7 +175,7 @@ void win_filetracer::print_create_file_obj_info(drakvuf_t drakvuf,
         io_information_opt = fmt::Nval((int)io_information);
 
     fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-        keyval("FileName", fmt::Estr(attrs.file_path)),
+        keyval("FileName", name_or_null(attrs.file_path)),
         keyval("FileHandle", fmt::Xval(handle)),
         flagsval("ObjectAttributes", attrs.obj_attrs),
         keyval("IoStatusBlock", io_information_opt),
@@ -199,7 +207,7 @@ void win_filetracer::print_open_file_obj_info(drakvuf_t drakvuf,
         io_information_opt = fmt::Nval((int)io_information);
 
     fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-        keyval("FileName", fmt::Estr(attrs.file_path)),
+        keyval("FileName", name_or_null(attrs.file_path)),
         keyval("FileHandle", fmt::Xval(handle)),
         flagsval("ObjectAttributes", attrs.obj_attrs),
         keyval("IoStatusBlock", io_information_opt),
@@ -752,10 +760,52 @@ void win_filetracer::print_eof_file_info(vmi_instance_t vmi, drakvuf_t drakvuf, 
     g_free(filename_);
 }
 
+static bool NT_SUCCESS(uint64_t status)
+{
+    return !(status & 0x80000000);
+}
+
+// Said in the report. Never of a call that the kernel refused: it could not read the argument either.
+void win_filetracer::print_unread(drakvuf_trap_info_t* info, const char* message)
+{
+    fmt::print(this->m_output_format, "filetracer_fail", this->drakvuf, info,
+        keyval("Message", fmt::Qstr(message))
+    );
+}
+
+void win_filetracer::read_attrs(drakvuf_trap_info_t* info, win_data* params)
+{
+    std::tie(params->attrs_read, params->attrs) = objattr_read(this->drakvuf, info, params->obj_attr);
+}
+
+// The attributes for the record of a file that was or was not opened. Where they were not in memory at
+// the call, the kernel has fetched them since. The name of a file that is open is then the one the
+// kernel has, not what the attributes say by now.
+bool win_filetracer::get_opened_attrs(drakvuf_trap_info_t* info, win_data* params, uint32_t handle)
+{
+    if (params->attrs_read)
+        return true;
+
+    read_attrs(info, params);
+    if (!NT_SUCCESS(info->regs->rax))
+        return params->attrs_read;
+
+    if (char* name = drakvuf_get_filename_from_handle(this->drakvuf, info, handle))
+    {
+        params->attrs.file_path = name;
+        g_free(name);
+    }
+    else if (!params->attrs_read)
+        print_unread(info, "The name of a file that was opened could not be read");
+    return true;
+}
+
 void win_filetracer::follow_to_return(drakvuf_trap_info_t* info, std::unique_ptr<libhook::ReturnHook> hook)
 {
     auto params = libhook::GetTrapParams<win_data>(hook->trap_);
-    if (const size_t lost = this->ret_hooks.add(make_hook_id(info, params->target_rsp), std::move(hook)))
+    const auto& attrs = params->attrs;
+    const size_t held = attrs.file_path.size() + attrs.owner.size() + attrs.group.size() + attrs.sacl.size() + attrs.dacl.size();
+    if (const size_t lost = this->ret_hooks.add(make_hook_id(info, params->target_rsp), std::move(hook), held))
         fmt::print(this->m_output_format, "filetracer", this->drakvuf, nullptr,
             keyval("Event", fmt::Rstr("calls_dropped")),
             keyval("Calls", fmt::Nval(lost)),
@@ -788,8 +838,6 @@ event_response_t win_filetracer::create_file_ret_cb(drakvuf_t drakvuf, drakvuf_t
             PRINT_DEBUG("filetracer: Failed to read pHandle at 0x%lx (PID %d, TID %d)\n", params->handle, params->pid, params->tid);
     }
 
-    auto [succ, file_attrs] = objattr_read(drakvuf, info, params->obj_attr);
-
     uint32_t io_information = 0;
     {
         auto vmi = vmi_lock_guard(drakvuf);
@@ -802,8 +850,8 @@ event_response_t win_filetracer::create_file_ret_cb(drakvuf_t drakvuf, drakvuf_t
             PRINT_DEBUG("filetracer: Failed to read _IO_STATUS_BLOCK Information at 0x%lx (PID %d, TID %d)\n", params->io_status_block + this->offsets[_IO_STATUS_BLOCK_Information], params->pid, params->tid);
     }
 
-    if (succ)
-        print_create_file_obj_info(drakvuf, info, handle, io_information, file_attrs, params, info->regs->rax);
+    if (get_opened_attrs(info, params, handle))
+        print_create_file_obj_info(drakvuf, info, handle, io_information, params->attrs, params, info->regs->rax);
 
     auto hookID = make_hook_id(info, params->target_rsp);
     this->ret_hooks.erase(hookID);
@@ -863,6 +911,7 @@ event_response_t win_filetracer::create_file_cb(drakvuf_t drakvuf, drakvuf_trap_
     params->create_opts = create_opts;
     params->desired_access = desired_access;
     params->rsp = ret_addr;
+    read_attrs(info, params);
 
     this->follow_to_return(info, std::move(hook));
 
@@ -886,8 +935,6 @@ event_response_t win_filetracer::open_file_ret_cb(drakvuf_t drakvuf, drakvuf_tra
             PRINT_DEBUG("filetracer: Failed to read pHandle at 0x%lx (PID %d, TID %d)\n", params->handle, params->pid, params->tid);
     }
 
-    auto [succ, file_attrs] = objattr_read(drakvuf, info, params->obj_attr);
-
     uint32_t io_information = 0;
     {
         auto vmi = vmi_lock_guard(drakvuf);
@@ -900,8 +947,8 @@ event_response_t win_filetracer::open_file_ret_cb(drakvuf_t drakvuf, drakvuf_tra
             PRINT_DEBUG("filetracer: Failed to read _IO_STATUS_BLOCK Information at 0x%lx (PID %d, TID %d)\n", params->io_status_block + this->offsets[_IO_STATUS_BLOCK_Information], params->pid, params->tid);
     }
 
-    if (succ)
-        print_open_file_obj_info(drakvuf, info, handle, io_information, file_attrs, params, info->regs->rax);
+    if (get_opened_attrs(info, params, handle))
+        print_open_file_obj_info(drakvuf, info, handle, io_information, params->attrs, params, info->regs->rax);
 
     auto hookID = make_hook_id(info, params->target_rsp);
     this->ret_hooks.erase(hookID);
@@ -950,6 +997,7 @@ event_response_t win_filetracer::open_file_cb(drakvuf_t drakvuf, drakvuf_trap_in
     params->open_opts = open_opts;
     params->desired_access = desired_access;
     params->rsp = ret_addr;
+    read_attrs(info, params);
 
     this->follow_to_return(info, std::move(hook));
 
@@ -979,11 +1027,13 @@ event_response_t win_filetracer::query_attributes_file_ret_cb(drakvuf_t drakvuf,
     auto params = libhook::GetTrapParams<win_data>(info);
 
 
-    auto [succ_1, file_attrs] = objattr_read(drakvuf, info, params->obj_attr);
-    auto [succ_2, file_info] = basic_file_info_read(drakvuf, info, params->file_information);
+    if (!params->attrs_read)
+        read_attrs(info, params);
+    auto [succ, file_info] = basic_file_info_read(drakvuf, info, params->file_information);
 
-    if (succ_1 && succ_2)
-        print_file_query_attributes(drakvuf, info, file_attrs, file_info, info->regs->rax);
+    // The answer to a call that failed is its status alone
+    if (params->attrs_read && (succ || info->regs->rax))
+        print_file_query_attributes(drakvuf, info, params->attrs, file_info, info->regs->rax);
 
     auto hookID = make_hook_id(info, params->target_rsp);
     this->ret_hooks.erase(hookID);
@@ -1014,6 +1064,7 @@ event_response_t win_filetracer::query_attributes_file_cb(drakvuf_t drakvuf, dra
     params->obj_attr = attrs;
     params->file_information = file_information;
     params->rsp = ret_addr;
+    read_attrs(info, params);
 
     this->follow_to_return(info, std::move(hook));
 
@@ -1025,11 +1076,13 @@ event_response_t win_filetracer::query_full_attributes_file_ret_cb(drakvuf_t dra
     auto params = libhook::GetTrapParams<win_data>(info);
 
 
-    auto [succ_1, file_attrs] = objattr_read(drakvuf, info, params->obj_attr);
-    auto [succ_2, file_info] = net_file_info_read(drakvuf, info, params->file_information);
+    if (!params->attrs_read)
+        read_attrs(info, params);
+    auto [succ, file_info] = net_file_info_read(drakvuf, info, params->file_information);
 
-    if (succ_1 && succ_2)
-        print_file_query_full_attributes(drakvuf, info, file_attrs, file_info, info->regs->rax);
+    // The answer to a call that failed is its status alone
+    if (params->attrs_read && (succ || info->regs->rax))
+        print_file_query_full_attributes(drakvuf, info, params->attrs, file_info, info->regs->rax);
 
     auto hookID = make_hook_id(info, params->target_rsp);
     this->ret_hooks.erase(hookID);
@@ -1060,6 +1113,7 @@ event_response_t win_filetracer::query_full_attributes_file_cb(drakvuf_t drakvuf
     params->obj_attr = attrs;
     params->file_information = file_information;
     params->rsp = ret_addr;
+    read_attrs(info, params);
 
     this->follow_to_return(info, std::move(hook));
 
