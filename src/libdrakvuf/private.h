@@ -227,6 +227,7 @@ struct drakvuf
     unsigned int vcpus;
     uint64_t init_memsize;  // the domain's memory limit in KiB before DRAKVUF
     uint64_t added_pages;   // by add_guest_page, on top of that limit
+    uint64_t refused_breakpoints; // for lack of a shadow page, see MAX_SHADOW_PAGES
     xen_pfn_t max_gpfn;
     addr_t kernbase;
     addr_t kpgd;

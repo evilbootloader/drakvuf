@@ -243,6 +243,67 @@ static bool add_guest_page(drakvuf_t drakvuf, xen_pfn_t* gfn)
     return added;
 }
 
+/*
+ * Host pages the shadow copies of one domain may take: 64 MiB. A trace has far fewer pages with a
+ * breakpoint at once: its hook lists name some thousand functions, and the plugins that catch returns
+ * have a limit each (return_tracker::max_user_traps).
+ */
+#define MAX_SHADOW_PAGES 16384
+
+/*
+ * The page for the shadow copy of gfn: a new one, or at the limit that of a page which has no
+ * breakpoint any more. It is in no view then, as after the removal of the last breakpoint on it, and
+ * is copied again before it is used, as when the same page gets its next one.
+ * Giving pages back to Xen meanwhile is no option: a page dropped from the domain resets the altp2m
+ * views (p2m_altp2m_propagate_change in Xen), and all breakpoints with them.
+ * Call with the VMI lock held and the domain paused.
+ */
+static struct remapped_gfn* get_shadow_page(drakvuf_t drakvuf, xen_pfn_t gfn)
+{
+    struct remapped_gfn* page = NULL;
+
+    if (g_hash_table_size(drakvuf->remapped_gfns) < MAX_SHADOW_PAGES)
+    {
+        page = (struct remapped_gfn*)g_slice_alloc0(sizeof(struct remapped_gfn));
+        page->r = ++(drakvuf->max_gpfn);
+
+        bool rc = add_guest_page(drakvuf, &page->r);
+        PRINT_DEBUG("Physmap populated? %i\n", rc);
+        if (!rc)
+        {
+            g_slice_free(struct remapped_gfn, page);
+            return NULL;
+        }
+    }
+    else
+    {
+        GHashTableIter i;
+        gpointer key = NULL;
+        struct remapped_gfn* idle = NULL;
+        ghashtable_foreach(drakvuf->remapped_gfns, i, key, idle)
+        {
+            // A breakpoint that fell back to memory access permissions leaves its page inactive
+            if (!idle->active && !g_hash_table_lookup(drakvuf->breakpoint_lookup_gfn, key))
+            {
+                g_hash_table_iter_steal(&i);
+                page = idle;
+                break;
+            }
+        }
+
+        if (!page)
+        {
+            if (!drakvuf->refused_breakpoints++)
+                fprintf(stderr, "Breakpoints on %u pages at once: those on further pages are not placed\n", MAX_SHADOW_PAGES);
+            return NULL;
+        }
+    }
+
+    page->o = gfn;
+    g_hash_table_insert(drakvuf->remapped_gfns, GSIZE_TO_POINTER(page->o), page);
+    return page;
+}
+
 /* With parallel events a removed trap stays listed until all vCPU threads are idle */
 static inline bool trap_is_removed(drakvuf_trap_t* trap)
 {
@@ -1744,6 +1805,10 @@ static bool arm_trap_pa(drakvuf_t drakvuf,
     vmi_instance_t vmi = drakvuf->vmi;
     xen_pfn_t current_gfn = pa >> 12;
 
+    // Page tables of the guest can name the pages DRAKVUF added, which begin with the sink page
+    if ( current_gfn >= drakvuf->sink_page_gfn )
+        return 0;
+
     struct wrapper* container = (struct wrapper*)g_slice_alloc0(sizeof(struct wrapper));
     if ( !container )
         return 0;
@@ -1756,41 +1821,22 @@ static bool arm_trap_pa(drakvuf_t drakvuf,
     struct remapped_gfn* remapped_gfn = (struct remapped_gfn*)g_hash_table_lookup(drakvuf->remapped_gfns,
             GSIZE_TO_POINTER(current_gfn));
 
-    if ( !remapped_gfn )
-    {
-        remapped_gfn = (struct remapped_gfn*)g_slice_alloc0(sizeof(struct remapped_gfn));
-        if ( !remapped_gfn )
-            goto err_exit;
-
-        remapped_gfn->o = current_gfn;
-        remapped_gfn->r = ++(drakvuf->max_gpfn);
-
-        int rc = add_guest_page(drakvuf, &remapped_gfn->r);
-        PRINT_DEBUG("Physmap populated? %i\n", rc);
-        if (!rc)
-        {
-            g_slice_free(struct remapped_gfn, remapped_gfn);
-            remapped_gfn = NULL;
-            goto err_exit;
-        }
-
-        g_hash_table_insert(drakvuf->remapped_gfns,
-            GSIZE_TO_POINTER(remapped_gfn->o),
-            remapped_gfn);
-    }
-
     /*
      * The page may have been remapped previously but if it has no active traps
      * then the contents may be stale, so we copy it in that case just to make sure
      */
-    if (!g_hash_table_lookup(drakvuf->breakpoint_lookup_gfn, GSIZE_TO_POINTER(remapped_gfn->o)) )
+    if (!g_hash_table_lookup(drakvuf->breakpoint_lookup_gfn, GSIZE_TO_POINTER(current_gfn)) )
     {
+        // Read before a page is taken for the copy: the guest may name a frame that has no memory
         uint8_t backup[VMI_PS_4KB];
         if ( VMI_FAILURE == vmi_read_pa(drakvuf->vmi, current_gfn<<12, VMI_PS_4KB, &backup, NULL) )
         {
             fprintf(stderr, "Reading original page contents before remapping failed\n");
             goto err_exit;
         }
+
+        if ( !remapped_gfn && !(remapped_gfn = get_shadow_page(drakvuf, current_gfn)) )
+            goto err_exit;
 
         if ( VMI_SUCCESS == vmi_write_pa(drakvuf->vmi, remapped_gfn->r << 12, VMI_PS_4KB, &backup, NULL) )
             PRINT_DEBUG("Copied trapped page to new location\n");

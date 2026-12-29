@@ -23,3 +23,14 @@ libdrakvuf = static_library('drakvuf',
     link_with : xen_helper,
     link_args : hardened_link_args
 )
+
+if check.found()
+    libdrakvuf_check = executable('libdrakvuf_check',
+        sources : 'check.c',
+        include_directories : incdir,
+        dependencies : [glib, libvmi, jsonc, check],
+        link_with : libdrakvuf,
+        install : false
+    )
+    test('libdrakvuf_check', libdrakvuf_check, timeout : 120)
+endif
