@@ -613,6 +613,15 @@ void rootkitmon::check_descriptors(drakvuf_t drakvuf)
             throw -1;
         }
     }
+    // What is there now is no short look of PatchGuard's
+    auto now = std::move(this->msr_lstar);
+    this->msr_lstar = std::move(past_lstar);
+    for (const auto& [vcpu, lstar] : now)
+    {
+        if (lstar != this->msr_lstar[vcpu] && lstar != this->lstar_reported[vcpu])
+            report_lstar(vcpu, lstar);
+    }
+
     for (const auto& [vcpu, desc_info] : this->descriptors)
     {
         const auto& t_desc_info = past_descriptors[vcpu];
@@ -731,6 +740,13 @@ event_response_t rootkitmon::rop_callback(drakvuf_t drakvuf, drakvuf_trap_info_t
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+void rootkitmon::report_lstar(unsigned int vcpu, addr_t value)
+{
+    auto name = get_driver_name_by_addr(drakvuf, value);
+    report(drakvuf, format, "SystemRegister", "Modified", "LSTAR", &value, &this->msr_lstar[vcpu], name.empty() ? nullptr : name.c_str());
+    this->lstar_reported[vcpu] = value;
+}
+
 /**
  *  Callback to check if MSR_LSTAR were edited to redirect syscall to a custom user-defined callback,
  *  it's the first point before setting FLAGS.SMAP(AC) to disable SMAP technology before syscall
@@ -740,6 +756,16 @@ event_response_t rootkitmon::msr_callback(drakvuf_t drakvuf, drakvuf_trap_info_t
     rootkitmon* plugin = static_cast<rootkitmon*>(info->trap->data);
 
     PRINT_DEBUG("[ROOTKITMON] LSTAR: %lx -> %lx\n", plugin->msr_lstar[info->vcpu], info->reg->value);
+
+    auto skipped = plugin->lstar_skipped.find(info->vcpu);
+    if (skipped != plugin->lstar_skipped.end())
+    {
+        const auto [value, since] = skipped->second;
+        plugin->lstar_skipped.erase(skipped);
+        if (g_get_monotonic_time() - since > MAX_PATCHGUARD_LOOK)
+            plugin->report_lstar(info->vcpu, value);
+    }
+
     if (plugin->msr_lstar[info->vcpu] == info->reg->value)
     {
         return VMI_EVENT_RESPONSE_NONE;
@@ -765,12 +791,14 @@ event_response_t rootkitmon::msr_callback(drakvuf_t drakvuf, drakvuf_trap_info_t
         if (VMI_SUCCESS == vmi_read_va(vmi, info->reg->value, 4, sizeof(instr), (void*)&instr, nullptr) && instr == 0xc3) // ret (C3)
         {
             PRINT_DEBUG("[ROOTKITMON] LSTAR: Skip modification by PatchGuard\n");
+            // Any driver can put a `ret` there and its own code later. PatchGuard puts the old
+            // value back at once: one that stays is reported at the next write or at the end.
+            plugin->lstar_skipped[info->vcpu] = { info->reg->value, g_get_monotonic_time() };
             return VMI_EVENT_RESPONSE_NONE;
         }
     }
 
-    auto name = get_driver_name_by_addr(drakvuf, info->reg->value);
-    report(drakvuf, plugin->format, "SystemRegister", "Modified", "LSTAR", &info->reg->value, &plugin->msr_lstar[info->vcpu], name.empty() ? nullptr : name.c_str());
+    plugin->report_lstar(info->vcpu, info->reg->value);
 
     auto trap = new drakvuf_trap_t
     {

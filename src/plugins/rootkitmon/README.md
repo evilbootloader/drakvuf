@@ -15,6 +15,10 @@ List of things rootkitmon monitors:
 * `g_CiEnabled` and `g_CiCallbacks`
 * `ObjectCallbacks` and `ObjectType` callbacks
 
+PatchGuard writes its own `LSTAR` for a moment, the address of a `ret`. Such a write
+is not reported, unless the value is still there a second later or at the end of
+the trace. A register is compared with the value it had at the start then too.
+
 A driver's code is compared where the driver had it at the start of the trace, and
 as much of it as there was then: at the end its header can say anything. A driver
 that was loaded during the trace has nothing to be compared with.

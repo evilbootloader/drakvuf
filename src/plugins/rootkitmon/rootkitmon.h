@@ -142,6 +142,7 @@ public:
     void check_objects(drakvuf_t drakvuf);
     void check_ci(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     void check_filter_callbacks(drakvuf_t drakvuf);
+    void report_lstar(unsigned int vcpu, addr_t value);
     static event_response_t msr_callback(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     static event_response_t rop_callback(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     static event_response_t cr4_callback(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -182,6 +183,10 @@ public:
     std::unordered_map<unsigned int, rootkitmon_ns::descriptors_t> descriptors;
     // VCPU -> MSR_LSTAR
     std::unordered_map<unsigned int, addr_t> msr_lstar;
+    // VCPU -> a write to it that has been reported
+    std::unordered_map<unsigned int, addr_t> lstar_reported;
+    // VCPU -> a write to it that looked like PatchGuard's, and when it was made
+    std::unordered_map<unsigned int, std::pair<addr_t, int64_t>> lstar_skipped;
     std::vector<std::unique_ptr<libhook::ManualHook>> manual_hooks;
     std::vector<std::unique_ptr<libhook::SyscallHook>> syscall_hooks;
     std::unique_ptr<libhook::ManualHook> msr_hook;

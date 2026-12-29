@@ -169,6 +169,9 @@ static constexpr uint32_t mem_not_paged = 0x08000000;
 static constexpr uint32_t mem_execute = 0x20000000;
 static constexpr uint32_t mem_write = 0x80000000;
 static constexpr uint32_t msr_lstar_index = 0xc0000082;
+// For how long PatchGuard has its own LSTAR: a few instructions with interrupts off, and two traps
+// of DRAKVUF's. In microseconds.
+static constexpr int64_t MAX_PATCHGUARD_LOOK = 1000000;
 static constexpr uint64_t ac_smap_mask = 0x40000;
 static constexpr uint32_t cr4_smep_mask_bitoffset = 20;
 static constexpr uint32_t cr4_smap_mask_bitoffset = 21;
