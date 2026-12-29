@@ -73,6 +73,29 @@ static inline std::vector<std::pair<addr_t, size_t>> get_pe_sections(const pe_he
     return out;
 }
 
+/**
+ * A segment descriptor without what changes in it while nobody changes it: the
+ * processor sets that a segment was used and that a task is running, and Windows
+ * puts another TEB at the base of the one for 32-bit programs at every switch
+ * to one of their threads. A base for ring 3's data gives nobody more rights.
+ */
+static inline uint64_t lasting_part(gdt_entry_t entry)
+{
+    if (!entry.s)
+    {
+        // The task state segments: 9 is one that is free, 11 one that runs. And their 16-bit ones.
+        if ((entry.type & 5) == 1)
+            entry.type &= ~2;
+        return entry.entry;
+    }
+
+    const bool is_code = entry.type & 8;
+    entry.type &= ~1;
+    if (!is_code && entry.dpl == 3)
+        entry.base_low = entry.base_mid = entry.base_high = 0;
+    return entry.entry;
+}
+
 // The devices of one driver together with the ones attached to them: some
 // hundred at most. And the filter callbacks of all volumes together with the
 // volumes: ten volumes with ten filters for each of the 50 operations are 5000.

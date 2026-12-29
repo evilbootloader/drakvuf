@@ -120,6 +120,36 @@ START_TEST(test_guest_list)
 }
 END_TEST
 
+static bool same(uint64_t was, uint64_t is)
+{
+    gdt_entry_t a{ was }, b{ is };
+    return lasting_part(a) == lasting_part(b);
+}
+
+START_TEST(test_descriptor_that_the_guest_changes_itself)
+{
+    // The TEB's for 32-bit programs: another thread's, and used
+    ck_assert(same(0x0040f20000003c00, 0x0040f30000003c00));
+    ck_assert(same(0x0040f30000003c00, 0x7f40f34512343c00));
+    // Ring 0's code, used, and the task's, running
+    ck_assert(same(0x00209a0000000000, 0x00209b0000000000));
+    ck_assert(same(0x01008900a0000067, 0x01008b00a0000067));
+}
+END_TEST
+
+START_TEST(test_descriptor_that_a_driver_changes)
+{
+    const uint64_t code = 0x00209b0000000000, teb = 0x0040f30000003c00, task = 0x01008b00a0000067;
+    ck_assert(!same(code, code | 0x0000600000000000));      // for ring 3
+    ck_assert(!same(code, 0x0000ec0000100000));             // a call gate
+    ck_assert(!same(code, code | 0x0000000012340000));      // another base
+    ck_assert(!same(teb, teb & ~0x0000600000000000));       // in ring 0
+    ck_assert(!same(teb, teb | 0x0000080000000000));        // code
+    ck_assert(!same(teb, teb | 0x000f00000000ffff));        // without a limit
+    ck_assert(!same(task, task + 0x10000));                 // another task state segment: its stacks
+}
+END_TEST
+
 static Suite* rootkitmon_suite(void)
 {
     Suite* s = suite_create("rootkitmon");
@@ -127,6 +157,8 @@ static Suite* rootkitmon_suite(void)
     tcase_add_test(tc_core, test_pe_sections_ordinary);
     tcase_add_test(tc_core, test_pe_sections_outside_the_page);
     tcase_add_test(tc_core, test_guest_list);
+    tcase_add_test(tc_core, test_descriptor_that_the_guest_changes_itself);
+    tcase_add_test(tc_core, test_descriptor_that_a_driver_changes);
     suite_add_tcase(s, tc_core);
     return s;
 }

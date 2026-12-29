@@ -680,6 +680,11 @@ void rootkitmon::check_descriptors(drakvuf_t drakvuf)
                     report(drakvuf, this->format, "SystemStruct", "Modified", "GDT", &addr, &t_addr);
                     break;
                 }
+                if (lasting_part(entry) != lasting_part(t_entry))
+                {
+                    report(drakvuf, this->format, "SystemStruct", "Modified", "GDT", &entry.entry, &t_entry.entry);
+                    break;
+                }
             }
         }
     }
