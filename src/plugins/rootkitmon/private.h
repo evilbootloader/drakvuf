@@ -278,6 +278,7 @@ static_assert(64 == sizeof(dos_header_t), "Dos header size mismatch");
 // start of the trace: at the end a header can say anything, 4 GiB for a section included.
 struct driver_code_t
 {
+    sha256_checksum_t header;
     sha256_checksum_t checksum;
     std::string name;
     std::vector<std::pair<addr_t, size_t>> sections;

@@ -462,6 +462,15 @@ static sha256_checksum_t hash_sections(vmi_instance_t vmi, const std::vector<std
     return driver_hash;
 }
 
+static bool in_memory(vmi_instance_t vmi, const std::vector<std::pair<addr_t, size_t>>& sections)
+{
+    return std::any_of(sections.begin(), sections.end(), [&](const auto& section)
+    {
+        uint8_t byte;
+        return VMI_SUCCESS == vmi_read_8_va(vmi, section.first, 4, &byte);
+    });
+}
+
 /**
  * This callback is executed on every discovered driver at the start.
  * It is used to calculate checksums of driver sections.
@@ -488,8 +497,9 @@ static bool driver_visitor(drakvuf_t drakvuf, const module_info_t* module_info, 
 
     // Checksum every section and save it into `driver_sections_checksums`
     auto sections = get_pe_sections(header, module_info->base_addr);
+    auto header_hash = calc_checksum(vmi, module_info->base_addr, VMI_PS_4KB);
     auto driver_hash = hash_sections(vmi, sections);
-    plugin->driver_sections_checksums[module_info->base_addr] = { driver_hash, module_name(module_info), std::move(sections) };
+    plugin->driver_sections_checksums[module_info->base_addr] = { header_hash, driver_hash, module_name(module_info), std::move(sections) };
     return true;
 }
 
@@ -522,12 +532,18 @@ void rootkitmon::check_driver_integrity(drakvuf_t drakvuf)
     vmi_lock_guard vmi(drakvuf);
     for (const auto& [driver, code] : this->driver_sections_checksums)
     {
-        // One that was unloaded
-        if (!listed.count(driver))
-            continue;
+        if (!listed.count(driver) && !in_memory(vmi, code.sections))
+            continue; // One that was unloaded
 
         if (hash_sections(vmi, code.sections) != code.checksum)
         {
+            // One that was unloaded too, and its place taken by something else. Or it was hidden,
+            // and its header wiped: nothing tells the two apart.
+            if (!listed.count(driver) && calc_checksum(vmi, driver, VMI_PS_4KB) != code.header)
+            {
+                report_not_tracked("DriverCRC", "Unlisted", "not in the list of drivers any more, and something else is in its place: " + code.name);
+                continue;
+            }
             report(drakvuf, this->format, "DriverCRC", "Modified", nullptr, nullptr, nullptr, code.name.c_str());
         }
     }
@@ -949,6 +965,9 @@ device_stack_t rootkitmon::enumerate_driver_stacks(vmi_instance_t vmi, addr_t dr
     // Loop over `NextDevice` member of _DEVICE_OBJECT structure
     walk_end end = walk_guest_list(device_object, 0, left, link(offsets[DEVICE_OBJECT_NEXTDEVICE]), [&](addr_t device)
     {
+        // One that nothing is attached to is known as well: the first filter is a change like any other
+        stacks[device];
+
         // Loop over `AttachedDevice` member of _DEVICE_OBJECT structure
         auto next_attached = link(offsets[DEVICE_OBJECT_ATTACHEDDEVICE]);
         addr_t attached_device{};
