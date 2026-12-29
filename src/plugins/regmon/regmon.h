@@ -119,8 +119,8 @@ struct rare_t
 {
     char const* after_nul = nullptr;        // what a string has behind its first NUL
     char const* unread = nullptr;           // the fields that could not be read
-    char const* name_at_return = nullptr;   // where it is another one by then
-    char const* value_at_return = nullptr;
+    char const* name_at_entry = nullptr;    // where it is another one at the return
+    char const* value_at_entry = nullptr;
 };
 
 // The data of NtSetValueKey as the call gives it

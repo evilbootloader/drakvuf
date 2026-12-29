@@ -166,7 +166,7 @@ void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         flags = parse_flags(reg_opts, reg_options, this->m_output_format);
 
     // In a record of its own form: there are a hundred thousand of the other in a trace
-    if (rare.after_nul || rare.unread || rare.name_at_return || rare.value_at_return)
+    if (rare.after_nul || rare.unread || rare.name_at_entry || rare.value_at_entry)
     {
         fmt::print(this->m_output_format, "regmon", drakvuf, info,
             keyval("Key", fmt::Qstr(key_name)),
@@ -174,8 +174,8 @@ void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             keyval("Value", optional(value)),
             keyval("ValueAfterNul", optional(rare.after_nul)),
             keyval("Unread", optional(rare.unread)),
-            keyval("ValueNameAtReturn", optional(rare.name_at_return)),
-            keyval("ValueAtReturn", optional(rare.value_at_return)),
+            keyval("ValueNameAtEntry", optional(rare.name_at_entry)),
+            keyval("ValueAtEntry", optional(rare.value_at_entry)),
             flagsval("RegOptions", flags)
         );
         return;
@@ -295,6 +295,9 @@ event_response_t regmon::log_reg_impl( drakvuf_t drakvuf, drakvuf_trap_info_t* i
     return 0;
 }
 
+// A text all the same: the report takes a value without a name for the default one
+static constexpr char UNREAD_NAME[] = "(unread)";
+
 // None if it can't be read. "(Default)" is the value without a name, and nothing else.
 std::optional<std::string> regmon::get_value_name(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t value_name_addr)
 {
@@ -328,7 +331,7 @@ event_response_t regmon::log_reg_key_value( drakvuf_t drakvuf, drakvuf_trap_info
             return false;
         rare_t rare;
         rare.unread = name ? nullptr : "ValueName";
-        print_registry_call_info(drakvuf, now, key->c_str(), name ? name->c_str() : nullptr, nullptr, 0, rare);
+        print_registry_call_info(drakvuf, now, key->c_str(), name ? name->c_str() : UNREAD_NAME, nullptr, 0, rare);
         return true;
     });
 }
@@ -452,15 +455,16 @@ void regmon::print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std
     const bool no_data = with_data && !value.data;
     if (!value.name || no_data)
         rare.unread = value.name ? "Value" : no_data ? "ValueName,Value" : "ValueName";
-    print_registry_call_info(drakvuf, info, key.c_str(), value.name ? value.name->c_str() : nullptr,
+    print_registry_call_info(drakvuf, info, key.c_str(), value.name ? value.name->c_str() : UNREAD_NAME,
         value.data ? value.data->c_str() : nullptr, 0, rare);
 }
 
 /*
  * A value written, with its data, or deleted. The name and the data are in the program's memory, and
  * the kernel takes them from there after this hook did: another thread can change them in between.
- * So they are read again at the return, and a second record says what was there then, if it is
- * something else. It is no proof of the opposite: a program can put the first text back in time.
+ * So they are read again at the return, and what is there then, if it is something else, has a record
+ * like any write: either can be what is stored, and the report and the signatures see both. It is no
+ * proof of the opposite: a program can put the first text back in time.
  */
 event_response_t regmon::log_reg_value_change( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     uint64_t key_handle, addr_t value_name_addr, const std::optional<data_argument_t>& data )
@@ -480,22 +484,34 @@ event_response_t regmon::log_reg_value_change( drakvuf_t drakvuf, drakvuf_trap_i
         read_value(drakvuf, now, value_name_addr, data, &then);
         const bool other_name = value.name && then.name && *value.name != *then.name;
         const bool other_data = value.data && then.data && (*value.data != *then.data || value.after_nul != then.after_nul);
-        if (whole && !other_name && !other_data)
-            return;
 
+        // Each takes from the other what it has not itself
         if (!value.name)
             value.name = then.name;
+        else if (!then.name)
+            then.name = value.name;
         if (!value.data)
         {
             value.data = then.data;
             value.after_nul = then.after_nul;
         }
-        if (!then.after_nul.empty())
-            *then.data += " (after a NUL: " + then.after_nul + ")";
+        else if (!then.data)
+        {
+            then.data = value.data;
+            then.after_nul = value.after_nul;
+        }
+
+        if (!whole)
+            print_value(drakvuf, now, *key, value, data.has_value());
+        if (!other_name && !other_data)
+            return;
+
+        if (!value.after_nul.empty())
+            *value.data += " (after a NUL: " + value.after_nul + ")";
         rare_t rare;
-        rare.name_at_return = other_name ? then.name->c_str() : nullptr;
-        rare.value_at_return = other_data ? then.data->c_str() : nullptr;
-        print_value(drakvuf, now, *key, value, data.has_value(), rare);
+        rare.name_at_entry = other_name ? value.name->c_str() : nullptr;
+        rare.value_at_entry = other_data ? value.data->c_str() : nullptr;
+        print_value(drakvuf, now, *key, then, data.has_value(), rare);
     });
     if (!followed_now && whole)
         this->not_compared++;
@@ -536,7 +552,7 @@ event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_t
 
         auto value_name = get_value_name(drakvuf, info, value_name_addr);
         unread = unread || !value_name;
-        *name = value_name.value_or("(unread)");
+        *name = value_name.value_or(UNREAD_NAME);
         return true;
     });
 
