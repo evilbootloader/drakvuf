@@ -693,8 +693,7 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
     write.positioned = nr == __NR_pwrite64;
     write.at = args[3];
 
-    /* Skip very small writes (noise) and very large writes */
-    if (write.count < 1 || write.count > 16 * 1024 * 1024)
+    if (!write.count)
         return;
 
     {
