@@ -10,17 +10,21 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <thread>
 #include <utility>
 
 #include "screen_buttons.h"
 
+#ifdef HAVE_TESSERACT
 #pragma push_macro("HAVE_CONFIG_H")
 #undef HAVE_CONFIG_H
 
 #include <tesseract/baseapi.h>
+#include <tesseract/ocrclass.h>
 
 #pragma pop_macro("HAVE_CONFIG_H")
+#endif
 
 /*
  * vmi_win_gui_filter_definitions.h's BTN_TEXTS and three more (i agree, open,
@@ -54,6 +58,14 @@ const size_t SCREEN_BUTTON_TEXTS_COUNT =
  * click there starts a selection, which stops the program writing to it.
  */
 #define LABEL_MAX_REPEATS 2
+/*
+ * The guest decides how large its screen is, what is on it and when it changes,
+ * and reading it costs Dom0 a core. An ordinary one takes about a second. A
+ * recognition is given up after this long, and one that took longer than
+ * ordinary is followed by a rest of the same length.
+ */
+#define RECOGNITION_MAX_MS 10000
+#define RECOGNITION_ORDINARY_MS 2000
 
 std::string screen_normalize(const std::string& text)
 {
@@ -219,8 +231,8 @@ static bool ppm_number(FILE* f, long* value)
 
 bool read_ppm(const char* path, screen_frame* frame)
 {
-    /* As get_display_dimensions(): nothing above 8K is a screen */
-    const long limit = 7680;
+    /* As sandboxd's screenshots.py: nothing above 4K, whichever way it is turned, is a screen */
+    const long limit = 7680, area = 3840L * 2160;
     FILE* f = fopen(path, "rb");
     if (!f)
         return false;
@@ -228,7 +240,7 @@ bool read_ppm(const char* path, screen_frame* frame)
     long width = 0, height = 0, maxval = 0;
     bool ok = fgetc(f) == 'P' && fgetc(f) == '6' &&
         ppm_number(f, &width) && ppm_number(f, &height) && ppm_number(f, &maxval) &&
-        width > 0 && height > 0 && width <= limit && height <= limit && maxval == 255;
+        width > 0 && height > 0 && width <= limit && height <= limit && width * height <= area && maxval == 255;
     if (ok)
     {
         size_t size = (size_t)width * (size_t)height * 3;
@@ -390,9 +402,14 @@ bool screen_monitor_available()
     return true;
 }
 
-/* The words tesseract finds on the frame */
+static bool stop_asked(void* has_to_stop, int)
+{
+    return static_cast<std::atomic<bool>*>(has_to_stop)->load();
+}
+
+/* The words tesseract finds on the frame, none when it was given up */
 static void recognise(tesseract::TessBaseAPI* ocr, const screen_frame& frame,
-    std::vector<screen_word>* words)
+    std::vector<screen_word>* words, std::atomic<bool>* has_to_stop)
 {
     const tesseract::PageIteratorLevel level = tesseract::RIL_WORD;
 
@@ -402,8 +419,19 @@ static void recognise(tesseract::TessBaseAPI* ocr, const screen_frame& frame,
 
     words->clear();
     ocr->SetImage(page.data(), width, height, 1, width);
-    if (ocr->Recognize(nullptr) != 0)
+    /* In the global namespace until tesseract 5. Asked between two words, not while it finds the lines */
+    using namespace tesseract;
+    ETEXT_DESC monitor;
+    monitor.cancel = stop_asked;
+    monitor.cancel_this = has_to_stop;
+    monitor.set_deadline_msecs(RECOGNITION_MAX_MS);
+    if (ocr->Recognize(&monitor) != 0)
+    {
+        if (!has_to_stop->load())
+            fprintf(stderr, "[HIDSIM] [MONITOR] A screen could not be read in %d s\n", RECOGNITION_MAX_MS / 1000);
+        ocr->Clear();
         return;
+    }
 
     tesseract::ResultIterator* ri = ocr->GetIterator();
     if (ri)
@@ -464,14 +492,16 @@ int screen_monitor(const char* path, std::atomic<uint32_t>* frames,
 
     std::vector<uint32_t> last;
     auto read_at = std::chrono::steady_clock::now();
+    auto rest_until = read_at;
     screen_frame frame;
     std::vector<screen_word> words;
     std::vector<pressed> history;
+    bool said = false;
 
     while (!has_to_stop->load())
     {
         try {
-            if (frames->load() == seen)
+            if (frames->load() == seen || std::chrono::steady_clock::now() < rest_until)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
@@ -480,7 +510,12 @@ int screen_monitor(const char* path, std::atomic<uint32_t>* frames,
 
             /* A frame that cannot be read is the next one's problem */
             if (!read_ppm(path, &frame))
+            {
+                if (!said)
+                    fprintf(stderr, "[HIDSIM] [MONITOR] A frame could not be read, or it is larger than 4K\n");
+                said = true;
                 continue;
+            }
             /*
             * Recognition costs a second of a core: only a frame that changed by
             * more than the pointer is read, and one that stays is read again
@@ -494,7 +529,10 @@ int screen_monitor(const char* path, std::atomic<uint32_t>* frames,
             last = std::move(blocks);
             read_at = started;
 
-            recognise(ocr, frame, &words);
+            recognise(ocr, frame, &words, has_to_stop);
+            const auto ended = std::chrono::steady_clock::now();
+            if (ended - started > std::chrono::milliseconds(RECOGNITION_ORDINARY_MS))
+                rest_until = ended + (ended - started);
 
             int x, y;
             std::string label;
@@ -510,6 +548,10 @@ int screen_monitor(const char* path, std::atomic<uint32_t>* frames,
                 coords->store((uint32_t)x << 16 | (uint32_t)y);
             }
         } catch (int x){
+            continue;
+        } catch (const std::exception& e){
+            /* No memory for this frame: the thread's end would be DRAKVUF's */
+            fprintf(stderr, "[HIDSIM] [MONITOR] A screen could not be read: %s\n", e.what());
             continue;
         }
     }

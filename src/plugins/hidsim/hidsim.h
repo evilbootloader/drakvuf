@@ -149,9 +149,11 @@ private:
     bool is_screen_monitor;
     bool is_rand_clicks;
 
-    /* Worker threads */
+    /* Worker threads, and how many of them have not ended */
     std::thread thread_inject;
     std::thread thread_reconstruct;
+    std::atomic<int> running;
+    void join_threads();
 
     /* Thread communication */
     std::atomic<bool> has_to_stop;

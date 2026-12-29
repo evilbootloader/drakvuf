@@ -96,6 +96,21 @@ int main()
     fputs("P6\n99999 99999\n255\n", f);   /* no screen */
     fclose(f);
     CHECK(!read_ppm(path, &frame));
+    /* 4K, upright or not, is read; what has more pixels is not, whatever its sides */
+    const struct { int width, height; bool read; } sizes[] =
+    {
+        { 3840, 2160, true }, { 2160, 3840, true }, { 3840, 2161, false }, { 7680, 7680, false },
+    };
+    for (const auto& size : sizes)
+    {
+        f = fopen(path, "wb");
+        fprintf(f, "P6\n%d %d\n255\n", size.width, size.height);
+        const std::vector<char> row(size.width * 3, 1);
+        for (int line = 0; line < size.height; line++)
+            fwrite(row.data(), 1, row.size(), f);
+        fclose(f);
+        CHECK(read_ppm(path, &frame) == size.read);
+    }
     remove(path);
     CHECK(!read_ppm("no-such-file.ppm", &frame));
 

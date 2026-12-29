@@ -763,8 +763,12 @@ static int run_random_injection(qmp_connection* qc, bool is_rand_clicks,
         translate(qc, &dim, (int)time_frame, ox, oy, dx, dy, &nx, &ny, [&]()
         {
             frame_when_due();
-            return to_button || !coords->load();
+            return !has_to_stop->load() && (to_button || !coords->load());
         });
+
+        /* Stopped on the way: a click would be somewhere else than meant */
+        if (has_to_stop->load())
+            break;
 
         ox = nx;
         oy = ny;

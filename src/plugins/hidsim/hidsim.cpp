@@ -170,7 +170,7 @@ std::string construct_sock_path(drakvuf_t drakvuf)
 }
 
 hidsim::hidsim(drakvuf_t drakvuf, const hidsim_config* config) :
-    is_gui_support{false}, is_screen_monitor{false}, has_to_stop{false}, coords{0}, frames{0}
+    is_gui_support{false}, is_screen_monitor{false}, running{0}, has_to_stop{false}, coords{0}, frames{0}
 {
     /* Constructs path to Unix domain socket of Xen guest under investigation */
     this->sock_path = construct_sock_path(drakvuf);
@@ -212,48 +212,73 @@ hidsim::hidsim(drakvuf_t drakvuf, const hidsim_config* config) :
         this->is_monitor = false;
 
     /* Starts injection thread */
-    this->thread_inject = std::thread(hid_inject, sock_path.c_str(),
-            template_path.c_str(), is_rand_clicks, &coords, &has_to_stop,
+    this->running++;
+    this->thread_inject = std::thread([this]
+    {
+        hid_inject(sock_path.c_str(), template_path.c_str(), is_rand_clicks, &coords, &has_to_stop,
             screen_path.c_str(), this->is_screen_monitor ? &frames : nullptr);
+        this->running--;
+    });
 
     /* GUI Reconstruction thread */
     if (this->is_monitor && this->is_gui_support)
-        this->thread_reconstruct = std::thread(gui_monitor, drakvuf, &coords,
-                &has_to_stop);
+    {
+        this->running++;
+        this->thread_reconstruct = std::thread([this, drakvuf]
+        {
+            gui_monitor(drakvuf, &coords, &has_to_stop);
+            this->running--;
+        });
+    }
     else if (this->is_screen_monitor)
-        this->thread_reconstruct = std::thread(screen_monitor, screen_path.c_str(),
-                &frames, &coords, &has_to_stop);
+    {
+        this->running++;
+        this->thread_reconstruct = std::thread([this]
+        {
+            screen_monitor(screen_path.c_str(), &frames, &coords, &has_to_stop);
+            this->running--;
+        });
+    }
 
     PRINT_DEBUG("[HIDSIM] HID injection started\n");
 }
 
 hidsim::~hidsim()
 {
-    this->stop();
+    /* The threads use this object: here they are waited for */
+    if (!this->stop())
+        join_threads();
 }
 
+void hidsim::join_threads()
+{
+    if (this->thread_inject.joinable())
+        this->thread_inject.join();
+
+    if (this->thread_reconstruct.joinable())
+        this->thread_reconstruct.join();
+
+    /* The last frame dumped, and one a stop caught half written */
+    if (this->is_screen_monitor)
+    {
+        remove(this->screen_path.c_str());
+        remove((this->screen_path + ".part").c_str());
+    }
+    PRINT_DEBUG("[HIDSIM] Successfully joined thread \n");
+}
+
+/*
+ * Called on the thread that serves the guest's events, again and again until it
+ * says true. The time for the dumps at the end of a trace runs meanwhile, so
+ * nothing is waited for here: reading one screen can take many seconds.
+ */
 bool hidsim::stop_impl()
 {
     PRINT_DEBUG("[HIDSIM] Stopping HID injection\n");
+    this->has_to_stop = true;
+    if (this->running.load())
+        return false;
 
-    if (!is_stopping())
-    {
-        this->has_to_stop = true;
-
-        if (this->thread_inject.joinable())
-            this->thread_inject.join();
-
-        if (this->thread_reconstruct.joinable())
-            this->thread_reconstruct.join();
-
-        /* The last frame dumped, and one a stop caught half written */
-        if (this->is_screen_monitor)
-        {
-            remove(this->screen_path.c_str());
-            remove((this->screen_path + ".part").c_str());
-        }
-    }
-    PRINT_DEBUG("[HIDSIM] Successfully joined thread \n");
-
+    join_threads();
     return true;
 }
