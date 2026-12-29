@@ -14,3 +14,8 @@ List of things rootkitmon monitors:
 * `HalPrivateDispatchTable`
 * `g_CiEnabled` and `g_CiCallbacks`
 * `ObjectCallbacks` and `ObjectType` callbacks
+
+The lists it follows are the guest's own, and a driver can make one that has no
+end. A driver has at most 4096 devices here and all volumes together 65536 filter
+callbacks; past that, or where a link leads out of memory, the beginning is
+compared and a record with `"Event": "not_tracked"` says so.

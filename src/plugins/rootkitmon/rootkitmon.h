@@ -105,6 +105,7 @@
 
 #include "plugins/plugins_ex.h"
 #include "private.h"
+#include "guest_structs.h"
 
 #include <array>
 
@@ -132,6 +133,8 @@ public:
     rootkitmon_ns::device_stack_t enumerate_driver_stacks(vmi_instance_t vmi, addr_t driver_object);
     bool enumerate_cores(vmi_instance_t vmi);
     void enumerate_filter_callbacks(vmi_instance_t vmi);
+    // Says that a list of the guest was not followed to its end, and nothing when it was
+    void report_cut_walk(const char* type, rootkitmon_ns::walk_end end);
 
     void check_driver_integrity(drakvuf_t drakvuf);
     void check_driver_objects(drakvuf_t drakvuf);

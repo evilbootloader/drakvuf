@@ -1,6 +1,7 @@
 #include "guest_structs.h"
 
 #include <cstdlib>
+#include <map>
 
 #include <check.h>
 
@@ -65,12 +66,67 @@ START_TEST(test_pe_sections_outside_the_page)
 }
 END_TEST
 
+// Links as a driver can write them: entry -> the next one
+using links_t = std::map<addr_t, addr_t>;
+
+static walk_end walk(const links_t& links, addr_t head, size_t& left, std::vector<addr_t>& seen)
+{
+    auto next = [&](addr_t entry, addr_t* to)
+    {
+        auto link = links.find(entry);
+        if (link == links.end())
+            return false;
+        *to = link->second;
+        return true;
+    };
+    return walk_guest_list(links.at(head), head, left, next, [&](addr_t entry)
+    {
+        seen.push_back(entry);
+    });
+}
+
+START_TEST(test_guest_list)
+{
+    const addr_t head = 0x100;
+    std::vector<addr_t> seen;
+
+    // To zero, as the devices of a driver, and back to the head, as a LIST_ENTRY
+    size_t left = 10;
+    ck_assert(walk({ { head, 1 }, { 1, 2 }, { 2, 0 } }, head, left, seen) == walk_end::complete);
+    ck_assert(seen == std::vector<addr_t>({ 1, 2 }));
+    ck_assert(walk({ { head, 1 }, { 1, 2 }, { 2, head } }, head, left, seen) == walk_end::complete);
+    ck_assert_uint_eq(left, 6);     // counted over both
+    ck_assert(walk({ { head, head } }, head, left, seen) == walk_end::complete);
+
+    // As many as there may be is not too many
+    seen.clear();
+    left = 2;
+    ck_assert(walk({ { head, 1 }, { 1, 2 }, { 2, 0 } }, head, left, seen) == walk_end::complete);
+
+    // An entry whose link is itself, and a cycle that the head is not in
+    seen.clear();
+    left = MAX_DRIVER_DEVICES;
+    ck_assert(walk({ { head, 1 }, { 1, 1 } }, head, left, seen) == walk_end::endless);
+    ck_assert_uint_eq(seen.size(), MAX_DRIVER_DEVICES);
+    left = 100;
+    ck_assert(walk({ { head, 1 }, { 1, 2 }, { 2, 3 }, { 3, 2 } }, head, left, seen) == walk_end::endless);
+    ck_assert_uint_eq(left, 0);
+
+    // A link to nowhere: the entry before it is seen
+    seen.clear();
+    left = 10;
+    ck_assert(walk({ { head, 1 }, { 1, 0xdead } }, head, left, seen) == walk_end::unreadable);
+    ck_assert(seen == std::vector<addr_t>({ 1, 0xdead }));
+}
+END_TEST
+
 static Suite* rootkitmon_suite(void)
 {
     Suite* s = suite_create("rootkitmon");
     TCase* tc_core = tcase_create("Core");
     tcase_add_test(tc_core, test_pe_sections_ordinary);
     tcase_add_test(tc_core, test_pe_sections_outside_the_page);
+    tcase_add_test(tc_core, test_guest_list);
     suite_add_tcase(s, tc_core);
     return s;
 }

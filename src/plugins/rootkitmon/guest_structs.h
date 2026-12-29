@@ -73,6 +73,42 @@ static inline std::vector<std::pair<addr_t, size_t>> get_pe_sections(const pe_he
     return out;
 }
 
+// The devices of one driver together with the ones attached to them: some
+// hundred at most. And the filter callbacks of all volumes together with the
+// volumes: ten volumes with ten filters for each of the 50 operations are 5000.
+static constexpr size_t MAX_DRIVER_DEVICES = 4096;
+static constexpr size_t MAX_FILTER_ENTRIES = 65536;
+
+enum class walk_end
+{
+    complete,
+    unreadable,     // a link leads out of memory
+    endless,        // more entries than there can be: a link leads back into the list
+};
+
+/**
+ * Visits a list in guest memory from `entry` on, to a zero link or to `head`.
+ * `next(entry, &link)` reads the link of an entry and says whether it could.
+ *
+ * The links are the guest's, so a list need not come to either: it ends when
+ * `left` entries are used up, which the caller counts over several lists.
+ */
+template<typename Next, typename Visit>
+walk_end walk_guest_list(addr_t entry, addr_t head, size_t& left, Next&& next, Visit&& visit)
+{
+    while (entry && entry != head)
+    {
+        if (!left)
+            return walk_end::endless;
+        left--;
+
+        visit(entry);
+        if (!next(entry, &entry))
+            return walk_end::unreadable;
+    }
+    return walk_end::complete;
+}
+
 }
 
 #endif

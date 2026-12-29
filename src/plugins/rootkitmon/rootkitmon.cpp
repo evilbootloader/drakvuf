@@ -106,7 +106,6 @@
 #include "plugins/output_format.h"
 #include "rootkitmon.h"
 #include "private.h"
-#include "guest_structs.h"
 
 using namespace rootkitmon_ns;
 
@@ -892,39 +891,54 @@ device_stack_t rootkitmon::enumerate_driver_stacks(vmi_instance_t vmi, addr_t dr
         throw -1;
     }
 
-    // Loop over `NextDevice` member of _DEVICE_OBJECT structure
-    while (device_object)
+    auto link = [&](size_t offset)
     {
-        // Read first attached device
-        addr_t attached_device;
-        if (VMI_SUCCESS != vmi_read_addr_va(vmi, device_object + offsets[DEVICE_OBJECT_ATTACHEDDEVICE], 4, &attached_device))
+        return [vmi, offset](addr_t device, addr_t* next)
         {
-            PRINT_DEBUG("[ROOTKITMON] Failed to read AttachedDevice object\n");
-            throw -1;
-        }
+            return VMI_SUCCESS == vmi_read_addr_va(vmi, device + offset, 4, next);
+        };
+    };
 
+    size_t left = MAX_DRIVER_DEVICES;
+    walk_end attached_end = walk_end::complete;
+
+    // Loop over `NextDevice` member of _DEVICE_OBJECT structure
+    walk_end end = walk_guest_list(device_object, 0, left, link(offsets[DEVICE_OBJECT_NEXTDEVICE]), [&](addr_t device)
+    {
         // Loop over `AttachedDevice` member of _DEVICE_OBJECT structure
-        while (attached_device)
+        auto next_attached = link(offsets[DEVICE_OBJECT_ATTACHEDDEVICE]);
+        addr_t attached_device{};
+        if (!next_attached(device, &attached_device))
         {
-            // Save into the stack of a `device_object`
-            stacks[device_object].push_back(attached_device);
-
-            // Read next `AttachedDevice`
-            if (VMI_SUCCESS != vmi_read_addr_va(vmi, attached_device + offsets[DEVICE_OBJECT_ATTACHEDDEVICE], 4, &attached_device))
-            {
-                PRINT_DEBUG("[ROOTKITMON] Failed to read AttachedDevice\n");
-                throw -1;
-            }
+            attached_end = walk_end::unreadable;
+            return;
         }
 
-        // Read next `NextDevice`
-        if (VMI_SUCCESS != vmi_read_addr_va(vmi, device_object + offsets[DEVICE_OBJECT_NEXTDEVICE], 4, &device_object))
+        // Save into the stack of a `device`
+        walk_end one = walk_guest_list(attached_device, 0, left, next_attached, [&](addr_t attached)
         {
-            PRINT_DEBUG("[ROOTKITMON] Failed to read next device object\n");
-            throw -1;
-        }
-    }
+            stacks[device].push_back(attached);
+        });
+        if (one != walk_end::complete)
+            attached_end = one;
+    });
+
+    // What was read is still compared
+    report_cut_walk("DriverStack", end != walk_end::complete ? end : attached_end);
     return stacks;
+}
+
+void rootkitmon::report_cut_walk(const char* type, walk_end end)
+{
+    if (end == walk_end::complete)
+        return;
+
+    fmt::print(format, "rootkitmon", drakvuf, nullptr,
+        keyval("Event", fmt::Rstr("not_tracked")),
+        keyval("Type", fmt::Estr(type)),
+        keyval("Action", fmt::Estr(end == walk_end::endless ? "Endless" : "Unreadable")),
+        keyval("Reason", fmt::Qstr(std::string("a list of the kernel does not end or leads out of memory: only its beginning is compared")))
+    );
 }
 
 void rootkitmon::enumerate_filter_callbacks(vmi_instance_t vmi)
@@ -932,18 +946,23 @@ void rootkitmon::enumerate_filter_callbacks(vmi_instance_t vmi)
     if (is32bit)
         return;
 
+    size_t left = MAX_FILTER_ENTRIES;
+    walk_end end = walk_end::complete;
+
     auto walk_list = [&](addr_t head, auto cb)
     {
+        auto next = [&](addr_t from, addr_t* to)
+        {
+            return VMI_SUCCESS == vmi_read_addr_va(vmi, from, 0, to);
+        };
+
         addr_t entry{};
-        if (VMI_SUCCESS != vmi_read_addr_va(vmi, head, 0, &entry))
+        if (!next(head, &entry))
             return;
 
-        while (entry && entry != head)
-        {
-            cb(entry);
-            if (VMI_SUCCESS != vmi_read_addr_va(vmi, entry, 0, &entry))
-                break;
-        }
+        walk_end one = walk_guest_list(entry, head, left, next, cb);
+        if (one != walk_end::complete)
+            end = one;
     };
 
     addr_t frame_list_head = this->flt_globals_va + this->flt_offsets[FLT_GLOBALS_FRAMELIST] + this->flt_offsets[FLT_RESOURCE_LIST_HEAD_RLIST];
@@ -983,6 +1002,8 @@ void rootkitmon::enumerate_filter_callbacks(vmi_instance_t vmi)
             }
         });
     });
+
+    report_cut_walk("VolumeFilterCallbacks", end);
 }
 
 rootkitmon::rootkitmon(drakvuf_t drakvuf, const rootkitmon_config* config, output_format_t output)
