@@ -608,8 +608,9 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
 
     int fd = (int)fd_val;
 
-    /* Skip stdin/stdout/stderr and invalid fds */
-    if (fd < 3)
+    /* 0 to 2 are not left out by their number: a shell's `> file` is
+     * descriptor 1. A terminal, a pipe or a socket is told by its inode. */
+    if (fd < 0)
         return;
 
     /* Skip very small writes (noise) and very large writes */
