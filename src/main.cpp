@@ -1264,7 +1264,9 @@ int main(int argc, char** argv)
 
     PRINT_DEBUG("Finished DRAKVUF main loop\n");
 
-    switch (drakvuf->is_interrupted())
+    bool incomplete = false;
+    const int reason = drakvuf->is_interrupted();
+    switch (reason)
     {
         case SIGDRAKVUFKERNELPANIC:
             return drakvuf_exit_code_t::KERNEL_PANIC;
@@ -1273,7 +1275,15 @@ int main(int argc, char** argv)
             return drakvuf_exit_code_t::POWER_OFF;
         case SIGTERM:
             return drakvuf_exit_code_t::SUCCESS;
+        case SIGDRAKVUFTIMEOUT:
+        case SIGINT:
+        case SIGHUP:
+            clear_interrupt();
+            break;
         default:
+            // SIGDRAKVUFERROR. What the plugins have so far is still collected below
+            fprintf(stderr, "The trace ended before its time, on an internal error (%i)\n", reason);
+            incomplete = true;
             clear_interrupt();
             break;
     }
@@ -1288,11 +1298,17 @@ int main(int argc, char** argv)
         plugin_list[PLUGIN_BSODMON] = false;
 #endif
 
+    if (drakvuf->refused_breakpoints())
+    {
+        fprintf(stderr, "%" PRIu64 " breakpoints were not placed\n", drakvuf->refused_breakpoints());
+        incomplete = true;
+    }
+
     int rc = drakvuf->stop_plugins(plugin_list);
     if (rc < 0)
         return drakvuf_exit_code_t::FAIL;
     else if (rc == 0)
-        return drakvuf_exit_code_t::SUCCESS;
+        return incomplete ? drakvuf_exit_code_t::TRACE_INCOMPLETE : drakvuf_exit_code_t::SUCCESS;
 
     if (wait_stop_plugins)
         drakvuf->plugin_stop_loop(wait_stop_plugins_timeout, plugin_list);
@@ -1301,6 +1317,8 @@ int main(int argc, char** argv)
 
     if (SIGDRAKVUFTIMEOUT == drakvuf->is_interrupted())
         return drakvuf_exit_code_t::PLUGINS_STOP_TIMEOUT;
+    else if (incomplete || SIGDRAKVUFERROR == drakvuf->is_interrupted())
+        return drakvuf_exit_code_t::TRACE_INCOMPLETE;
     else
         return drakvuf_exit_code_t::SUCCESS;
 }

@@ -151,6 +151,7 @@ public:
 
     int is_initialized();
     int is_interrupted();
+    uint64_t refused_breakpoints();
     void interrupt(int signal);
     void loop(int duration);
     void pause();

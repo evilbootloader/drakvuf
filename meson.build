@@ -165,6 +165,19 @@ executable('drakvuf',
     install : true,
 )
 
+if check.found()
+    drakvuf_main_check = executable('drakvuf_main_check',
+        'src/check_main.cpp',
+
+        include_directories : incdir,
+        dependencies : [deps, check],
+        link_language : 'cpp',
+        link_with : libdrakvuf,
+        install : false
+    )
+    test('drakvuf_main_check', drakvuf_main_check)
+endif
+
 executable('injector',
     'src/injector.cpp',
 

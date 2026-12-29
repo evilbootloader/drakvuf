@@ -339,6 +339,11 @@ int drakvuf_is_interrupted(drakvuf_t drakvuf)
     return drakvuf->interrupted;
 }
 
+uint64_t drakvuf_get_refused_breakpoints(drakvuf_t drakvuf)
+{
+    return drakvuf->refused_breakpoints;
+}
+
 static bool inject_trap_breakpoint(drakvuf_t drakvuf, drakvuf_trap_t* trap)
 {
     if (trap->breakpoint.lookup_type == LOOKUP_NONE)

@@ -118,4 +118,7 @@ enum drakvuf_exit_code_t
     PLUGINS_STOP_TIMEOUT = 7,
     KERNEL_PANIC = 10,
     POWER_OFF = 11,
+    TRACE_INCOMPLETE = 12, /* The event loop ended on an error of its own before
+                            * the timeout, or breakpoints were left out for
+                            * lack of memory: stderr says which */
 };

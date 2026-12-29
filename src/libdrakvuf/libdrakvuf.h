@@ -506,6 +506,8 @@ void drakvuf_loop (drakvuf_t drakvuf, bool (*is_interrupted)(drakvuf_t, void*), 
 void drakvuf_interrupt (drakvuf_t drakvuf,
     int sig) NOEXCEPT;
 int drakvuf_is_interrupted(drakvuf_t drakvuf) NOEXCEPT;
+// How many breakpoints could not be placed because too many pages had one
+uint64_t drakvuf_get_refused_breakpoints(drakvuf_t drakvuf) NOEXCEPT;
 bool drakvuf_pause (drakvuf_t drakvuf) NOEXCEPT;
 bool drakvuf_resume (drakvuf_t drakvuf) NOEXCEPT;
 

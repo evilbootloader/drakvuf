@@ -576,7 +576,7 @@ static event_response_t _post_mem_cb(drakvuf_t drakvuf, vmi_event_t* event)
         !refresh_shadow_copy(drakvuf->vmi, pass) )
     {
         fprintf(stderr, "Failed to refresh shadow copy\n");
-        drakvuf->interrupted = 1;
+        drakvuf->interrupted = -1;
         goto done;
     }
 

@@ -276,6 +276,11 @@ int drakvuf_c::is_interrupted()
     return drakvuf_is_interrupted(drakvuf);
 }
 
+uint64_t drakvuf_c::refused_breakpoints()
+{
+    return drakvuf_get_refused_breakpoints(drakvuf);
+}
+
 void drakvuf_c::loop(int duration)
 {
     if ( !startup_timer(this, duration) )
