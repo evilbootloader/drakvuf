@@ -132,7 +132,13 @@ bool ProcdumpWriter::append(uint8_t const* data, size_t size)
         m_data_size += size;
         return true;
     }
+    m_failed = true;
     return false;
+}
+
+bool ProcdumpWriter::failed() const
+{
+    return m_failed;
 }
 
 namespace

@@ -280,6 +280,13 @@ public:
     bool need_suspend{false};
     /* The dump was begun and can't be finished: only resume the target. */
     bool gave_up{false};
+    /* The last region has been copied to its end. A task gets to its finish
+     * without that too: when the time for the dumps is over, or when the
+     * target is resumed meanwhile, which any process can do to it.
+     */
+    bool copied_all{false};
+    /* Why the dump doesn't hold all memory of the process, none if it does. */
+    const char* missing{nullptr};
     /* For self-terminating process working thread injects PsSuspendProcess.
      * Thus it should remove task.
      */
@@ -379,6 +386,23 @@ public:
             return false;
     }
 
+    /* The task is over: is all there? */
+    void close(bool timeout)
+    {
+        const bool written = writer->finish() && !writer->failed();
+
+        if (missing)
+            return;
+        if (size && gave_up)
+            missing = "the memory could not be copied to its end";
+        else if (timeout && !copied_all)
+            missing = "the time for the dumps was over";
+        else if (size && !copied_all)
+            missing = "the process was resumed while it was dumped";
+        else if (size && !written)
+            missing = "the dump could not be written to its end";
+    }
+
     const char* status() const
     {
         if (gave_up)
@@ -389,6 +413,8 @@ public:
             case procdump_stage::finished:
                 if (size == 0)
                     return "Empty";
+                else if (missing)
+                    return "Truncated";
                 else
                     return "Success";
             case procdump_stage::target_wakeup:

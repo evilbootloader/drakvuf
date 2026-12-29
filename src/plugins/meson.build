@@ -480,5 +480,16 @@ if check.found()
             )
             test('memdump_check', memdump_check)
         endif
+
+        if get_option('plugin-procdump2')
+            procdump2_check = executable('procdump2_check',
+                sources : ['procdump2/check.cpp', 'procdump2/writer.cpp'],
+                include_directories : incdir,
+                dependencies : [deps, check],
+                link_with : libdrakvuf,
+                install : false
+            )
+            test('procdump2_check', procdump2_check)
+        endif
     endif
 endif

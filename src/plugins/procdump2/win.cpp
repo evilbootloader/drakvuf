@@ -105,6 +105,7 @@
 #include <algorithm>
 #include <array>
 #include <fcntl.h>
+#include <optional>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -860,7 +861,10 @@ void win_procdump2::dispatch_active_copy_memory(drakvuf_trap_info_t* info,
             dump_zero_page(ctx);
     }
 
-    if ((size == ctx->current_dump_size && ctx->vads.empty()) || is_timeouted())
+    if (size == ctx->current_dump_size && ctx->vads.empty())
+        ctx->copied_all = true;
+
+    if (ctx->copied_all || is_timeouted())
         dispatch_active_copy_memory_finish(info, ctx);
     else if (size == ctx->current_dump_size)
         dispatch_active_copy_memory_dump_next_region(info, ctx);
@@ -1598,15 +1602,25 @@ std::shared_ptr<win_procdump2_ctx> win_procdump2::continues_task(drakvuf_trap_in
 void win_procdump2::finish_task(drakvuf_trap_info_t* info,
     std::shared_ptr<win_procdump2_ctx> ctx)
 {
-    ctx->writer->finish();
+    ctx->close(is_timeouted());
     save_file_metadata(ctx, &info->attached_proc_data);
+
+    std::optional<fmt::Qstr<const char*>> reason;
+    std::optional<fmt::Nval<uint64_t>> written;
+    if (ctx->missing)
+    {
+        reason = fmt::Qstr(ctx->missing);
+        written = fmt::Nval(ctx->writer->data_size());
+    }
     fmt::print(m_output_format, "procdump", drakvuf, info,
         keyval("TargetPID", fmt::Nval(ctx->target_process_pid)),
         keyval("TargetName", fmt::Estr(ctx->target_process_name)),
         keyval("DumpReason", fmt::Estr(ctx->dump_reason)),
         keyval("DumpSize", fmt::Nval(ctx->size)),
         keyval("SN", fmt::Nval(ctx->idx)),
-        keyval("Status", fmt::Estr(ctx->status()))
+        keyval("Status", fmt::Estr(ctx->status())),
+        keyval("Reason", reason),
+        keyval("WrittenSize", written)
     );
 
     this->finished.insert(ctx->target_process_pid);
@@ -1936,6 +1950,12 @@ void win_procdump2::save_file_metadata(std::shared_ptr<win_procdump2_ctx> ctx,
     json_object_object_add(jobj, "Status", json_object_new_string(ctx->status()));
     json_object_object_add(jobj, "DataFileName", json_object_new_string(ctx->data_file_name.data()));
     json_object_object_add(jobj, "SequenceNumber", json_object_new_int(ctx->idx));
+    if (ctx->missing)
+    {
+        json_object_object_add(jobj, "Truncated", json_object_new_boolean(true));
+        json_object_object_add(jobj, "Reason", json_object_new_string(ctx->missing));
+        json_object_object_add(jobj, "WrittenSize", json_object_new_string_fmt("0x%" PRIx64, ctx->writer->data_size()));
+    }
 
     fprintf(fp, "%s\n", json_object_get_string(jobj));
     fclose(fp);
