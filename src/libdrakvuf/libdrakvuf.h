@@ -906,7 +906,7 @@ char* drakvuf_get_filepath_from_dentry(drakvuf_t drakvuf,
 /* Linux: the path of a `struct path` (a file's f_path, a task's fs->pwd) as
  * the kernel resolves it, across mounts: "/dev/null", where the dentry alone
  * gives "/null", the path within devtmpfs. "/" for the root; "" for a file
- * in no tree (a pipe, a socket).
+ * in no tree (a pipe, a socket) but a memfd, which is "/memfd:NAME (deleted)".
  * "[cut by DRAKVUF]/..." when the walk did not get to a root: the beginning is
  * not known. The dentry's path on a profile without struct mount. NULL on
  * Windows or when the path cannot be read. */

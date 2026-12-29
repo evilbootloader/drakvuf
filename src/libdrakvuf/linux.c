@@ -229,6 +229,22 @@ static char* linux_get_dentry_name(drakvuf_t drakvuf, addr_t dentry)
 }
 
 /*
+ * A dentry that is its own parent and no filesystem's root is in no tree. That of a memfd, which a program can be
+ * run from, has its name, and the kernel makes the path of it that is made here (simple_dname). Pipes, sockets and
+ * anon inodes have other names there, which are not in the dentry.
+ */
+static bool linux_prepend_memfd(drakvuf_t drakvuf, addr_t dentry, GString* b)
+{
+    char* name = b->len ? NULL : linux_get_dentry_name(drakvuf, dentry);
+    const bool memfd = name && !strncmp(name, "memfd:", strlen("memfd:"));
+
+    if (memfd)
+        g_string_printf(b, "/%s (deleted)", name);
+    g_free(name);
+    return memfd;
+}
+
+/*
  * Names that were walked without reaching a root are the end of a path. Said where the beginning is missing: with
  * the slash in front it would be another file's, and who makes directories chooses which.
  */
@@ -263,6 +279,7 @@ char* linux_get_filepath_from_dentry(drakvuf_t drakvuf, addr_t dentry_addr)
     {
         if (parent == dentry_addr)
         {
+            linux_prepend_memfd(drakvuf, dentry_addr, b);
             whole = true;
             break;
         }
@@ -349,7 +366,7 @@ static bool linux_walk_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, add
         if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &parent))
             return false;
         if (parent == dentry)
-            return !vfsmnt;
+            return linux_prepend_memfd(drakvuf, dentry, b) || !vfsmnt;
 
         gchar* name = linux_get_dentry_name(drakvuf, dentry);
         if (!name)
@@ -381,11 +398,11 @@ static bool linux_walk_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, add
  *
  * @param root_dentry, root_mnt where to stop before that: a task's
  * fs->root, as d_path() does. 0 for the mount namespace's root.
- * @return true at a root. False for a dentry in no tree (a pipe, a socket,
- * an anon inode: the kernel names those with d_dname), at a failed read or
- * past the bound; `b` then holds what was walked, "[cut by DRAKVUF]/..." if
- * that is anything. Without a vfsmount, or on a profile without struct mount,
- * the filesystem's root is where it ends.
+ * @return true at a root, and for a memfd ("/memfd:NAME (deleted)"). False for
+ * another dentry in no tree (a pipe, a socket, an anon inode: the kernel names
+ * those with d_dname), at a failed read or past the bound; `b` then holds what
+ * was walked, "[cut by DRAKVUF]/..." if that is anything. Without a vfsmount, or
+ * on a profile without struct mount, the filesystem's root is where it ends.
  */
 bool linux_prepend_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t root_dentry, addr_t root_mnt, GString* b)
 {
@@ -403,7 +420,7 @@ bool linux_prepend_path(drakvuf_t drakvuf, addr_t dentry, addr_t vfsmnt, addr_t 
  *
  * @param path_addr address of "struct path"
  * @return char* - absolute path, "/" for the root itself, "" for a file in
- * no tree as linux_get_filepath_from_dentry returns, cut as there
+ * no tree as linux_get_filepath_from_dentry returns, cut and memfds as there
  */
 char* linux_get_filepath_from_path(drakvuf_t drakvuf, addr_t path_addr)
 {

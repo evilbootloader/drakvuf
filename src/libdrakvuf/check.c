@@ -390,6 +390,35 @@ START_TEST(test_path_without_its_beginning_says_so)
 }
 END_TEST
 
+// Its dentry is in no directory: the kernel's name for it is what tells that a program was run from memory
+START_TEST(test_path_of_a_memfd)
+{
+    static const char* const memfd[] = { "memfd:payload" }, *const socket[] = { "TCP" };
+    drakvuf_t drakvuf = dentries_start();
+
+    guest_directories(1, memfd, 1);
+    mount[2] = DENTRY(7);
+    char* path = linux_get_filepath_from_path(drakvuf, 0x300000);
+    ck_assert_str_eq(path, "/memfd:payload (deleted)");
+    g_free(path);
+    path = linux_get_filepath_from_dentry(drakvuf, DENTRY(0));
+    ck_assert_str_eq(path, "/memfd:payload (deleted)");
+    g_free(path);
+
+    // A file of that name in a directory, and what else is in no directory
+    guest_directories(2, memfd, 1);
+    path = linux_get_filepath_from_path(drakvuf, 0x300000);
+    ck_assert_str_eq(path, "/memfd:payload");
+    g_free(path);
+    guest_directories(1, socket, 1);
+    mount[2] = DENTRY(7);
+    path = linux_get_filepath_from_path(drakvuf, 0x300000);
+    ck_assert_str_eq(path, "");
+    g_free(path);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 // A process at 0x10000 whose handle 4 is the key whose control block is kcbs[0], and each key's parent the next one
 static struct
 {
@@ -837,6 +866,7 @@ int main(void)
     tcase_add_test(tc_core, test_list_of_linux_ends);
     tcase_add_test(tc_core, test_path_of_a_file_is_bounded);
     tcase_add_test(tc_core, test_path_without_its_beginning_says_so);
+    tcase_add_test(tc_core, test_path_of_a_memfd);
     tcase_add_test(tc_core, test_registry_path);
     tcase_add_test(tc_core, test_symbols_of_a_module);
     tcase_add_test(tc_core, test_build_id_of_a_module);
