@@ -581,7 +581,7 @@ void libmon::hook_executable(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_p
     // has since been seen to list it.
     proc.loaded.own().try_emplace(exe_base, loaded_so{ path, 0, "" });
 
-    auto& cold = this->cold[pid];
+    auto& waiting = this->cold[pid];
     for (auto entry : entries)
     {
         addr_t va = exe_base + entry->offset;
@@ -594,7 +594,7 @@ void libmon::hook_executable(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_p
                 entry->function_name.c_str(), va, path->c_str());
             continue;
         }
-        cold.push_back(deferred_hook{ entry, path, exe_base, proc_base, dtb, va, 0, "" });
+        waiting.push_back(deferred_hook{ entry, path, exe_base, proc_base, dtb, va, 0, "" });
     }
 
     // A process taken up at startup, or one the list named late, has run and
