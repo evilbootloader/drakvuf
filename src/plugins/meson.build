@@ -456,5 +456,17 @@ if check.found()
             )
             test('libmon_check', libmon_check)
         endif
+
+        if get_option('plugin-rootkitmon')
+            # guest_structs.h is header-only, so nothing to link against.
+            rootkitmon_check = executable('rootkitmon_check',
+                sources : 'rootkitmon/check.cpp',
+                include_directories : incdir,
+                dependencies : [deps, check],
+                link_with : libdrakvuf,
+                install : false
+            )
+            test('rootkitmon_check', rootkitmon_check)
+        endif
     endif
 endif

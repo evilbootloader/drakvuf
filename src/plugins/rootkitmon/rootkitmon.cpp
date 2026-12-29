@@ -106,6 +106,7 @@
 #include "plugins/output_format.h"
 #include "rootkitmon.h"
 #include "private.h"
+#include "guest_structs.h"
 
 using namespace rootkitmon_ns;
 
@@ -175,45 +176,11 @@ static bool translate_ksym2p(vmi_instance_t vmi, const char* symbol, addr_t* add
     return true;
 }
 
-static uint64_t align_by_page(uint64_t value)
-{
-    auto aligned_size   = value & ~(VMI_PS_4KB - 1);
-    auto size_remainder = value &  (VMI_PS_4KB - 1);
-    if (size_remainder)
-        aligned_size += VMI_PS_4KB;
-    return aligned_size;
-}
-
 static sha256_checksum_t& merge(sha256_checksum_t& s1, const sha256_checksum_t& s2)
 {
     for (size_t i = 0; i < s1.size(); i++)
         s1[i] ^= s2[i];
     return s1;
-}
-
-/**
- * Enumerate PE sections with mem_execute and mem_not_paged flags.
- * Returns vector of <virtual address, aligned section size>
- */
-static std::vector<std::pair<addr_t, size_t>> get_pe_sections(void* module, addr_t read_imagebase)
-{
-    std::vector<std::pair<addr_t, size_t>> out;
-
-    auto dos_h = static_cast<dos_header_t*>(module);
-    for (size_t i = 0; i < dos_h->get_nt_headers()->file_header.num_sections; i++)
-    {
-        auto section = dos_h->get_nt_headers()->get_section(i);
-        // Some sections (PAGE, INIT) might not be present in memory, that's why
-        // we process only non pagable sections.
-        // It is important to check for write access as well since there are sections
-        // with RWX access rights on win7 and below. e.g. RWEXEC in hal.dll and ntoskrnl.
-        if (section->characteristics & mem_not_paged && !(section->characteristics & mem_write))
-        {
-            auto aligned_size = align_by_page(section->virtual_size);
-            out.emplace_back(section->virtual_address + read_imagebase, aligned_size);
-        }
-    }
-    return out;
 }
 
 /**
@@ -492,25 +459,24 @@ static bool driver_visitor(drakvuf_t drakvuf, const module_info_t* module_info, 
         .addr = module_info->base_addr
     );
 
-    // Map 1 4KB page with PE header
-    void* module = nullptr;
-    if (VMI_SUCCESS != vmi_mmap_guest(vmi, &a_ctx, 1, PROT_READ, &module) || !module )
+    // One 4KB page with the PE header, copied: the guest can change it while it is parsed
+    pe_header_page_t header;
+    if (VMI_SUCCESS != vmi_read(vmi, &a_ctx, header.size(), header.data(), nullptr))
     {
-        PRINT_DEBUG("[ROOTKITMON] Failed to map guest VA 0x%lx\n", a_ctx.addr);
+        PRINT_DEBUG("[ROOTKITMON] Failed to read guest VA 0x%lx\n", a_ctx.addr);
         return true;
     }
 
     sha256_checksum_t driver_hash{ 0 };
 
     // Checksum every section and save it into `driver_sections_checksums`
-    for (const auto& [virt_addr, virt_size] : get_pe_sections(module, module_info->base_addr))
+    for (const auto& [virt_addr, virt_size] : get_pe_sections(header, module_info->base_addr))
     {
         auto aligned_size = align_by_page(virt_size);
         auto section_hash = calc_checksum(vmi, virt_addr, aligned_size);
         driver_hash       = merge(driver_hash, section_hash);
     }
     plugin->driver_sections_checksums[module_info->base_addr] = { std::move(driver_hash), (const char*)module_info->full_name->contents };
-    munmap(module, VMI_PS_4KB);
     return true;
 }
 
@@ -608,6 +574,7 @@ void rootkitmon::check_driver_objects(drakvuf_t drakvuf)
             if (p_dev_stack.size() != dev_stack.size())
             {
                 report_modification("DriverStack", drv_object);
+                continue;
             }
 
             for (size_t i = 0; i < dev_stack.size(); i++)
