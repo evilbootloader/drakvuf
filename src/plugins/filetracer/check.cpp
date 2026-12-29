@@ -1,4 +1,5 @@
 #include "win_acl.h"
+#include "plugins/helpers/object_attributes.h"
 
 #include <sys/mman.h>
 
@@ -105,6 +106,17 @@ START_TEST(test_list_has_a_limit)
 }
 END_TEST
 
+START_TEST(test_name_has_its_counted_length)
+{
+    using object_attributes_detail::counted_name;
+    same(counted_name("Run", 3), "Run");
+    same(counted_name("Run\0hidden", 10), "Run\u2400hidden");
+    same(counted_name("\0Run\0", 5), "\u2400Run\u2400");
+    same(counted_name("Run", 0), "");
+    same(counted_name(nullptr, 5), "");
+}
+END_TEST
+
 static Suite* filetracer_suite(void)
 {
     Suite* s = suite_create("filetracer");
@@ -112,6 +124,7 @@ static Suite* filetracer_suite(void)
     tcase_add_test(tc_core, test_list_is_whole);
     tcase_add_test(tc_core, test_entry_is_not_read_past_its_end);
     tcase_add_test(tc_core, test_list_has_a_limit);
+    tcase_add_test(tc_core, test_name_has_its_counted_length);
     suite_add_tcase(s, tc_core);
     return s;
 }

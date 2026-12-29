@@ -201,12 +201,30 @@ inline entry lookup(const char* service, const char* argument)
     return { service, "ObjectName", root_kind::none };
 }
 
+// The name has the length that the caller counted. A NUL in it is a character like any other to
+// the kernel, and one that the programs of Windows end the name at: a key "Run\0x" cannot be seen
+// with them. It is printed as U+2400, the symbol for it: `\0` would be another key of the path.
+inline std::string counted_name(const char* contents, size_t length)
+{
+    std::string name;
+    if (!contents)
+        return name;
+    name.reserve(length);
+    for (size_t i = 0; i < length; i++)
+        if (contents[i])
+            name += contents[i];
+        else
+            name += "\u2400";
+    return name;
+}
+
 } // namespace object_attributes_detail
 
 /*
  * The object named by `attrs`, an OBJECT_ATTRIBUTES pointer passed to
  * `service` as `argument`, or nothing when it names none (a NULL ObjectName,
- * as process and thread services pass).
+ * as process and thread services pass). A file or key service that gets a
+ * RootDirectory and no name works on that one again: it is named by its path.
  *
  * `is32`: the structure's layout -- the calling process's bitness in user
  * mode, the kernel's at a syscall (WoW64 hands the kernel 64-bit structures).
@@ -219,6 +237,8 @@ inline std::optional<object_attributes_name> read_object_attributes(
 
     if (!attrs)
         return {};
+
+    const entry e = lookup(service, argument);
 
     // ULONG Length; HANDLE RootDirectory; PUNICODE_STRING ObjectName; ...
     addr_t root = 0;
@@ -240,23 +260,23 @@ inline std::optional<object_attributes_name> read_object_attributes(
             value = value32;
             return true;
         };
-        if (!read_ptr(is32 ? 8 : 16, name_ptr) || !name_ptr)
+        if (!read_ptr(is32 ? 8 : 16, name_ptr) || (!name_ptr && e.root == root_kind::none))
             return {};
-        if (!read_ptr(is32 ? 4 : 8, root))
+        if (e.root != root_kind::none && !read_ptr(is32 ? 4 : 8, root))
             root = 0;
     }
 
-    unicode_string_t* us = is32
-        ? drakvuf_read_unicode32(drakvuf, info, name_ptr)
-        : drakvuf_read_unicode(drakvuf, info, name_ptr);
-    if (!us)
-        return {};
-    std::string name = us->contents ? (const char*)us->contents : "";
-    vmi_free_unicode_str(us);
-    if (name.empty())
-        return {};
-
-    const entry e = lookup(service, argument);
+    std::string name;
+    if (name_ptr)
+    {
+        unicode_string_t* us = is32
+            ? drakvuf_read_unicode32(drakvuf, info, name_ptr)
+            : drakvuf_read_unicode(drakvuf, info, name_ptr);
+        if (!us)
+            return {};
+        name = counted_name((const char*)us->contents, us->length);
+        vmi_free_unicode_str(us);
+    }
 
     char* root_path = nullptr;
     if (root && e.root == root_kind::file)
@@ -266,9 +286,11 @@ inline std::optional<object_attributes_name> read_object_attributes(
     if (root_path)
     {
         if (*root_path)
-            name = std::string(root_path) + "\\" + name;
+            name = name.empty() ? std::string(root_path) : std::string(root_path) + "\\" + name;
         g_free(root_path);
     }
+    if (name.empty())
+        return {};
 
     return object_attributes_name{ e.label, std::move(name) };
 }
