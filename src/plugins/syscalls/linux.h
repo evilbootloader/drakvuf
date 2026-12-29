@@ -107,6 +107,11 @@
 #include "private.h"
 #include "private_2.h"
 
+namespace syscalls_ns
+{
+struct linux_call;
+}
+
 class linux_syscalls : public syscalls_base
 {
 public:
@@ -115,11 +120,10 @@ public:
     std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> ret_hooks;
 
     // Helpers
-    std::vector<uint64_t> build_arguments_buffer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t pt_regs_addr, addr_t nr,
+    std::vector<uint64_t> build_arguments_buffer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t pt_regs_addr,
         const syscalls_ns::syscall_t* sc, const char* syscall_type);
     bool get_pt_regs_addr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t* pt_regs_addr, addr_t* nr);
     bool register_hook(char* syscall_name, uint64_t syscall_number, const syscalls_ns::syscall_t* syscall_definition, bool is_x64);
-    const syscalls_ns::syscall_t* lookup_syscall_for_dispatcher(drakvuf_trap_info_t* info, addr_t nr, const char** out_type, uint16_t* out_num);
 
     /*
      * Where a syscall was made from (get_origin in linux.cpp): pt_regs->ip, the instruction after
@@ -160,7 +164,7 @@ public:
     syscall_origin get_origin(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t pt_regs_addr, const char* syscall_type);
 
     // Print information
-    void print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::syscall_t* sc, uint16_t syscall_num, const char* syscall_type, std::vector<uint64_t> arguments, const syscall_origin& origin);
+    void print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const syscalls_ns::linux_call& call, std::vector<uint64_t> arguments, const syscall_origin& origin);
     void print_kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_syscall& call) override;
     // The syscall's result when the hooked function returns: read from result_va, or rax when 0
     uint64_t syscall_result(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t result_va);
@@ -2158,7 +2162,7 @@ static const syscall_t* linux_syscalls_table_x64[] =
  * - the sys_ia32_* ones and fanotify_mark, which pass each 64-bit argument in
  *   two registers, low half first
  * - the ones newer than the x86_64 table above (io_pgetevents, rseq, 424 and
- *   up), whose arguments are the same on both
+ *   up), whose arguments are the same on both: x64_definition has them for both
  */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wmissing-braces"
@@ -3360,6 +3364,25 @@ static const syscall_t* linux_syscalls_table_ia32[] =
 #define NUM_SYSCALLS_LINUX_X32 sizeof(linuxsc::linux_syscalls_table_x32)/sizeof(syscall_t*)
 #define NUM_SYSCALLS_LINUX_X64 sizeof(linuxsc::linux_syscalls_table_x64)/sizeof(syscall_t*)
 #define NUM_SYSCALLS_LINUX_IA32 sizeof(linuxsc::linux_syscalls_table_ia32)/sizeof(syscall_t*)
+
+// Internal, as the tables are: a definition is compared by its address, which each source has its own of
+static inline const syscall_t* ia32_definition(uint64_t nr)
+{
+    return nr < NUM_SYSCALLS_LINUX_IA32 ? linux_syscalls_table_ia32[nr] : nullptr;
+}
+
+// The definition of an x86-64 number, which the table above has up to statx. The numbers after it
+// are 333, 334 and, a new call having one number on every architecture since, those from 424.
+static inline const syscall_t* x64_definition(uint64_t nr)
+{
+    if (nr < NUM_SYSCALLS_LINUX_X64)
+        return linux_syscalls_table_x64[nr];
+    if (nr == 333)
+        return &ia32_io_pgetevents;
+    if (nr == 334)
+        return &ia32_rseq;
+    return nr >= 424 ? ia32_definition(nr) : nullptr;
+}
 
 }
 

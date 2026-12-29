@@ -116,6 +116,7 @@
 #include "private.h"
 #include "origin.h"
 #include "linux.h"
+#include "linux_call.h"
 #include "plugins/helpers/linux_compat_syscall.h"
 
 START_TEST(test_syscall_arg_type_parameters)
@@ -398,12 +399,9 @@ START_TEST(test_linux_compat_translations)
         const char* ia32_name = linuxsc::linux_syscalls_table_ia32[t.i386]->display_name;
         ck_assert_msg(!strcmp(ia32_name, t.name), "i386 syscall %u is %s, not %s", t.i386, ia32_name, t.name);
 
-        // openat2: the x86-64 table ends before it
-        if (t.x64 >= NUM_SYSCALLS_LINUX_X64)
-            continue;
         auto it = renamed.find(t.name);
         const std::string expected = it == renamed.end() ? t.name : it->second;
-        const char* x64_name = linuxsc::linux_syscalls_table_x64[t.x64]->display_name;
+        const char* x64_name = linuxsc::x64_definition(t.x64)->display_name;
         ck_assert_msg(expected == x64_name, "x86-64 syscall %u is %s, not %s", t.x64, x64_name, expected.c_str());
     }
 
@@ -449,12 +447,64 @@ START_TEST(test_linux_compat_arguments)
 }
 END_TEST
 
+// Whatever number a program asks for has a name: what is left out is where it can hide
+START_TEST(test_linux_every_number_has_a_call)
+{
+    using namespace syscalls_ns;
+    const auto name = [](uint64_t nr, bool ia32 = false)
+    {
+        return std::string(find_linux_call(nr, ia32).name());
+    };
+
+    ck_assert(name(0) == "read" && name(332) == "statx" && name(334) == "rseq");
+    ck_assert(name(425) == "io_uring_setup" && name(435) == "clone3" && name(438) == "pidfd_getfd" && name(452) == "fchmodat2");
+    ck_assert(name(425, true) == "io_uring_setup" && name(5, true) == "open");
+
+    // In no table: between two, past the end of both, -1, more than a kernel takes
+    const uint64_t in_no_table[] = { 335, 423, 5000, 0xffffffff, 0x100000001 };
+    for (uint64_t nr : in_no_table)
+    {
+        const auto call = find_linux_call(nr, false);
+        ck_assert(call.name() == "syscall_" + std::to_string(nr));
+        ck_assert(call.num == nr && call.sc->num_args == 6 && !call.x32 && !strcmp(call.type, SYSCALL_TYPE_LINUX_X64));
+    }
+    ck_assert(name(387, true) == "syscall_387" && name(100000, true) == "syscall_100000");
+}
+END_TEST
+
+START_TEST(test_linux_x32_numbers)
+{
+    using namespace syscalls_ns;
+    constexpr uint64_t bit = linux_x32::SYSCALL_BIT;
+
+    // The numbers of the ABI's own, first and last and the two that are out of order, and a common one
+    const std::map<uint64_t, std::string> calls =
+    {
+        { 512, "rt_sigaction" }, { 520, "execve" }, { 521, "ptrace" }, { 540, "process_vm_writev" }, { 541, "setsockopt" },
+        { 543, "io_setup" }, { 545, "execveat" }, { 547, "pwritev2" }, { 1, "write" }, { 257, "openat" }, { 426, "io_uring_enter" },
+    };
+    for (const auto& [nr, expected] : calls)
+    {
+        const auto call = find_linux_call(bit | nr, false);
+        ck_assert_msg(call.name() == expected, "x32 syscall %lu is %s, not %s", (unsigned long)nr, call.name(), expected.c_str());
+        ck_assert(call.x32 && call.num == (bit | nr) && !strcmp(call.type, SYSCALL_TYPE_LINUX_X64));
+    }
+    ck_assert(std::string(find_linux_call(bit | 548, false).name()) == "syscall_" + std::to_string(bit | 548));
+
+    // The bit alone does not make one, and a 32-bit call has none
+    ck_assert(!find_linux_call(0xffffffff, false).x32 && !find_linux_call(bit << 1 | bit, false).x32);
+    ck_assert(!find_linux_call(520, false).x32 && !find_linux_call(bit | 5, true).x32);
+}
+END_TEST
+
 Suite* linux_compat_suite(void)
 {
     Suite* s = suite_create("32-bit Linux syscalls as x86-64 ones");
     TCase* tc = tcase_create("Core");
     tcase_add_test(tc, test_linux_compat_translations);
     tcase_add_test(tc, test_linux_compat_arguments);
+    tcase_add_test(tc, test_linux_every_number_has_a_call);
+    tcase_add_test(tc, test_linux_x32_numbers);
     suite_add_tcase(s, tc);
     return s;
 }

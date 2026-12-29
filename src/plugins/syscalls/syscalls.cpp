@@ -117,7 +117,7 @@
 
 using namespace syscalls_ns;
 
-void syscalls_base::print_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int nr, uint64_t ret, const char* extra_info)
+void syscalls_base::print_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, uint64_t ret, const char* extra_info)
 {
     fmt::print(this->m_output_format, "sysret", drakvuf, info,
         keyval("Module", fmt::Qstr(std::move(info->trap->breakpoint.module))),
@@ -233,7 +233,7 @@ void syscalls_base::kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
 
 // The call returns to ret_addr, the caller of the hooked function
 bool syscalls_base::track_syscall_return(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t ret_addr,
-    uint16_t num, const char* module, const char* name, addr_t result_va)
+    uint64_t num, const char* module, const char* name, addr_t result_va)
 {
     return return_track_result::tracked ==
         this->sysret_tracker.track(drakvuf, info, ret_addr, pending_syscall{ num, module, name, result_va });

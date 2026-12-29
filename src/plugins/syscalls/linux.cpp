@@ -112,6 +112,7 @@
 #include "plugins/output_format.h"
 
 #include "linux.h"
+#include "linux_call.h"
 
 using namespace syscalls_ns;
 
@@ -139,7 +140,22 @@ bool linux_syscalls::get_pt_regs_addr(drakvuf_t drakvuf, drakvuf_trap_info_t* in
      * For do_syscall_64 (newer kernels): (unsigned long nr, struct pt_regs *regs)
      *   - rdi = syscall number (won't have bit 47 set)
      *   - rsi = pt_regs*
+     *
+     * For do_int80_syscall_32 of a 64-bit kernel: (struct pt_regs *regs)
+     *   - rdi = pt_regs*
+     *   - syscall number in the low half of pt_regs->orig_rax. The entry has cleared rsi, so
+     *     that every call would be number 0 by it.
      */
+    if (!this->is32bit && info->trap->name && !strcmp(info->trap->name, "do_int80_syscall_32"))
+    {
+        *pt_regs_addr = info->regs->rdi;
+        uint32_t nr_32 = 0;
+        if (VMI_SUCCESS != vmi_read_32_va(vmi, *pt_regs_addr + this->regs[PT_REGS_ORIG_RAX], 0, &nr_32))
+            return false;
+        *nr = nr_32;
+        return true;
+    }
+
     if ( VMI_GET_BIT(info->regs->rdi, 47) )
     {
         // rdi is a kernel pointer (pt_regs)
@@ -148,7 +164,8 @@ bool linux_syscalls::get_pt_regs_addr(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         // For x64_sys_call and syscall_enter_from_user_mode, the syscall number
         // is passed as the second argument. Use 32-bit esi for x64_sys_call
         // (unsigned int nr) or full rsi for syscall_enter_from_user_mode (long).
-        // Both are small values (< 0x1000), so just use the lower 32 bits.
+        // Both are small values (< 0x1000) but for the numbers of the x32 ABI and those no kernel
+        // has, so just use the lower 32 bits.
         uint32_t nr_32 = (uint32_t)(info->regs->rsi & 0xFFFFFFFF);
         if (nr_32 < 0x1000)
         {
@@ -156,8 +173,13 @@ bool linux_syscalls::get_pt_regs_addr(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             return true;
         }
 
-        // Otherwise, read orig_rax from pt_regs (do_syscall_64 old style)
-        return VMI_SUCCESS == vmi_read_addr_va(vmi, *pt_regs_addr + this->regs[PT_REGS_ORIG_RAX], 0, nr);
+        // Otherwise, read orig_rax from pt_regs (do_syscall_64 old style). It has all of rax, of
+        // which a kernel that passes the number as well takes the lower half.
+        if (VMI_SUCCESS != vmi_read_addr_va(vmi, *pt_regs_addr + this->regs[PT_REGS_ORIG_RAX], 0, nr))
+            return false;
+        if (static_cast<uint32_t>(*nr) == nr_32)
+            *nr = nr_32;
+        return true;
     }
 
     /*
@@ -168,16 +190,10 @@ bool linux_syscalls::get_pt_regs_addr(drakvuf_t drakvuf, drakvuf_trap_info_t* in
     return true;
 }
 
-std::vector<uint64_t> linux_syscalls::build_arguments_buffer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t pt_regs_addr, addr_t nr,
+std::vector<uint64_t> linux_syscalls::build_arguments_buffer(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t pt_regs_addr,
     const syscall_t* sc, const char* syscall_type)
 {
     std::vector<uint64_t> arguments;
-
-    // unknown syscall, so skip. A 32-bit syscall of a 64-bit kernel has an i386 number, which goes higher.
-    bool ia32 = !this->is32bit && !strcmp(syscall_type, SYSCALL_TYPE_LINUX_X32);
-    if ((this->is32bit && nr > NUM_SYSCALLS_LINUX_X32) ||
-        (!this->is32bit && nr > (ia32 ? NUM_SYSCALLS_LINUX_IA32 : NUM_SYSCALLS_LINUX_X64)))
-        return arguments;
 
     int nargs = sc->num_args;
 
@@ -427,13 +443,13 @@ static std::optional<std::string> read_thread_name(drakvuf_t drakvuf, drakvuf_tr
     return std::string(comm);
 }
 
-void linux_syscalls::print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* entry_info, const syscalls_ns::syscall_t* sc, uint16_t syscall_num, const char* syscall_type, std::vector<uint64_t> arguments, const syscall_origin& origin)
+void linux_syscalls::print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* entry_info, const syscalls_ns::linux_call& call, std::vector<uint64_t> arguments, const syscall_origin& origin)
 {
+    const syscall_t* sc = call.sc;
     // Name the trap after the syscall so Method shows it. The dispatcher hooks are shared by all
     // syscalls and may run on several vCPU threads at once, so a copy of the trap is named.
     drakvuf_trap_t trap = *entry_info->trap;
-    if (sc)
-        trap.name = sc->display_name;
+    trap.name = call.name();
     drakvuf_trap_info_t named_info = *entry_info;
     named_info.trap = &trap;
     drakvuf_trap_info_t* info = &named_info;
@@ -460,6 +476,10 @@ void linux_syscalls::print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* entry
             fmt_args.push_back(keyval(sc->args[i].name, fmt::Xval(value)));
         }
     }
+    // A program has no reason to use it but to be missed: only where it is, so that a record of
+    // any other call is as it was
+    if (call.x32)
+        fmt_args.push_back(keyval("ABI", fmt::Rstr("x32")));
 
     char* tmp = drakvuf_get_process_name(drakvuf, info->proc_data.base_addr, false);
     std::string thread_name = tmp ?: "";
@@ -482,9 +502,9 @@ void linux_syscalls::print_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* entry
         keyval("Module", fmt::Qstr(std::move(info->trap->breakpoint.module))),
         keyval("vCPU", fmt::Nval(info->vcpu)),
         keyval("CR3", fmt::Xval(info->regs->cr3)),
-        keyval("Syscall", fmt::Nval((uint64_t)syscall_num)),
+        keyval("Syscall", fmt::Nval(call.num)),
         keyval("NArgs", fmt::Nval(sc->num_args)),
-        keyval("Type", fmt::Rstr(syscall_type)),
+        keyval("Type", fmt::Rstr(call.type)),
         keyval("Bitness", bitness),
         keyval("Caller", caller),
         keyval("FromModule", from_module),
@@ -497,46 +517,17 @@ event_response_t linux_syscalls::linux_ret_cb(drakvuf_t drakvuf, drakvuf_trap_in
     auto params = libhook::GetTrapParams<linux_syscall_data>(info);
 
     // Set trap name to syscall name so Method field shows the actual syscall
-    if (params->sc)
-        info->trap->name = params->sc->display_name;
-
-    this->print_sysret(drakvuf, info, (uint64_t)params->num, this->syscall_result(drakvuf, info, params->result_va));
+    const std::string unknown = params->sc == &unknown_definition ? unknown_linux_call(params->num) : "";
+    drakvuf_trap_t trap = *info->trap;
+    trap.name = unknown.empty() ? params->sc->display_name : unknown.c_str();
+    drakvuf_trap_info_t named_info = *info;
+    named_info.trap = &trap;
+    this->print_sysret(drakvuf, &named_info, params->num, this->syscall_result(drakvuf, info, params->result_va));
 
     auto hookID = make_hook_id(info, params->target_rsp);
     this->ret_hooks.erase(hookID);
 
     return VMI_EVENT_RESPONSE_NONE;
-}
-
-// Helper to look up syscall definition for dispatcher hooks (x64_sys_call/do_syscall_64, ia32_sys_call/do_int80_syscall_32)
-// Returns nullptr if the syscall should be skipped (invalid, no definition, or filtered)
-const syscall_t* linux_syscalls::lookup_syscall_for_dispatcher(drakvuf_trap_info_t* info, addr_t nr, const char** out_type, uint16_t* out_num)
-{
-    bool is_32bit_syscall = (info->trap->name && strstr(info->trap->name, "32") != nullptr);
-    const syscall_t** syscall_table = is_32bit_syscall ? linuxsc::linux_syscalls_table_ia32 : linuxsc::linux_syscalls_table_x64;
-    uint64_t num_syscalls = is_32bit_syscall ? NUM_SYSCALLS_LINUX_IA32 : NUM_SYSCALLS_LINUX_X64;
-    *out_type = is_32bit_syscall ? SYSCALL_TYPE_LINUX_X32 : SYSCALL_TYPE_LINUX_X64;
-
-    if (nr >= num_syscalls)
-    {
-        PRINT_DEBUG("[SYSCALLS] Unknown syscall nr=%lu (max=%lu), skipping\n", nr, num_syscalls);
-        return nullptr;
-    }
-
-    const syscall_t* syscall_def = syscall_table[nr];
-    if (!syscall_def)
-    {
-        PRINT_DEBUG("[SYSCALLS] No definition for syscall nr=%lu, skipping\n", nr);
-        return nullptr;
-    }
-
-    *out_num = (uint16_t)nr;
-
-    // Apply filter if configured
-    if (!this->filter.empty() && (this->filter.find(syscall_def->display_name) == this->filter.end()))
-        return nullptr;
-
-    return syscall_def;
 }
 
 bool linux_syscalls::hooks_mt_safe() const
@@ -546,6 +537,10 @@ bool linux_syscalls::hooks_mt_safe() const
 
 void linux_syscalls::print_kernel_sysret(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_syscall& call)
 {
+    // Named here: a name kept for every number a program can ask for would be its to fill memory with
+    const std::string unknown = call.name ? "" : unknown_linux_call(call.num);
+    if (!call.name)
+        info->trap->name = unknown.c_str();
     this->print_sysret(drakvuf, info, call.num, this->syscall_result(drakvuf, info, call.result_va));
 }
 
@@ -600,21 +595,24 @@ event_response_t linux_syscalls::linux_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
     }
 
     auto params = libhook::GetTrapParams<linux_syscall_data>(info);
-    const syscall_t* syscall_def = params->sc;
-    const char* syscall_type = params->type.c_str();
-    uint16_t syscall_num = params->num;
-
-    // For dispatcher hooks (x64_sys_call/do_syscall_64) sc is null, the syscall is looked up dynamically
-    if (!syscall_def)
+    linux_call call;
+    if (params->sc)
     {
-        syscall_def = lookup_syscall_for_dispatcher(info, nr, &syscall_type, &syscall_num);
-        if (!syscall_def)
+        call.sc = params->sc;
+        call.num = params->num;
+        call.type = params->type.c_str();
+    }
+    else
+    {
+        // For dispatcher hooks (x64_sys_call/do_syscall_64, ia32_sys_call/do_int80_syscall_32) sc is
+        // null, the syscall is looked up dynamically, and so is the filter
+        call = find_linux_call(nr, params->type == SYSCALL_TYPE_LINUX_X32);
+        if (!this->filter.empty() && this->filter.find(call.name()) == this->filter.end())
             return VMI_EVENT_RESPONSE_NONE;
     }
 
-    auto arguments = build_arguments_buffer(drakvuf, info, pt_regs_addr, nr, syscall_def, syscall_type);
-    this->print_syscall(drakvuf, info, syscall_def, syscall_num, syscall_type, arguments,
-        this->get_origin(drakvuf, info, pt_regs_addr, syscall_type));
+    auto arguments = build_arguments_buffer(drakvuf, info, pt_regs_addr, call.sc, call.type);
+    this->print_syscall(drakvuf, info, call, arguments, this->get_origin(drakvuf, info, pt_regs_addr, call.type));
 
     if (this->disable_sysret || this->is_stopping())
         return VMI_EVENT_RESPONSE_NONE;
@@ -622,27 +620,27 @@ event_response_t linux_syscalls::linux_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
     if (this->sysret_mode == sysret_mode_t::KERNEL)
     {
         // exit and exit_group don't return
-        if (strcmp(syscall_def->display_name, "exit") && strcmp(syscall_def->display_name, "exit_group"))
+        if (strcmp(call.name(), "exit") && strcmp(call.name(), "exit_group"))
         {
             // Where the hooked function returns to, for do_syscall_64 a fixed spot in entry_SYSCALL_64
             addr_t ret_addr = drakvuf_get_function_return_address(drakvuf, info);
             if (ret_addr)
-                this->track_syscall_return(drakvuf, info, ret_addr, syscall_num,
-                    info->trap->breakpoint.module, syscall_def->display_name,
+                this->track_syscall_return(drakvuf, info, ret_addr, call.num,
+                    info->trap->breakpoint.module, call.unknown.empty() ? call.sc->display_name : nullptr,
                     this->result_va_of(info, pt_regs_addr));
         }
         return VMI_EVENT_RESPONSE_NONE;
     }
 
-    auto hook = this->createReturnHook<linux_syscall_data>(info, &linux_syscalls::linux_ret_cb, syscall_def->display_name);
+    auto hook = this->createReturnHook<linux_syscall_data>(info, &linux_syscalls::linux_ret_cb, call.sc->display_name);
     if (!hook)
         return VMI_EVENT_RESPONSE_NONE;
 
     auto ret_params = libhook::GetTrapParams<linux_syscall_data>(hook->trap_);
     ret_params->setResultCallParams(drakvuf, info);
-    ret_params->num = syscall_num;
-    ret_params->type = syscall_type;
-    ret_params->sc = syscall_def;
+    ret_params->num = call.num;
+    ret_params->type = call.type;
+    ret_params->sc = call.sc;
     ret_params->result_va = this->result_va_of(info, pt_regs_addr);
 
     auto hookID = make_hook_id(info, ret_params->target_rsp);
