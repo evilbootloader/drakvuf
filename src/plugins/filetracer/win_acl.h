@@ -112,8 +112,9 @@
 /* Represents SID as string
  *
  * buffer Pointer to buffer with SID structure
+ * buffer_size How much of it there is
  */
-std::string parse_sid(const uint8_t buffer[]);
+std::string parse_sid(const uint8_t buffer[], uint64_t buffer_size);
 
 /* Represents SID as string.
  *
@@ -127,6 +128,17 @@ std::string parse_sid(const uint8_t buffer[]);
  * Note. User should provide an SID address through ctx parameter.
  */
 std::string read_sid(vmi_instance_t vmi, access_context_t* ctx, size_t* offsets);
+
+// Of one list. Windows' own have some ten; the guest can write 16000 into one
+static constexpr size_t MAX_ACES = 256;
+
+/* Represents the entries of an ACL as string.
+ *
+ * aces What follows the header of the ACL, NULL when it could not be read.
+ * ace_count How many there are by the header. Those that are not in the buffer,
+ * or past MAX_ACES, have one entry together that says how many they are.
+ */
+std::string parse_acl(const uint8_t aces[], size_t aces_size, size_t ace_count, std::string base_name, output_format_t format);
 
 /* Represents ACL of object as string.
  *

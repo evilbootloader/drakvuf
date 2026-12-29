@@ -1,0 +1,126 @@
+#include "win_acl.h"
+
+#include <sys/mman.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <check.h>
+
+using bytes = std::vector<uint8_t>;
+
+// An entry that lets one SID have everything. `size` is what its header says.
+static bytes ace(uint8_t type, uint16_t size, const std::vector<uint32_t>& authorities)
+{
+    bytes made = { type, 0, static_cast<uint8_t>(size), static_cast<uint8_t>(size >> 8), 0, 0, 0, 0x10 };
+    const bytes sid = { 1, static_cast<uint8_t>(authorities.size()), 0, 0, 0, 0, 0, 5 };
+    made.insert(made.end(), sid.begin(), sid.end());
+    for (uint32_t authority : authorities)
+        for (int i = 0; i < 4; i++)
+            made.push_back(authority >> 8 * i);
+    return made;
+}
+
+static bytes operator+(bytes a, const bytes& b)
+{
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+// With nothing after it that could be read
+static std::string parse(const bytes& aces, size_t count)
+{
+    static const size_t PAGE = 4096, SIZE = 32 * PAGE;
+    static uint8_t* const area = static_cast<uint8_t*>(mmap(nullptr, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ck_assert(area != MAP_FAILED);
+    ck_assert_int_eq(mprotect(area + SIZE - PAGE, PAGE, PROT_NONE), 0);
+    uint8_t* const at = area + SIZE - PAGE - aces.size();
+    if (!aces.empty())
+        memcpy(at, aces.data(), aces.size());
+    return parse_acl(at, aces.size(), count, "Dacl", OUTPUT_JSON);
+}
+
+static void same(const std::string& is, const std::string& should)
+{
+    ck_assert_str_eq(is.c_str(), should.c_str());
+}
+
+static std::string entry(const std::string& type, const std::string& mask, const std::string& sid)
+{
+    return "{\"Type\" : \"" + type + "\",\"AccessMask\" : \"" + mask + "\",\"SID\" : \"" + sid + "\"}";
+}
+
+static const std::string ALLOWED = entry("ACCESS_ALLOWED_ACE_TYPE", "GENERIC_ALL", "S-1-5-21-7");
+
+START_TEST(test_list_is_whole)
+{
+    const auto one = ace(0, 24, { 21, 7 });
+    same(parse(one, 1), "\"Dacl\": [" + ALLOWED + "]");
+    same(parse(one + one, 2), "\"Dacl\": [" + ALLOWED + "," + ALLOWED + "]");
+    // Room after the last one, and an entry with more than its SID
+    same(parse(one + bytes(300), 1), "\"Dacl\": [" + ALLOWED + "]");
+    same(parse(ace(0, 32, { 21, 7 }) + bytes(8) + one, 2), "\"Dacl\": [" + ALLOWED + "," + ALLOWED + "]");
+    // Nobody may do anything
+    same(parse({}, 0), "\"Dacl\": []");
+}
+END_TEST
+
+START_TEST(test_entry_is_not_read_past_its_end)
+{
+    const auto one = ace(0, 24, { 21, 7 });
+    const auto missing = [](int n)
+    {
+        return entry("(" + std::to_string(n) + " not read)", "", "");
+    };
+
+    // Every length that the list can have in its last entry
+    for (size_t size = 0; size < one.size(); size++)
+        same(parse(one + bytes(one.begin(), one.begin() + size), 2), "\"Dacl\": [" + ALLOWED + "," + missing(1) + "]");
+    // An entry that says it is shorter than its type, longer than the list, or nothing
+    same(parse(ace(0, 4, { 21, 7 }), 3), "\"Dacl\": [" + missing(3) + "]");
+    same(parse(ace(0, 25, { 21, 7 }), 1), "\"Dacl\": [" + missing(1) + "]");
+    same(parse(ace(0, 0, { 21, 7 }), 1), "\"Dacl\": [" + missing(1) + "]");
+    // One with two GUIDs, whose SID is further on
+    same(parse(ace(5, 24, { 21, 7 }), 1), "\"Dacl\": [" + missing(1) + "]");
+    // A SID with more parts than the entry has
+    auto longer = one;
+    longer[9] = 255;
+    same(parse(longer, 1), "\"Dacl\": [" + ALLOWED + "]");
+    // Not in memory
+    same(parse_acl(nullptr, 0, 2, "Dacl", OUTPUT_JSON), "\"Dacl\": [" + missing(2) + "]");
+}
+END_TEST
+
+START_TEST(test_list_has_a_limit)
+{
+    bytes many;
+    for (int i = 0; i < 2000; i++)
+        many = std::move(many) + ace(0, 24, { 21, 7 });
+    const auto text = parse(many, 2000);
+    ck_assert_uint_lt(text.size(), (MAX_ACES + 1) * 100);
+    ck_assert(text.find("(1744 not read)") != std::string::npos);
+    ck_assert(parse(many, MAX_ACES).find("not read") == std::string::npos);
+}
+END_TEST
+
+static Suite* filetracer_suite(void)
+{
+    Suite* s = suite_create("filetracer");
+    TCase* tc_core = tcase_create("Core");
+    tcase_add_test(tc_core, test_list_is_whole);
+    tcase_add_test(tc_core, test_entry_is_not_read_past_its_end);
+    tcase_add_test(tc_core, test_list_has_a_limit);
+    suite_add_tcase(s, tc_core);
+    return s;
+}
+
+int main(void)
+{
+    SRunner* sr = srunner_create(filetracer_suite());
+    srunner_run_all(sr, CK_NORMAL);
+    const int failed = srunner_ntests_failed(sr);
+    srunner_free(sr);
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
+}

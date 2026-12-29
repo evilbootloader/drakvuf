@@ -106,6 +106,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <vector>
 
 #include "private.h"
 #include "win_acl.h"
@@ -149,11 +150,12 @@ enum
 
 #define REGISTER_ACE_PARSER(ACE) \
             case ACE##_TYPE: {\
+                if (ace_size < offsetof(struct ACE, SidStart)) \
+                    return false; \
                 auto ace = reinterpret_cast<const struct ACE*>(header); \
                 type = #ACE "_TYPE"; \
                 mask = parse_flags(ace->Mask, generic_ar, format); \
-                auto bytes_left = aces.get() + aces_size - ace_ptr - offsetof(struct ACE, SidStart); \
-                sid = parse_sid(ace_ptr + offsetof(struct ACE, SidStart), bytes_left); \
+                sid = parse_sid(ace_ptr + offsetof(struct ACE, SidStart), ace_size - offsetof(struct ACE, SidStart)); \
                 break; }\
 
 static const flags_str_t ace_types =
@@ -509,31 +511,50 @@ std::string read_sid(vmi_instance_t vmi, access_context_t* ctx, size_t* offsets)
     return parse_sid(buffer.get(), sid_size);
 }
 
-string read_acl(vmi_instance_t vmi, access_context_t* ctx, size_t* offsets, string base_name, output_format_t format)
+// One entry of the list. False when it does not have what its type says, or is not all there.
+static bool parse_ace(const uint8_t* ace_ptr, size_t bytes_left, output_format_t format, size_t& ace_size, string& type, string& mask, string& sid)
+{
+    if (bytes_left < sizeof(struct ACE_HEADER))
+        return false;
+
+    auto header = reinterpret_cast<const struct ACE_HEADER*>(ace_ptr);
+    ace_size = header->size;
+    if (ace_size < sizeof(struct ACE_HEADER) || ace_size > bytes_left)
+        return false;
+
+    switch (header->type)
+    {
+            REGISTER_ACE_PARSER(ACCESS_ALLOWED_ACE)
+            REGISTER_ACE_PARSER(ACCESS_DENIED_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_AUDIT_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_ALARM_ACE)
+            REGISTER_ACE_PARSER(ACCESS_ALLOWED_OBJECT_ACE)
+            REGISTER_ACE_PARSER(ACCESS_DENIED_OBJECT_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_AUDIT_OBJECT_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_ALARM_OBJECT_ACE)
+            REGISTER_ACE_PARSER(ACCESS_ALLOWED_CALLBACK_ACE)
+            REGISTER_ACE_PARSER(ACCESS_DENIED_CALLBACK_ACE)
+            REGISTER_ACE_PARSER(ACCESS_ALLOWED_CALLBACK_OBJECT_ACE)
+            REGISTER_ACE_PARSER(ACCESS_DENIED_CALLBACK_OBJECT_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_AUDIT_CALLBACK_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_ALARM_CALLBACK_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_AUDIT_CALLBACK_OBJECT_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_ALARM_CALLBACK_OBJECT_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_MANDATORY_LABEL_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_RESOURCE_ATTRIBUTE_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_SCOPED_POLICY_ID_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_PROCESS_TRUST_LABEL_ACE)
+            REGISTER_ACE_PARSER(SYSTEM_ACCESS_FILTER_ACE)
+
+        default:
+            break;
+    }
+    return true;
+}
+
+string parse_acl(const uint8_t aces[], size_t aces_size, size_t ace_count, string base_name, output_format_t format)
 {
     stringstream fmt;
-
-    const addr_t pacl = ctx->addr;
-
-    size_t ace_count = 0;
-    ctx->addr = pacl + offsets[_ACL_AceCount];
-    if ( VMI_SUCCESS != vmi_read_8(vmi, ctx, reinterpret_cast<uint8_t*>(&ace_count)) || 0 == ace_count)
-        return std::string();
-
-    const size_t ACL_SIZE = 8;
-    uint8_t acl_size = 0;
-    ctx->addr = pacl + offsets[_ACL_AclSize];
-    if ( VMI_SUCCESS != vmi_read_8(vmi, ctx, &acl_size) || ACL_SIZE >= acl_size )
-        return std::string();
-
-    const uint8_t aces_size = acl_size - ACL_SIZE;
-    std::unique_ptr<uint8_t[]> aces(new uint8_t[aces_size] {0});
-    auto ace_ptr = aces.get();
-    ctx->addr = pacl + ACL_SIZE;
-    size_t bytes_read = 0;
-    if ( VMI_SUCCESS != vmi_read(vmi, ctx, aces_size, ace_ptr, &bytes_read) ||
-        aces_size != bytes_read)
-        return string();
 
     // manual work done, may arise issues
     switch (format)
@@ -557,48 +578,24 @@ string read_acl(vmi_instance_t vmi, access_context_t* ctx, size_t* offsets, stri
             break;
     }
 
-    size_t aces_read = 0;
-    while (ace_ptr < aces.get() + aces_size && aces_read < ace_count)
+    size_t offset = 0;
+    for (size_t aces_read = 0; aces_read < ace_count; aces_read++)
     {
-        auto header = reinterpret_cast<const struct ACE_HEADER*>(ace_ptr);
-        auto ace_size = static_cast<size_t>(header->size);
+        size_t ace_size = 0;
         string type;
         string mask;
         string sid;
 
-        switch (header->type)
-        {
-                REGISTER_ACE_PARSER(ACCESS_ALLOWED_ACE)
-                REGISTER_ACE_PARSER(ACCESS_DENIED_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_AUDIT_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_ALARM_ACE)
-                REGISTER_ACE_PARSER(ACCESS_ALLOWED_OBJECT_ACE)
-                REGISTER_ACE_PARSER(ACCESS_DENIED_OBJECT_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_AUDIT_OBJECT_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_ALARM_OBJECT_ACE)
-                REGISTER_ACE_PARSER(ACCESS_ALLOWED_CALLBACK_ACE)
-                REGISTER_ACE_PARSER(ACCESS_DENIED_CALLBACK_ACE)
-                REGISTER_ACE_PARSER(ACCESS_ALLOWED_CALLBACK_OBJECT_ACE)
-                REGISTER_ACE_PARSER(ACCESS_DENIED_CALLBACK_OBJECT_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_AUDIT_CALLBACK_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_ALARM_CALLBACK_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_AUDIT_CALLBACK_OBJECT_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_ALARM_CALLBACK_OBJECT_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_MANDATORY_LABEL_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_RESOURCE_ATTRIBUTE_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_SCOPED_POLICY_ID_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_PROCESS_TRUST_LABEL_ACE)
-                REGISTER_ACE_PARSER(SYSTEM_ACCESS_FILTER_ACE)
-
-            default:
-                break;
-        }
+        const bool whole = aces && aces_read < MAX_ACES && parse_ace(aces + offset, aces_size - offset, format, ace_size, type, mask, sid);
+        // In the place of the ones that are missing: without a word the list would look complete
+        if (!whole)
+            type = "(" + std::to_string(ace_count - aces_read) + " not read)", mask.clear(), sid.clear();
 
         // manual work done, may arise issues
         switch (format)
         {
             case OUTPUT_CSV:
-                if (ace_ptr != aces.get())
+                if (aces_read)
                     fmt << ',';
                 fmt << type << ',' << hex << showbase << mask << ',' << sid;
                 break;
@@ -611,7 +608,7 @@ string read_acl(vmi_instance_t vmi, access_context_t* ctx, size_t* offsets, stri
                 break;
 
             case OUTPUT_JSON:
-                if (ace_ptr != aces.get())
+                if (aces_read)
                     fmt << ',';
                 fmt << "{\"Type\" : \"" << type << "\",\"AccessMask\" : \"" << hex << showbase << mask << "\",\"SID\" : \"" << sid << "\"}";
                 break;
@@ -622,19 +619,9 @@ string read_acl(vmi_instance_t vmi, access_context_t* ctx, size_t* offsets, stri
                 break;
         }
 
-        // Signed-pointer overflow is UB the compiler folds to false (so
-        // newer clang flags this with -Wtautological-compare). Do the
-        // arithmetic in uintptr_t so the wrap-around check is defined
-        // and actually catches an adversarial ace_size from the guest.
-        if (0 == ace_size ||
-            reinterpret_cast<uintptr_t>(ace_ptr) + ace_size < reinterpret_cast<uintptr_t>(ace_ptr))
-        {
-            PRINT_DEBUG("WARNING! Incorrect ACE size %ld\n", ace_size);
+        if (!whole)
             break;
-        }
-
-        ace_ptr += ace_size;
-        aces_read += 1;
+        offset += ace_size;
     }
 
     // manual work done, may arise issues
@@ -655,4 +642,29 @@ string read_acl(vmi_instance_t vmi, access_context_t* ctx, size_t* offsets, stri
     }
 
     return fmt.str();
+}
+
+string read_acl(vmi_instance_t vmi, access_context_t* ctx, size_t* offsets, string base_name, output_format_t format)
+{
+    const addr_t pacl = ctx->addr;
+
+    uint16_t ace_count = 0;
+    ctx->addr = pacl + offsets[_ACL_AceCount];
+    // How many there are is not known then, but that there is a list
+    if ( VMI_SUCCESS != vmi_read_16(vmi, ctx, &ace_count) )
+        return parse_acl(nullptr, 0, 1, base_name, format);
+
+    const size_t ACL_SIZE = 8;
+    uint16_t acl_size = 0;
+    ctx->addr = pacl + offsets[_ACL_AclSize];
+    if ( VMI_SUCCESS != vmi_read_16(vmi, ctx, &acl_size) || acl_size < ACL_SIZE )
+        return parse_acl(nullptr, 0, ace_count, base_name, format);
+
+    std::vector<uint8_t> aces(acl_size - ACL_SIZE);
+    ctx->addr = pacl + ACL_SIZE;
+    size_t bytes_read = 0;
+    if ( !aces.empty() && (VMI_SUCCESS != vmi_read(vmi, ctx, aces.size(), aces.data(), &bytes_read) || aces.size() != bytes_read) )
+        return parse_acl(nullptr, 0, ace_count, base_name, format);
+
+    return parse_acl(aces.data(), aces.size(), ace_count, base_name, format);
 }

@@ -527,5 +527,16 @@ if check.found()
             )
             test('unixsocketmon_check', unixsocketmon_check)
         endif
+
+        if get_option('plugin-filetracer')
+            filetracer_check = executable('filetracer_check',
+                sources : ['filetracer/check.cpp', 'filetracer/win_acl.cpp'],
+                include_directories : incdir,
+                dependencies : [deps, plugin_utils_dep, check],
+                link_with : libdrakvuf,
+                install : false
+            )
+            test('filetracer_check', filetracer_check)
+        endif
     endif
 endif

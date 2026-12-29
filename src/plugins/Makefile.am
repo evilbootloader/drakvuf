@@ -549,6 +549,13 @@ unixsocketmon_check_CFLAGS = $(CHECK_CFLAGS)
 unixsocketmon_check_LDADD = $(CHECK_LIBS)
 endif
 
+if PLUGIN_FILETRACER
+check_PROGRAMS += filetracer/check
+filetracer_check_SOURCES = filetracer/check.cpp
+filetracer_check_CFLAGS = $(CHECK_CFLAGS)
+filetracer_check_LDADD = $(CHECK_LIBS) filetracer/win_acl.lo plugin_utils.lo
+endif
+
 # Unit tests for output format
 check_PROGRAMS += output_format/check
 output_format_check_SOURCES = output_format/check.cpp

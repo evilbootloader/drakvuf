@@ -257,41 +257,36 @@ std::tuple<bool, win_objattrs_t> win_filetracer::objattr_read(drakvuf_t drakvuf,
         if ( VMI_SUCCESS == vmi_read_16(vmi, &ctx, &se_ctrl) )
             security_flags = parse_flags(se_ctrl, security_controls, this->m_output_format, "SecurityControl=0");
 
-        // Get owner SID
-        addr_t powner = 0;
-        ctx.addr = security_descriptor + this->offsets[_SECURITY_DESCRIPTOR_Owner];
-        if ( VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &powner) && powner)
+        // The four parts are pointers, or in a self-relative descriptor 32-bit offsets that follow the flags
+        const auto get_part = [&](size_t number, size_t member) -> addr_t
         {
-            ctx.addr = powner;
+            addr_t part = 0;
+            uint32_t offset = 0;
+            if (se_ctrl & SE_SELF_RELATIVE)
+            {
+                ctx.addr = security_descriptor + 4 + 4 * number;
+                return VMI_SUCCESS == vmi_read_32(vmi, &ctx, &offset) && offset ? security_descriptor + offset : 0;
+            }
+            ctx.addr = security_descriptor + this->offsets[member];
+            return VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &part) ? part : 0;
+        };
+
+        // Get owner SID
+        if ( (ctx.addr = get_part(0, _SECURITY_DESCRIPTOR_Owner)) )
             owner = read_sid(vmi, &ctx, this->offsets.data());
-        }
 
         // Get group SID
-        addr_t pgroup = 0;
-        ctx.addr = security_descriptor + this->offsets[_SECURITY_DESCRIPTOR_Group];
-        if ( VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &pgroup) && pgroup)
-        {
-            ctx.addr = pgroup;
+        if ( (ctx.addr = get_part(1, _SECURITY_DESCRIPTOR_Group)) )
             group = read_sid(vmi, &ctx, this->offsets.data());
-        }
 
+        // The kernel looks at a list only when the flags say that there is one
         // Get DACL
-        addr_t pdacl = 0;
-        ctx.addr = security_descriptor + this->offsets[_SECURITY_DESCRIPTOR_Dacl];
-        if ( VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &pdacl) && pdacl)
-        {
-            ctx.addr = pdacl;
+        if ( se_ctrl & SE_DACL_PRESENT && (ctx.addr = get_part(3, _SECURITY_DESCRIPTOR_Dacl)) )
             dacl = read_acl(vmi, &ctx, this->offsets.data(), "Dacl", this->m_output_format);
-        }
 
         // Get SACL
-        addr_t psacl = 0;
-        ctx.addr = security_descriptor + this->offsets[_SECURITY_DESCRIPTOR_Sacl];
-        if ( VMI_SUCCESS == vmi_read_addr(vmi, &ctx, &psacl) && psacl)
-        {
-            ctx.addr = psacl;
+        if ( se_ctrl & SE_SACL_PRESENT && (ctx.addr = get_part(2, _SECURITY_DESCRIPTOR_Sacl)) )
             sacl = read_acl(vmi, &ctx, this->offsets.data(), "Sacl", this->m_output_format);
-        }
     }
 
     uint32_t obj_attr = 0;
