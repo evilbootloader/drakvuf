@@ -311,6 +311,9 @@ static std::string protocol_string(uint16_t protocol)
 {
     switch (protocol)
     {
+        // Multipath TCP (IPPROTO_MPTCP), which with a peer that does not have it is
+        // TCP. Any program can ask for it, and those that look for TCP mean it too
+        case 262:
         case IPPROTO_TCP:
             return "TCP";
         case IPPROTO_UDP:
