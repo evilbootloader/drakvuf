@@ -668,22 +668,68 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
 }
 
 
+/*
+ * NTSTATUS NtCreateSection(
+ *  PHANDLE            SectionHandle,
+ *  ACCESS_MASK        DesiredAccess,
+ *  POBJECT_ATTRIBUTES ObjectAttributes,
+ *  PLARGE_INTEGER     MaximumSize,
+ *  ULONG              SectionPageProtection,
+ *  ULONG              AllocationAttributes,
+ *  HANDLE             FileHandle
+ * );
+ *
+ * NtCreateSectionEx has two arguments more after these. What is written through a view of
+ * the section is a write to memory that no hook sees, so the file is copied when it is closed.
+ * The access asked for is no condition: a duplicate of the handle can have more.
+ */
 event_response_t win_fileextractor::createsection_cb(drakvuf_t,
     drakvuf_trap_info_t* info)
 {
     if (this->is_stopping())
         return VMI_EVENT_RESPONSE_NONE;
 
-    vmi_lock_guard vmi(drakvuf);
+    // A view cannot be written to beyond what this allows, and one of an image not into the file
+    uint32_t protection = drakvuf_get_function_argument(drakvuf, info, 5);
+    if (!(protection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
+        return VMI_EVENT_RESPONSE_NONE;
 
     handle_t handle = drakvuf_get_function_argument(drakvuf, info, 7);
-    uint32_t access_mask = drakvuf_get_function_argument(drakvuf, info, 2);
+    if (!is_handle_valid(handle) || (drakvuf_get_function_argument(drakvuf, info, 6) & SEC_IMAGE))
+        return VMI_EVENT_RESPONSE_NONE;
 
-    if ( is_handle_valid(handle) &&
-        (0x2 & access_mask) ) // SECTION_MAP_WRITE
-        get_task(vmi, info, handle, task_t::task_reason::write);
-
+    follow_unseen_change(info, handle, task_t::task_reason::createsection);
     return VMI_EVENT_RESPONSE_NONE;
+}
+
+// Writes from many buffers at once. Its arguments are NtWriteFile's, but for a list of the buffers.
+event_response_t win_fileextractor::writefilegather_cb(drakvuf_t,
+    drakvuf_trap_info_t* info)
+{
+    if (!this->is_stopping())
+        follow_unseen_change(info, drakvuf_get_function_argument(drakvuf, info, 1), task_t::task_reason::write);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+// NtCopyFileChunk(SourceHandle, DestHandle, ...), since Windows 11 22H2: the data does not leave the kernel
+event_response_t win_fileextractor::copyfilechunk_cb(drakvuf_t,
+    drakvuf_trap_info_t* info)
+{
+    if (!this->is_stopping())
+        follow_unseen_change(info, drakvuf_get_function_argument(drakvuf, info, 2), task_t::task_reason::write);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+// The file is or will be written to in a way that has no data here: it is copied at its last close
+void win_fileextractor::follow_unseen_change(drakvuf_trap_info_t* info, handle_t handle,
+    task_t::task_reason reason)
+{
+    if (!is_handle_valid(handle))
+        return;
+
+    vmi_lock_guard vmi(drakvuf);
+    if (auto task = get_task(vmi, info, handle, reason))
+        task->changed_unseen = true;
 }
 
 //
@@ -1403,6 +1449,29 @@ bool win_fileextractor::is_handle_of(drakvuf_trap_info_t* info, const task_t& ta
     return false;
 }
 
+// Whether a program has a section of the file, or a view of one, when its last handle is closed. It can
+// write to the file with it still. Whose it is and whether it is for writing is not known.
+bool win_fileextractor::is_still_mapped(vmi_instance_t vmi, drakvuf_trap_info_t* info, const task_t& task)
+{
+    if (!this->user_references)
+        return false;
+
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3,
+        .addr = task.file_obj + this->offsets[FILE_OBJECT_SECTIONOBJECTPOINTER]
+    );
+    addr_t pointers = 0, area = 0;
+    uint32_t references = 0;
+    if (VMI_SUCCESS != vmi_read_addr(vmi, &ctx, &pointers) || !pointers)
+        return false;
+    ctx.addr = pointers + this->offsets[SECTIONOBJECTPOINTER_DATASECTIONOBJECT];
+    if (VMI_SUCCESS != vmi_read_addr(vmi, &ctx, &area) || !area)
+        return false;
+    ctx.addr = area + this->user_references;
+    return VMI_SUCCESS == vmi_read_32(vmi, &ctx, &references) && references;
+}
+
 bool win_fileextractor::get_file_object_handle_count(drakvuf_trap_info_t* info,
     addr_t file,
     uint64_t* handle_count)
@@ -1681,6 +1750,19 @@ void win_fileextractor::print_extraction_failure(drakvuf_trap_info_t* info,
 {
     fmt::print(this->format, "fileextractor_fail", drakvuf, info,
         keyval("FileName", fmt::Estr(filename)),
+        keyval("Message", fmt::Qstr(message))
+    );
+}
+
+// As above, of a file that is given up in another process's event, or in none
+void win_fileextractor::print_task_failure(const task_t& task, const char* message)
+{
+    fmt::print(this->format, "fileextractor_fail", drakvuf, nullptr,
+        keyval("TimeStamp", TimeVal{UNPACK_TIMEVAL(g_get_real_time())}),
+        keyval("PID", fmt::Nval(task.pid)),
+        keyval("PPID", fmt::Nval(task.ppid)),
+        keyval("ProcessName", fmt::Estr(task.process_name)),
+        keyval("FileName", fmt::Estr(task.filename)),
         keyval("Message", fmt::Qstr(message))
     );
 }
@@ -2026,6 +2108,9 @@ void win_fileextractor::finish_open_task(task_t& task)
     if (task.error)
         return;
 
+    if (task.changed_unseen && !task.extracted)
+        print_task_failure(task, "The file was written to without NtWriteFile, and no close of it was seen; the file is not extracted");
+
     calc_checksum(task);
     update_file_metadata(nullptr, task);
     print_plugin_close_information(nullptr, task);
@@ -2261,7 +2346,14 @@ void win_fileextractor::close_cb_handle_unextracted(drakvuf_trap_info_t* info,
     //
     // The return of a call that was injected here comes to this function too:
     // it goes on with the extraction and must not start it anew.
-    if (task->reason == task_t::task_reason::write && !task->injection_in_flight())
+    // A change that no hook has the data of may not have set the flag: a write through a view does not.
+    if (task->changed_unseen && !task->injection_in_flight())
+    {
+        task->stage(task_t::stage_t::pending);
+        if (is_still_mapped(vmi, info, *task))
+            mark_incomplete(info, *task, "The file is still mapped for writing at its last close; the copy is incomplete");
+    }
+    else if (task->reason == task_t::task_reason::write && !task->injection_in_flight())
     {
         uint64_t current_flags = task->fo_flags;
         if (!current_flags)
@@ -2555,6 +2647,10 @@ win_fileextractor::win_fileextractor(drakvuf_t drakvuf,
     else
         this->mmpte_size = 8;
 
+    // Not needed to copy a file
+    if ( !drakvuf_get_kernel_struct_member_rva(drakvuf, "_CONTROL_AREA", "NumberOfUserReferences", &this->user_references) )
+        this->user_references = 0;
+
     if (this->hash_size)
         this->hash_size = this->hash_size*1024*1024;
     if (this->extract_size)
@@ -2602,7 +2698,11 @@ win_fileextractor::win_fileextractor(drakvuf_t drakvuf,
     this->setinformation_hook = createSyscallHook("NtSetInformationFile", &win_fileextractor::setinformation_cb);
     this->writefile_hook = createSyscallHook("NtWriteFile", &win_fileextractor::writefile_cb);
     this->close_hook = createSyscallHook("NtClose", &win_fileextractor::close_cb);
-    this->createsection_hook = createSyscallHook("ZwCreateSection", &win_fileextractor::createsection_cb);
+    this->createsection_hook = createSyscallHook("NtCreateSection", &win_fileextractor::createsection_cb);
+    // Not in every version of Windows
+    this->createsectionex_hook = createSyscallHook("NtCreateSectionEx", &win_fileextractor::createsection_cb);
+    this->copyfilechunk_hook = createSyscallHook("NtCopyFileChunk", &win_fileextractor::copyfilechunk_cb);
+    this->writefilegather_hook = createSyscallHook("NtWriteFileGather", &win_fileextractor::writefilegather_cb);
     this->createfile_hook = createSyscallHook("NtCreateFile", &win_fileextractor::createfile_cb);
     this->openfile_hook = createSyscallHook("NtOpenFile", &win_fileextractor::openfile_cb);
     this->delete_process_hook = createSyscallHook("PspProcessDelete", &win_fileextractor::delete_process_cb);

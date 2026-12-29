@@ -149,6 +149,7 @@ private:
 
     std::array<size_t, fileextractor_ns::__OFFSET_MAX> offsets;
     size_t control_area_size = 0;
+    addr_t user_references = 0;     // of a _CONTROL_AREA, 0 when the profile has none
     size_t mmpte_size = 0;
 
     const char* dump_folder;
@@ -167,6 +168,9 @@ private:
     std::unique_ptr<libhook::SyscallHook> writefile_hook;
     std::unique_ptr<libhook::SyscallHook> close_hook;
     std::unique_ptr<libhook::SyscallHook> createsection_hook;
+    std::unique_ptr<libhook::SyscallHook> createsectionex_hook;
+    std::unique_ptr<libhook::SyscallHook> writefilegather_hook;
+    std::unique_ptr<libhook::SyscallHook> copyfilechunk_hook;
     std::unique_ptr<libhook::SyscallHook> createfile_hook;
     std::unique_ptr<libhook::SyscallHook> openfile_hook;
     std::unique_ptr<libhook::SyscallHook> delete_process_hook;
@@ -193,6 +197,9 @@ private:
     void writefile_cb_impl(drakvuf_t, drakvuf_trap_info_t*, task_t&, uint64_t, uint64_t);
     event_response_t close_cb(drakvuf_t, drakvuf_trap_info_t*);
     event_response_t createsection_cb (drakvuf_t, drakvuf_trap_info_t*);
+    event_response_t writefilegather_cb(drakvuf_t, drakvuf_trap_info_t*);
+    event_response_t copyfilechunk_cb(drakvuf_t, drakvuf_trap_info_t*);
+    void follow_unseen_change(drakvuf_trap_info_t*, handle_t, task_t::task_reason);
     event_response_t createfile_cb (drakvuf_t, drakvuf_trap_info_t*);
     event_response_t openfile_cb (drakvuf_t, drakvuf_trap_info_t*);
     event_response_t delete_process_cb(drakvuf_t, drakvuf_trap_info_t*);
@@ -228,6 +235,7 @@ private:
     /* Routines */
     addr_t get_file_object(drakvuf_trap_info_t*, handle_t);
     bool is_handle_of(drakvuf_trap_info_t*, const task_t&);
+    bool is_still_mapped(vmi_instance_t, drakvuf_trap_info_t*, const task_t&);
     bool get_file_object_handle_count(drakvuf_trap_info_t*,
         addr_t file,
         uint64_t* handle_count);
@@ -277,6 +285,7 @@ private:
     void print_file_information(drakvuf_trap_info_t*, task_t&);
     void print_plugin_close_information(drakvuf_trap_info_t*, task_t&);
     void print_extraction_failure(drakvuf_trap_info_t* info, const std::string& filename, const std::string& message);
+    void print_task_failure(const task_t&, const char* message);
     void print_extraction_exclusion(drakvuf_trap_info_t* info, const std::string& filename);
 
     task_t* find_returning_task(drakvuf_trap_info_t*);

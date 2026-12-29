@@ -184,6 +184,9 @@ namespace fileextractor_ns
 #define WRITE_ACCESS ( FILE_WRITE_DATA | GENERIC_ALL | GENERIC_WRITE )
 #define FILE_WRITE_TO_END_OF_FILE 0xffffffff
 #define FILE_USE_FILE_POINTER_POSITION 0xfffffffe
+#define PAGE_READWRITE 0x04
+#define PAGE_EXECUTE_READWRITE 0x40
+#define SEC_IMAGE 0x1000000
 
 enum file_disposition_information_ex_flags : uint32_t
 {
@@ -422,6 +425,7 @@ public:
     bool extracted{false}; // indicates whether the file has been extracted from the guest system.
     bool append{false};    // indicates whether the file was opened with only the FILE_APPEND_DATA flag. If so, ByteOffset is ignored.
     bool closed{false};    // indicates whether the file handle was closed.
+    bool changed_unseen{false};    // the file has or may get data that no hook sees: only a new copy of all of it has it
     bool error{false};    // indicates whether error occurred.
 
     // Other threads' operations on the handle while an injected call of the task is in
