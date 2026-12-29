@@ -1057,18 +1057,16 @@ win_fileextractor::error win_fileextractor::dispatch_mapview(
         }
 
         // TODO Why to allocate pool at this stage? May be earlier?
-        addr_t pool = find_pool();
-        if (!pool)
+        // The task has one already from its second chunk on
+        if (!task.pool)
+            task.pool = pools.take();
+        if (!task.pool)
         {
             if (!inject_allocate_pool(info, vmi, task))
                 return error::error;
         }
-        else
-        {
-            task.pool = pool;
-            if (!inject_memcpy(info, vmi, task))
-                return error::error;
-        }
+        else if (!inject_memcpy(info, vmi, task))
+            return error::error;
     }
 
     return error::success;
@@ -1081,9 +1079,8 @@ win_fileextractor::error win_fileextractor::dispatch_allocate_pool(
 {
     if (info->regs->rax)
     {
-        this->pools[info->regs->rax] = true;
-
         task.pool = info->regs->rax;
+        pools.add_taken(task.pool);
         // TODO Check why I have done in old version?
         // if (!inject_unmapview(info, vmi, task))
         //     return error::error;
@@ -1984,28 +1981,6 @@ uint64_t win_fileextractor::make_task_id(task_t& task)
     return make_task_id(task.pid, task.handle);
 }
 
-void win_fileextractor::free_pool(addr_t va)
-{
-    for (auto pool: pools)
-        if (va == pool.first)
-        {
-            pool.second = true;
-            return;
-        }
-}
-
-addr_t win_fileextractor::find_pool()
-{
-    for (auto pool: pools)
-        if (pool.second)
-        {
-            pool.second = false;
-            return pool.first;
-        }
-
-    return 0;
-}
-
 void win_fileextractor::free_resources(drakvuf_trap_info_t* info, task_t& task)
 {
     PRINT_DEBUG(
@@ -2017,7 +1992,7 @@ void win_fileextractor::free_resources(drakvuf_trap_info_t* info, task_t& task)
     // registers are an earlier one's
     if (task.on_return)
         drakvuf_vmi_response_set_gpr_registers(drakvuf, info, &task.target.regs, true);
-    free_pool(task.pool);
+    pools.give_back(task.pool);
 }
 
 void win_fileextractor::remove_task(drakvuf_trap_info_t* info, task_t& task,

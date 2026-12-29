@@ -105,6 +105,8 @@
 #ifndef FILEDELETE_PRIVATE_H
 #define FILEDELETE_PRIVATE_H
 
+#include <map>
+
 #include "../plugin_utils.h"
 
 /*
@@ -271,6 +273,42 @@ static const flags_str_t fo_flags_map =
     REGISTER_FLAG(FO_SKIP_SET_FAST_IO),
     REGISTER_FLAG(FO_INDIRECT_WAIT_OBJECT),
     REGISTER_FLAG(FO_SECTION_MINSTORE_TREATMENT),
+};
+
+// The buffers in the guest's kernel memory that files are copied through. A task has one to itself
+// from its first chunk to its end: what another thread copies there meanwhile would be read as
+// this file's.
+class buffer_pools
+{
+public:
+    // One that nobody uses, 0 when there is none
+    addr_t take()
+    {
+        for (auto& [va, is_free]: pools)
+            if (is_free)
+            {
+                is_free = false;
+                return va;
+            }
+        return 0;
+    }
+
+    // One that was allocated for a task, which uses it
+    void add_taken(addr_t va)
+    {
+        pools[va] = false;
+    }
+
+    // `va` is set to 0: given back twice it would be another task's
+    void give_back(addr_t& va)
+    {
+        if (auto pool = pools.find(va); pool != pools.end())
+            pool->second = true;
+        va = 0;
+    }
+
+private:
+    std::map<addr_t, bool> pools;   // whether it is free
 };
 
 struct task_t

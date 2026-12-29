@@ -142,10 +142,7 @@ private:
     /* Internal data */
     std::unordered_map<task_id, std::unique_ptr<task_t>> tasks;
     bool is32bit{false};
-    // Maps virtual address of buffer to free flag:
-    // * `true` means pools is free;
-    // * `false` otherwise.
-    std::map<addr_t, bool> pools;
+    buffer_pools pools;
 
     std::array<size_t, fileextractor_ns::__OFFSET_MAX> offsets;
     size_t control_area_size = 0;
@@ -257,8 +254,6 @@ private:
     bool dump_mem_to_file(uint64_t cr3, addr_t str, int idx, uint64_t offset, size_t size);
     uint64_t make_task_id(vmi_pid_t pid, handle_t handle);
     uint64_t make_task_id(task_t&);
-    void free_pool(addr_t va);
-    addr_t find_pool();
     void free_resources(drakvuf_trap_info_t*, task_t&);
     void remove_task(drakvuf_trap_info_t*, task_t&,
         const char* fail_msg = nullptr, bool restore_registers = true);

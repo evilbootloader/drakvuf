@@ -503,5 +503,17 @@ if check.found()
             )
             test('regmon_check', regmon_check)
         endif
+
+        if get_option('plugin-fileextractor')
+            # private.h is header-only, so nothing to link against.
+            fileextractor_check = executable('fileextractor_check',
+                sources : 'fileextractor/check.cpp',
+                include_directories : incdir,
+                dependencies : [deps, check],
+                link_with : libdrakvuf,
+                install : false
+            )
+            test('fileextractor_check', fileextractor_check)
+        endif
     endif
 endif
