@@ -821,6 +821,11 @@ static std::optional<fmt::Nval<uint32_t>> printable(const std::optional<uint32_t
     return fmt::Nval(*id);
 }
 
+static bool nt_success(reg_t status)
+{
+    return static_cast<int32_t>(status) >= 0;
+}
+
 static char* get_client_name(drakvuf_t drakvuf, const client_id_t& client)
 {
     char* name = nullptr;
@@ -844,18 +849,21 @@ static event_response_t open_process_return_hook_cb(drakvuf_t drakvuf, drakvuf_t
         .addr = params->process_handle_addr
     );
 
-    vmi_instance_t vmi = drakvuf_lock_and_get_vmi(drakvuf);
-
-    addr_t process_handle;
-    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &process_handle))
-        process_handle = 0;
-
-    drakvuf_release_vmi(drakvuf);
+    // Nothing was opened where the call failed: what is in the variable is the caller's
+    const reg_t status = info->regs->rax;
+    addr_t process_handle = 0;
+    if (nt_success(status))
+    {
+        auto vmi = vmi_lock_guard(drakvuf);
+        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &process_handle))
+            process_handle = 0;
+    }
 
     read_client_id(plugin, drakvuf, info, params->client);
     char* name = get_client_name(drakvuf, params->client);
 
     fmt::print(plugin->m_output_format, "procmon", drakvuf, info,
+        keyval("Status", fmt::Xval(status)),
         keyval("ProcessHandle", fmt::Xval(process_handle)),
         keyval("DesiredAccess", fmt::Xval(params->desired_access)),
         keyval("ObjectAttributes", fmt::Xval(params->object_attributes_addr)),
@@ -913,18 +921,21 @@ static event_response_t open_thread_return_hook_cb(drakvuf_t drakvuf, drakvuf_tr
         .addr = params->thread_handle_addr
     );
 
-    vmi_instance_t vmi = drakvuf_lock_and_get_vmi(drakvuf);
-
-    addr_t thread_handle;
-    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &thread_handle))
-        thread_handle = 0;
-
-    drakvuf_release_vmi(drakvuf);
+    // As for a process
+    const reg_t status = info->regs->rax;
+    addr_t thread_handle = 0;
+    if (nt_success(status))
+    {
+        auto vmi = vmi_lock_guard(drakvuf);
+        if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &thread_handle))
+            thread_handle = 0;
+    }
 
     read_client_id(plugin, drakvuf, info, params->client);
     char* name = get_client_name(drakvuf, params->client);
 
     fmt::print(plugin->m_output_format, "procmon", drakvuf, info,
+        keyval("Status", fmt::Xval(status)),
         keyval("ThreadHandle", fmt::Xval(thread_handle)),
         keyval("DesiredAccess", fmt::Xval(params->desired_access)),
         keyval("ObjectAttributes", fmt::Xval(params->object_attributes_addr)),
