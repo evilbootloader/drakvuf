@@ -113,6 +113,7 @@ static constexpr uint16_t vista_rtm_ver = 6000;
 static constexpr uint16_t win7_sp1_ver = 7601;
 static constexpr uint16_t win8_rtm_ver = 9200;
 
+// How many callbacks there are, not bytes
 static inline size_t get_ci_table_size(vmi_instance_t vmi)
 {
     // Table size is heavily dependent on build version but for win 8.1 and
@@ -190,10 +191,9 @@ static sha256_checksum_t calc_checksum(vmi_instance_t vmi, addr_t address, size_
 {
     sha256_checksum_t out{ 0 };
 
-    auto aligned_size = align_by_page(size);
     auto intra_page_offset = address & (VMI_PS_4KB - 1);
 
-    auto num_pages = aligned_size / VMI_PS_4KB;
+    auto num_pages = align_by_page(intra_page_offset + size) / VMI_PS_4KB;
 
     std::vector<void*> access_ptrs(num_pages, nullptr);
 
@@ -361,7 +361,7 @@ static void initialize_ci_checks(drakvuf_t drakvuf, rootkitmon* plugin, const ro
     // Fill initial values
     if (VMI_SUCCESS != vmi_read_8_va(vmi, plugin->ci_enabled_va, 4, &plugin->ci_enabled) )
         throw -1;
-    plugin->ci_callbacks = calc_checksum(vmi, plugin->ci_callbacks_va, get_ci_table_size(vmi));
+    plugin->ci_callbacks = calc_checksum(vmi, plugin->ci_callbacks_va, get_ci_table_size(vmi) * plugin->guest_ptr_size);
 
     plugin->syscall_hooks.push_back(plugin->createSyscallHook("SeValidateImageHeader", check_cb));
     plugin->syscall_hooks.push_back(plugin->createSyscallHook("SeValidateImageData", check_cb));
@@ -677,7 +677,7 @@ void rootkitmon::check_ci(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
         report(drakvuf, format, "SystemStruct", "Modified", "g_CiEnabled");
     }
 
-    if (this->ci_callbacks != calc_checksum(vmi, this->ci_callbacks_va, get_ci_table_size(vmi)))
+    if (this->ci_callbacks != calc_checksum(vmi, this->ci_callbacks_va, get_ci_table_size(vmi) * this->guest_ptr_size))
     {
         report(drakvuf, format, "SystemStruct", "Modified", "g_CiCallbacks");
     }
