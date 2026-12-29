@@ -452,6 +452,8 @@ static event_response_t usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* i
 
     auto hook = plugin->createReturnHook<RpcmonReturnHookData>(info,
             &rpcmon::usermode_return_hook_cb, target->target_name.data(), drakvuf_get_limited_traps_ttl(drakvuf));
+    if (!hook)
+        return VMI_EVENT_RESPONSE_NONE;
     auto params = libhook::GetTrapParams<RpcmonReturnHookData>(hook->trap_);
 
     params->arguments = std::move(arguments);

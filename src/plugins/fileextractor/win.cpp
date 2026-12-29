@@ -177,6 +177,8 @@ void win_fileextractor::createfile_cb_impl(drakvuf_t,
 {
     auto hook = createReturnHook<createfile_result_t>(info,
             &win_fileextractor::createfile_ret_cb);
+    if (!hook)
+        return;
     auto params = libhook::GetTrapParams<createfile_result_t>(hook->trap_);
     params->handle = handle;
     params->append = append;
