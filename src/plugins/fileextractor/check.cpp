@@ -1,8 +1,13 @@
 #include "plugins/plugins_ex.h"
+#include "plugins/helpers/exclude_matcher.h"
 #include "plugins/helpers/pending_returns.h"
 #include "private.h"
 
+#include <unistd.h>
+
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include <check.h>
@@ -265,6 +270,28 @@ START_TEST(test_changed_buffer_is_seen)
 }
 END_TEST
 
+START_TEST(test_long_name_is_not_excluded)
+{
+    const std::string folder = "\\Program Files (x86)\\Microsoft\\EdgeCore\\";
+    const char pattern[] = "\\\\Program Files \\(x86\\)\\\\Microsoft\\\\EdgeCore\\\\.*\n";
+    gchar* file = nullptr;
+    const int fd = g_file_open_tmp(nullptr, &file, nullptr);
+    ck_assert(fd >= 0);
+    ck_assert_int_eq(write(fd, pattern, strlen(pattern)), strlen(pattern));
+    close(fd);
+    const exclude_matcher exclude(file, "check");
+    unlink(file);
+    g_free(file);
+
+    ck_assert(exclude.match(folder + "a.exe"));
+    ck_assert(!exclude.match("\\Users\\a.exe"));
+    ck_assert(exclude.match(folder + std::string(exclude_matcher::MAX_LENGTH - folder.size(), 'a')));
+    // No stack is deep enough for the last one
+    ck_assert(!exclude.match(folder + std::string(98304, 'a')));
+    ck_assert(!exclude.match(folder + std::string(64 << 20, 'a')));
+}
+END_TEST
+
 static Suite* fileextractor_suite(void)
 {
     Suite* s = suite_create("fileextractor");
@@ -277,6 +304,7 @@ static Suite* fileextractor_suite(void)
     tcase_add_test(tc_core, test_calls_that_never_return_have_a_limit);
     tcase_add_test(tc_core, test_calls_of_an_ended_process_go);
     tcase_add_test(tc_core, test_changed_buffer_is_seen);
+    tcase_add_test(tc_core, test_long_name_is_not_excluded);
     suite_add_tcase(s, tc_core);
     return s;
 }

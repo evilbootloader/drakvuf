@@ -111,6 +111,9 @@
 
 bool exclude_matcher::match(const std::string& str) const
 {
+    if (str.size() > MAX_LENGTH)
+        return false;
+
     for (const auto& re : exclude_list)
     {
         if (regex_match(str, re))

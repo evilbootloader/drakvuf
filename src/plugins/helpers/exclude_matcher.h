@@ -108,6 +108,10 @@
 class exclude_matcher
 {
 public:
+    // std::regex calls itself for each character that `.*` takes, and the guest can give a file a
+    // name of 98 KB: enough for the end of the stack. A longer name than this is never excluded.
+    static constexpr size_t MAX_LENGTH = 4096;
+
     exclude_matcher(const char* exclude_file, const char* plugin);
 
     bool match(const std::string& str) const;
