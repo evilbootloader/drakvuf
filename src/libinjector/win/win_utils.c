@@ -278,7 +278,8 @@ void print_win_injection_info(output_format_t format, const char* file, injector
     const char* process_name = "";
     const char* arguments = "";
 
-    const char* splitter = " ";
+    // Only CreateProcess gets a command line. The others get a path, in which a space is one of the name's
+    const char* splitter = injector->method == INJECT_METHOD_CREATEPROC ? " " : "";
     const char* begin_proc_name = file;
 
     if (file[0] == '"')
