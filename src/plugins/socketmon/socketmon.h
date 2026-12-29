@@ -105,6 +105,7 @@
 #ifndef SOCKETMON_H
 #define SOCKETMON_H
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
@@ -157,6 +158,13 @@ public:
         .ah_cb = nullptr
     };
     bool afd_hooked = false;
+    // How the device a handle is open on is found, and AFD's once it was (is_afd_socket)
+    addr_t object_header_body = 0;
+    addr_t file_object_device = 0;
+    addr_t device_object_driver = 0;
+    addr_t driver_object_name = 0;
+    std::atomic<addr_t> afd_device{ 0 };
+    std::atomic<bool> afd_unknown_said{ false };
     // Where each AFD socket was bound and connected, by process and handle:
     // a listen's local end and a send's remote end. The trap is mt_safe --
     // every device request on the guest passes it -- so these are locked.

@@ -851,6 +851,9 @@ static event_response_t trap_DnsQueryEx_cb(drakvuf_t drakvuf, drakvuf_trap_info_
 #define IOCTL_AFD_START_LISTEN  0x1200B
 #define IOCTL_AFD_SEND          0x1201F
 
+// _FILE_OBJECT.Type
+#define IO_TYPE_FILE            5
+
 // A send's bytes printed at most
 #define AFD_SEND_MAX            4096
 // Buffers of one send summed into its size at most
@@ -875,6 +878,68 @@ static bool is_text(const std::vector<uint8_t>& data)
     {
         return (c >= 0x20 && c < 0x7f) || c == '\t' || c == '\r' || c == '\n';
     });
+}
+
+/*
+ * Whether a handle is open on AFD's device. Winsock opens
+ * \Device\Afd\Endpoint, but AFD makes a socket whatever follows the device,
+ * and what follows is the opener's to choose, as is the name of an ordinary
+ * file: it says nothing. The kernel's FILE_OBJECT has the device. There is
+ * one of AFD, which stays: its address is all that is compared once it is
+ * known, by its driver, or by its own name.
+ */
+static bool is_afd_socket(socketmon* s, drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle)
+{
+    const addr_t process = drakvuf_get_current_process(drakvuf, info);
+    const addr_t object = process ? drakvuf_get_obj_by_handle(drakvuf, process, handle) : 0;
+    if (!object)
+        return false;
+
+    const addr_t file = object + s->object_header_body;
+    addr_t device = 0, driver = 0;
+    {
+        vmi_reader_guard vmi(drakvuf);
+        uint16_t type = 0;
+        if (VMI_SUCCESS != vmi_read_16_va(vmi, file, 0, &type) || type != IO_TYPE_FILE ||
+            VMI_SUCCESS != vmi_read_addr_va(vmi, file + s->file_object_device, 0, &device) || !device)
+            return false;
+
+        const addr_t afd = s->afd_device.load();
+        if (afd)
+            return device == afd;
+
+        if (VMI_SUCCESS != vmi_read_addr_va(vmi, device + s->device_object_driver, 0, &driver))
+            driver = 0;
+    }
+
+    unicode_string_t* name = driver ? drakvuf_read_unicode_va(drakvuf, driver + s->driver_object_name, 0) : nullptr;
+    const bool known = name && name->contents;
+    bool afd = known && !g_ascii_strcasecmp((const char*)name->contents, "\\Driver\\AFD");
+    if (name)
+        vmi_free_unicode_str(name);
+
+    if (!afd)
+    {
+        char* filename = drakvuf_get_filename_from_handle(drakvuf, info, handle);
+        const char* rest = filename && g_str_has_prefix(filename, "\\Device\\Afd") ? filename + strlen("\\Device\\Afd") : nullptr;
+        afd = rest && (!*rest || *rest == '\\');
+        const bool other = filename && g_str_has_prefix(filename, "\\Device\\");
+        g_free(filename);
+
+        // Neither name is in memory. The codes are AFD's, and nobody else is known to use them
+        if (!afd && !other && !known)
+        {
+            if (!s->afd_unknown_said.exchange(true))
+                fmt::print(s->format, "socketmon_fail", drakvuf, info,
+                    keyval("Message", fmt::Qstr("the device of a request with a code of AFD's could not be read: such requests are recorded as AFD's"))
+                );
+            return true;
+        }
+    }
+
+    if (afd)
+        s->afd_device = device;
+    return afd;
 }
 
 /*
@@ -905,12 +970,8 @@ static event_response_t afd_ioctl_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
     if (!input || !input_length)
         return VMI_EVENT_RESPONSE_NONE;
 
-    // A socket is \Device\Afd\Endpoint: the same codes on another device
-    // are another driver's
-    char* filename = drakvuf_get_filename_from_handle(drakvuf, info, handle);
-    const bool afd = filename && g_str_has_suffix(filename, "Endpoint");
-    g_free(filename);
-    if (!afd)
+    // The same codes on another device are another driver's
+    if (!is_afd_socket(s, drakvuf, info, handle))
         return VMI_EVENT_RESPONSE_NONE;
 
     const bool is32 = drakvuf_get_address_width(drakvuf) == 4 || drakvuf_is_wow64(drakvuf, info);
@@ -1248,7 +1309,11 @@ socketmon::socketmon(drakvuf_t drakvuf_, const socketmon_config* c, output_forma
     json_object_put(tcpip_profile_json);
 
     // AFD's requests: optional, the TCP and UDP hooks above stand without them
-    if (drakvuf_get_kernel_symbol_rva(drakvuf, "NtDeviceIoControlFile", &this->afd_trap.breakpoint.rva))
+    if (drakvuf_get_kernel_symbol_rva(drakvuf, "NtDeviceIoControlFile", &this->afd_trap.breakpoint.rva) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "_OBJECT_HEADER", "Body", &this->object_header_body) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "_FILE_OBJECT", "DeviceObject", &this->file_object_device) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "_DEVICE_OBJECT", "DriverObject", &this->device_object_driver) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "_DRIVER_OBJECT", "DriverName", &this->driver_object_name))
     {
         this->afd_trap.cb = afd_ioctl_cb;
         this->afd_trap.ttl = drakvuf_get_limited_traps_ttl(drakvuf);
