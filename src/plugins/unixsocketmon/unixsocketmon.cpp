@@ -111,6 +111,7 @@
 
 // After private.h, whose enum socket_family names the AF_* constants these define as macros
 #include <arpa/inet.h>
+#include "sockaddr.h"
 
 static bool is_printable_string(const std::vector<uint8_t>& message)
 {
@@ -274,7 +275,6 @@ std::vector<uint8_t> unixsocketmon::read_message(drakvuf_t drakvuf, drakvuf_trap
 #define SKC_DPORT       12
 #define SKC_NUM         14
 #define SKC_FAMILY      16
-#define UNIX_PATH_MAX   108
 
 std::vector<std::pair<std::string, socket_endpoints::value_t>> socket_endpoints::keyvals() const
 {
@@ -292,19 +292,15 @@ std::vector<std::pair<std::string, socket_endpoints::value_t>> socket_endpoints:
     // An unnamed end has no path, and no key: an empty string prints as "(null)"
     if (!local_path.empty())
         out.emplace_back("LocalPath", fmt::Estr(local_path));
+    if (local_family >= 0)
+        out.emplace_back("LocalFamily", fmt::Nval(local_family));
     if (!remote_path.empty())
         out.emplace_back("RemotePath", fmt::Estr(remote_path));
+    if (remote_family >= 0)
+        out.emplace_back("RemoteFamily", fmt::Nval(remote_family));
     if (connected >= 0)
         out.emplace_back("Connected", fmt::Nval(connected));
     return out;
-}
-
-static std::string ip_string(int family, const void* addr)
-{
-    char buf[INET6_ADDRSTRLEN] = {0};
-    if (!inet_ntop(family, addr, buf, sizeof(buf)))
-        return {};
-    return buf;
 }
 
 static std::string protocol_string(uint16_t protocol)
@@ -322,24 +318,6 @@ static std::string protocol_string(uint16_t protocol)
         default:
             return std::to_string(protocol);
     }
-}
-
-/*
- * sun_path as a string. A pathname ends at its NUL: connect() is commonly
- * given the whole sizeof(struct sockaddr_un), with whatever was on the stack
- * after it. An abstract name starts with a NUL and is exactly as long as the
- * address says, NULs included, which are printed as '@' like ss(8) does.
- */
-static std::string unix_path_string(const uint8_t* path, size_t len)
-{
-    if (!len)
-        return {};
-    if (path[0] != 0)
-        return std::string((const char*)path, strnlen((const char*)path, len));
-    std::string out = "@";
-    for (size_t i = 1; i < len; i++)
-        out += path[i] ? (char)path[i] : '@';
-    return out;
 }
 
 std::string unixsocketmon::read_unix_path(vmi_instance_t vmi, access_context_t* ctx, addr_t unix_sock)
@@ -360,34 +338,26 @@ std::string unixsocketmon::read_unix_path(vmi_instance_t vmi, access_context_t* 
     return unix_path_string(path, bytes_read);
 }
 
-void unixsocketmon::read_sockaddr(vmi_instance_t vmi, access_context_t* ctx, addr_t addr, uint32_t len, socket_endpoints& ep)
+void unixsocketmon::read_sockaddr(vmi_instance_t vmi, access_context_t* ctx, addr_t addr, uint32_t len, uint32_t family, address_use use, socket_endpoints& ep)
 {
     uint8_t buf[sizeof(uint16_t) + UNIX_PATH_MAX] = {0};
     size_t bytes_read = 0;
     ctx->addr = addr;
-    if (VMI_FAILURE == vmi_read(vmi, ctx, std::min<size_t>(len, sizeof(buf)), buf, &bytes_read) || bytes_read < 2)
+    if (VMI_FAILURE == vmi_read(vmi, ctx, std::min<size_t>(len, sizeof(buf)), buf, &bytes_read))
         return;
-    uint16_t family = 0;
-    memcpy(&family, buf, sizeof(family));
-    uint16_t port = 0;
-    memcpy(&port, buf + 2, sizeof(port));
-    if (family == AF_INET && bytes_read >= 8)
-    {
-        ep.remote_ip = ip_string(AF_INET, buf + 4);
-        ep.remote_port = ntohs(port);
-    }
-    else if (family == AF_INET6 && bytes_read >= 24)
-    {
-        ep.remote_ip = ip_string(AF_INET6, buf + 8);
-        ep.remote_port = ntohs(port);
-    }
-    else if (family == AF_LOCAL)
-        ep.remote_path = unix_path_string(buf + 2, bytes_read - 2);
+    socket_address address = read_address(buf, bytes_read, family, ep.type, use);
+    if (!address.given)
+        return;
+    ep.remote_ip = address.ip;
+    ep.remote_port = address.port;
+    ep.remote_path = address.path;
+    ep.remote_family = address.unread_family;
 }
 
 socket_endpoints unixsocketmon::read_endpoints(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t socket, uint32_t family)
 {
     addr_t sk = 0;
+    uint16_t type = 0;
     {
         auto vmi = vmi_lock_guard(drakvuf);
         ACCESS_CONTEXT(ctx,
@@ -399,8 +369,13 @@ socket_endpoints unixsocketmon::read_endpoints(drakvuf_t drakvuf, drakvuf_trap_i
             return {};
         if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &sk) || !sk)
             return {};
+        ctx.addr = socket + this->socket_type;
+        if (this->socket_type)
+            vmi_read_16(vmi, &ctx, &type);
     }
-    return read_endpoints_sk(drakvuf, info, sk, family);
+    socket_endpoints ep = read_endpoints_sk(drakvuf, info, sk, family);
+    ep.type = type;
+    return ep;
 }
 
 socket_endpoints unixsocketmon::read_endpoints_sk(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sk, uint32_t family)
@@ -490,7 +465,7 @@ event_response_t unixsocketmon::sock_send_msg_cb(drakvuf_t drakvuf, drakvuf_trap
         {
             ctx.addr = msghdr + this->msghdr_msg_namelen;
             if (VMI_SUCCESS == vmi_read_32(vmi, &ctx, &namelen) && namelen)
-                read_sockaddr(vmi, &ctx, name, namelen, ep);
+                read_sockaddr(vmi, &ctx, name, namelen, family_type, address_use::send, ep);
         }
     }
 
@@ -573,7 +548,7 @@ event_response_t unixsocketmon::connect_cb(drakvuf_t drakvuf, drakvuf_trap_info_
             .dtb = info->regs->cr3
         );
         if (address && addrlen)
-            read_sockaddr(vmi, &ctx, address, addrlen, ep);
+            read_sockaddr(vmi, &ctx, address, addrlen, family_type, address_use::connect, ep);
     }
 
     fmt::print(this->m_output_format, "unixsocketmon", drakvuf, info,
@@ -612,7 +587,7 @@ event_response_t unixsocketmon::bind_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* 
             .dtb = info->regs->cr3
         );
         if (address && addrlen)
-            read_sockaddr(vmi, &ctx, address, addrlen, bound);
+            read_sockaddr(vmi, &ctx, address, addrlen, family_type, address_use::bind, bound);
     }
     ep.local_ip = bound.remote_ip;
     ep.local_port = bound.remote_port;
@@ -620,6 +595,7 @@ event_response_t unixsocketmon::bind_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* 
     ep.remote_ip.clear();
     ep.remote_port = -1;
     ep.remote_path.clear();
+    ep.local_family = bound.remote_family;
     ep.connected = -1;
 
     fmt::print(this->m_output_format, "unixsocketmon", drakvuf, info,
@@ -755,7 +731,7 @@ event_response_t unixsocketmon::recvmsg_ret_cb(drakvuf_t drakvuf, drakvuf_trap_i
             {
                 ctx.addr = params->msghdr + this->msghdr_msg_namelen;
                 if (VMI_SUCCESS == vmi_read_32(vmi, &ctx, &namelen) && namelen)
-                    read_sockaddr(vmi, &ctx, name, namelen, ep);
+                    read_sockaddr(vmi, &ctx, name, namelen, params->family, address_use::receive, ep);
             }
         }
         std::vector<uint8_t> message;
@@ -772,6 +748,8 @@ void unixsocketmon::find_endpoint_layout(drakvuf_t drakvuf)
 {
     addr_t family = 0, common = 0;
     bool have_sk = drakvuf_get_kernel_struct_member_rva(drakvuf, "socket", "sk", &socket_sk);
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "socket", "type", &socket_type))
+        socket_type = 0;
     this->have_inet = have_sk
         && drakvuf_get_kernel_struct_member_rva(drakvuf, "sock", "sk_protocol", &sock_protocol)
         && drakvuf_get_kernel_struct_member_rva(drakvuf, "sock", "__sk_common", &common) && common == 0

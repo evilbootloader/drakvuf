@@ -115,6 +115,8 @@
 #include "plugins/helpers/return_hooks.h"
 #include "plugins/output_format.h"
 
+enum class address_use;
+
 struct unixsocketmon_config
 {
     uint64_t print_max_size;
@@ -130,6 +132,9 @@ struct socket_endpoints
     int remote_port = -1;
     std::string local_path;         // Unix sockets: "" when unnamed, "@name" when abstract
     std::string remote_path;
+    int local_family = -1;          // of an address that was given and says no place of these
+    int remote_family = -1;
+    uint16_t type = 0;              // SOCK_DGRAM..., 0 unknown
     bool inet = false;
     bool unix_socket = false;
     int connected = -1;             // -1 unknown, else whether the socket has a peer
@@ -184,6 +189,7 @@ public:
     bool have_unix = false;
     bool have_msg_name = false;
     addr_t socket_sk = 0;
+    addr_t socket_type = 0;         // 0: not in the profile
     addr_t sock_protocol = 0;
     addr_t skc_v6_daddr = 0;
     addr_t skc_v6_rcv_saddr = 0;
@@ -223,8 +229,8 @@ public:
     // Both ends of a socket from its struct sock, and the protocol
     socket_endpoints read_endpoints(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t socket, uint32_t family);
     socket_endpoints read_endpoints_sk(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t sk, uint32_t family);
-    // A struct sockaddr, as the remote end
-    void read_sockaddr(vmi_instance_t vmi, access_context_t* ctx, addr_t addr, uint32_t len, socket_endpoints& ep);
+    // A struct sockaddr given to a call on a socket of this family, as the remote end
+    void read_sockaddr(vmi_instance_t vmi, access_context_t* ctx, addr_t addr, uint32_t len, uint32_t family, address_use use, socket_endpoints& ep);
     // The path a Unix socket is bound to
     std::string read_unix_path(vmi_instance_t vmi, access_context_t* ctx, addr_t unix_sock);
 };

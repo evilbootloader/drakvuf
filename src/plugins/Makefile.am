@@ -426,6 +426,7 @@ if PLUGIN_UNIXSOCKETMON
 sources += unixsocketmon/unixsocketmon.cpp
 sources += unixsocketmon/unixsocketmon.h
 sources += unixsocketmon/private.h
+sources += unixsocketmon/sockaddr.h
 endif
 
 if PLUGIN_ETWMON
