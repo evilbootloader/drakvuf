@@ -198,6 +198,7 @@ public:
     // Modules per process, resolved on demand: the hook callbacks run on several vCPU threads at once
     std::mutex procs_mtx;
     std::unordered_map<vmi_pid_t, std::vector<apimon_module>> procs;
+    size_t modules = 0;     // of all processes
 
     apimon(drakvuf_t drakvuf, const apimon_config* config, output_format_t output);
     ~apimon();
@@ -210,6 +211,7 @@ public:
     std::map<std::pair<vmi_pid_t, addr_t>, apimon_unwind_table> unwind_tables;
     size_t unwind_bytes = 0;
 
+    void forget_modules(vmi_pid_t pid);     // call with procs_mtx held
     std::optional<apimon_module> find_module(drakvuf_t drakvuf, addr_t process, addr_t addr, vmi_pid_t pid);
     std::optional<std::string> resolve_module(drakvuf_t drakvuf, addr_t process, addr_t addr, vmi_pid_t pid);
     std::shared_ptr<const std::vector<x64_unwind::runtime_function>> unwind_table(

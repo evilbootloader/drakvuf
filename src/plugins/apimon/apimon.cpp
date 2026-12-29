@@ -129,6 +129,10 @@ struct ApimonReturnHookData : PluginResult
 // What is kept per process grows with every place its calls come from, and a process can map a
 // system DLL again and again and call from each view. Past these the cache is started over.
 static constexpr size_t MAX_MODULES = 4096;                 // of a process
+static constexpr size_t MAX_ALL_MODULES = 65536;            // of all, with about 100 each
+// Of a module's name, in UTF-8: NTFS has names of 255 UTF-16 units, which take up to 765. A driver
+// can put 64 KiB into a FILE_OBJECT.
+static constexpr size_t MAX_MODULE_NAME = 1024;
 static constexpr size_t MAX_UNWIND_TABLES = 16384;
 static constexpr size_t MAX_UNWIND_BYTES = 128ULL << 20;    // of all processes, their DLLs' come to about 25 MiB
 
@@ -151,7 +155,7 @@ static event_response_t delete_process_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
 
     {
         std::lock_guard<std::mutex> lock(plugin->procs_mtx);
-        plugin->procs.erase(pid);
+        plugin->forget_modules(pid);
     }
     {
         std::lock_guard<std::mutex> lock(plugin->unwind_mtx);
@@ -796,6 +800,15 @@ static bool is_system_path(const std::string& path)
     return false;
 }
 
+void apimon::forget_modules(vmi_pid_t pid)
+{
+    auto mods = this->procs.find(pid);
+    if (mods == this->procs.end())
+        return;
+    this->modules -= mods->second.size();
+    this->procs.erase(mods);
+}
+
 std::optional<apimon_module> apimon::find_module(drakvuf_t drakvuf, addr_t process, addr_t addr, vmi_pid_t pid)
 {
     auto lookup = [&]() -> std::optional<apimon_module>
@@ -834,6 +847,14 @@ std::optional<apimon_module> apimon::find_module(drakvuf_t drakvuf, addr_t proce
                 {
                     name.erase(0, sub + 1);
                 }
+                if (name.size() > MAX_MODULE_NAME)
+                {
+                    size_t end = MAX_MODULE_NAME;
+                    while (end && (name[end] & 0xc0) == 0x80)   // not inside a character
+                        --end;
+                    name.resize(end);
+                    name.shrink_to_fit();
+                }
 
                 // ending_vpn is the VAD's last page, not the one past it
                 apimon_module module
@@ -844,10 +865,15 @@ std::optional<apimon_module> apimon::find_module(drakvuf_t drakvuf, addr_t proce
                     .system = system
                 };
                 std::lock_guard<std::mutex> lock(this->procs_mtx);
-                auto& modules = this->procs[pid];
-                if (modules.size() >= MAX_MODULES)
-                    modules.clear();
-                modules.push_back(module);
+                if (auto mods = this->procs.find(pid); mods != this->procs.end() && mods->second.size() >= MAX_MODULES)
+                    this->forget_modules(pid);
+                if (this->modules >= MAX_ALL_MODULES)
+                {
+                    this->procs.clear();
+                    this->modules = 0;
+                }
+                this->procs[pid].push_back(module);
+                this->modules++;
                 return module;
             }
         }
