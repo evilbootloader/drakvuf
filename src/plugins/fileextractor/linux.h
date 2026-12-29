@@ -198,6 +198,8 @@ private:
     addr_t file_f_flags{0};
     addr_t inode_i_size{0};
     bool has_positions{false};
+    addr_t file_f_mode{0};
+    bool has_file_mode{false};
 
     /* task_struct.ioac.wchar: the bytes the thread has written with system
      * calls, as the kernel counts them */
@@ -252,7 +254,14 @@ private:
         SAID_MOVED = 16,
         SAID_NOT_STORED = 32,
         SAID_NOT_RETURNED = 64,
+        /* Ways to write that are not followed */
+        WAY_SENDFILE = 128,
+        WAY_SPLICE = 256,
+        WAY_COPY_FILE_RANGE = 512,
+        WAY_MAPPING = 1024,
     };
+    /* Of pwritev2's flags */
+    static constexpr uint64_t RWF_APPEND = 0x10, RWF_NOAPPEND = 0x20;
 
     std::map<std::pair<uint64_t, int>, std::shared_ptr<file_info_t>> tracked_files;
     followed_files followed;    /* what they are, against the limits */
@@ -262,14 +271,21 @@ private:
     struct pending_write_t
     {
         std::shared_ptr<file_info_t> file;
-        addr_t buffer{0};
+        std::vector<std::pair<addr_t, uint64_t>> parts;     /* what it writes: address, size */
+        addr_t iovec{0};                /* where the parts of a vectored one are listed */
+        uint64_t iovcnt{0};
+        bool is_32bit{false};           /* and the size of an entry there */
+        unsigned way{0};                /* WAY_*, without bytes of its own */
+        std::string source;             /* and the file those come from */
         uint64_t count{0};              /* as asked for */
         std::vector<uint8_t> data;      /* its beginning, as far as it was there at the call */
         uint64_t at{0};                 /* where in the file, as far as the call says */
         bool positioned{false};         /* the call says where (pwrite64) */
+        uint64_t rwf{0};
         bool appends{false};            /* at the file's end, whatever the call says (O_APPEND) */
         uint64_t size_before{0};        /* of the file */
         uint64_t written_before{0};     /* by the thread (task_written) */
+        addr_t result_va{0};            /* 0: in rax */
         /* Of the call, for the records */
         const char* method{nullptr};
         uint64_t event_uid{0};
@@ -316,14 +332,21 @@ private:
     event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t compat_syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t acct_collect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
-    /* What both do with a close or a write: `nr` an x86-64 number, `args` in its order */
-    void handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const uint64_t args[4]);
+    /* What both do with a close or a write: `nr` an x86-64 number, `args` in its order,
+     * `is_32bit` the layout of what they point to */
+    void handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const uint64_t args[6],
+        addr_t pt_regs_addr, bool is_32bit);
 
     /* All with write_mtx held */
     std::shared_ptr<file_info_t> follow_descriptor(drakvuf_t drakvuf, drakvuf_trap_info_t* info, int fd);
     void begin_copy(file_info_t& file);
     bool begin_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t&& write);
-    void end_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    bool begin_bytes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t& write);
+    bool read_parts(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t& write);
+    bool can_write(drakvuf_t drakvuf, const open_file_t& opened, uint64_t prot);
+    void say_way(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t& write);
+    void say_missing(drakvuf_t drakvuf, drakvuf_trap_info_t* info, file_info_t& file);
+    void end_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info, bool returned);
     void store_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t& write, uint64_t made);
     bool store_bytes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_write_t& write,
         uint64_t at, uint64_t count, uint64_t size_before, unsigned* found);
@@ -347,7 +370,8 @@ private:
     void print_extraction_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
         const std::string& filename, uint64_t size,
         const std::string& dump_path, const char* reason, uint64_t base = 0);
-    void print_extraction_failure(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename, const char* message);
+    void print_extraction_failure(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename, const char* message,
+        const std::string& source = "");
     void print_extraction_exclusion(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename);
 };
 
