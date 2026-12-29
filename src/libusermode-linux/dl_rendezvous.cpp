@@ -920,6 +920,23 @@ size_t dl_rendezvous::known_bytes() const
     return bytes;
 }
 
+bool dl_rendezvous::is_mapped(drakvuf_t drakvuf, const process_state& state, addr_t base)
+{
+    addr_t mmap_rva = 0;
+    if (drakvuf_get_kernel_struct_member_rva(drakvuf, "mm_struct", "mmap", &mmap_rva))
+    {
+        addr_t file = 0;
+        return drakvuf_linux_find_vma_file(drakvuf, state.proc_base, base, &file) && file;
+    }
+
+    // No list of mappings (Linux 6.1 on). A library's first page has its
+    // headers, which ld.so has read; munmap takes it out of the page tables.
+    addr_t pa = 0;
+    auto vmi = vmi_lock_guard(drakvuf);
+    vmi_v2pcache_flush(vmi, state.dtb);
+    return VMI_SUCCESS == vmi_pagetable_lookup(vmi, state.dtb, base, &pa);
+}
+
 void dl_rendezvous::diff_link_map(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid,
     process_state& state, bool in_context)
 {
@@ -977,10 +994,26 @@ void dl_rendezvous::diff_link_map(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
         }
     }
 
-    for (auto& [base, path] : known->libs)
+    // The list is the process's to edit, and to have fewer hooks it only has to
+    // leave a library out. dlclose has unmapped one before it says so.
+    std::vector<addr_t> gone;
+    for (const auto& [base, path] : known->libs)
     {
         if (current->libs.count(base))
             continue;
+        if (this->is_mapped(drakvuf, state, base))
+        {
+            PRINT_DEBUG("[DL_RENDEZVOUS] pid %d: %s left the list, but is still at 0x%lx\n", pid, path->c_str(), base);
+            current->bytes += LIB_BYTES + path->capacity();
+            current->libs.emplace(base, path);
+        }
+        else
+            gone.push_back(base);
+    }
+
+    for (addr_t base : gone)
+    {
+        const auto& path = known->libs.at(base);
 
         PRINT_DEBUG("[DL_RENDEZVOUS] pid %d: lib_removed base=0x%lx path=%s\n", pid, base, path->c_str());
 

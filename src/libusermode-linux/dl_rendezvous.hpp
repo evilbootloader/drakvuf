@@ -327,6 +327,9 @@ private:
     void diff_link_map(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid,
         process_state& state, bool in_context);
 
+    // Whether something is still mapped at a library's address
+    bool is_mapped(drakvuf_t drakvuf, const process_state& state, addr_t base);
+
     // What the libraries of all tracked processes take here
     size_t known_bytes() const;
 
