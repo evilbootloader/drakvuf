@@ -24,6 +24,10 @@ static constexpr unsigned DEFERRED_HIT_BUDGET = 16;
 // not be read: that reads the whole table.
 static constexpr gint64 RESOLVE_INTERVAL_US = 50 * 1000;
 
+// How often the hooks of a process that made hooked code writable are looked
+// after at its calls: a page walk for each of its few hundred hooks.
+static constexpr gint64 COPIED_PAGES_INTERVAL_US = 100 * 1000;
+
 // The hooks of one process and of all together, placed and waiting. The lists
 // have a few hundred entries for a process, so these are only reached by one
 // that makes its libraries up, or that forks without end. One takes about 150
@@ -128,6 +132,10 @@ true)
     {
         this->print_not_tracked(pid, reason);
     });
+
+    this->mprotect_hook = createSyscallHook("do_mprotect_pkey", &libmon::mprotect_cb);
+    if (!this->mprotect_hook)
+        PRINT_DEBUG("[LIBMON] do_mprotect_pkey not hookable: hooks on pages a process copies are lost unsaid\n");
 
     // Last, with the callbacks in place, since this reports the libraries those
     // processes already have. It has to happen at all because an injected
@@ -1100,6 +1108,74 @@ void libmon::drop_hooks(vmi_pid_t pid, Drop drop)
     }
 }
 
+event_response_t libmon::mprotect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    constexpr uint64_t WRITE = 2;       // PROT_WRITE
+
+    // do_mprotect_pkey(start, len, prot, pkey)
+    const vmi_pid_t pid = info->proc_data.pid;
+    const addr_t start = drakvuf_get_function_argument(drakvuf, info, 1) & ~(addr_t)(VMI_PS_4KB - 1);
+    const uint64_t len = drakvuf_get_function_argument(drakvuf, info, 2);
+    const uint64_t prot = drakvuf_get_function_argument(drakvuf, info, 3);
+
+    auto hooked = this->hooked_keys.lower_bound({ pid, start });
+    const bool in_library = hooked != this->hooked_keys.end() && hooked->first == pid && hooked->second - start < len;
+    if (!in_library && !this->rendezvous->is_hooked(pid, start, len))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    auto proc = this->libs.find(pid);
+    if (proc == this->libs.end())
+        return VMI_EVENT_RESPONSE_NONE;
+
+    // Before the protection changes: what was copied until now is there
+    if (proc->second.code_writable)
+        this->follow_copied_pages(drakvuf, info, pid);
+    else if (prot & WRITE)
+    {
+        proc->second.code_writable = true;
+        this->print_not_tracked(pid, "it made hooked code writable: calls can be missing from then on");
+    }
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+void libmon::follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid)
+{
+    auto proc = this->libs.find(pid);
+    if (proc == this->libs.end())
+        return;
+    proc->second.checked_at = g_get_monotonic_time();
+    const addr_t dtb = proc->second.dtb;
+    flush_translations(drakvuf, dtb);
+
+    std::vector<hooked_function> moved;
+    for (const auto& [pa, shared] : this->pa_hooks)
+    {
+        auto hooks = shared.by_pid.find(pid);
+        if (hooks == shared.by_pid.end())
+            continue;
+        for (const auto& hook : hooks->second)
+        {
+            // Not there at all: not touched since, or the kernel took it back
+            addr_t now = 0;
+            vmi_lock_guard vmi(drakvuf);
+            if (VMI_SUCCESS == vmi_pagetable_lookup(vmi, dtb, hook.va, &now) && now != pa)
+                moved.push_back(hook);
+        }
+    }
+    if (moved.empty())
+        return;
+
+    this->drop_hooks(pid, [&](const hooked_function& hook)
+    {
+        return std::any_of(moved.begin(), moved.end(), [&](const hooked_function& other)
+        {
+            return other.va == hook.va;
+        });
+    });
+    for (const auto& hook : moved)
+        this->place_hook(drakvuf, info, pid, dtb, *hook.config, hook.so_path, hook.so_base, hook.va);
+}
+
 // dlclose. The same reasoning as on_process_reset(), for one library rather
 // than the whole address space: the range is unmapped and a later dlopen may
 // reuse it, so a breakpoint left behind would sit over unrelated code.
@@ -1221,6 +1297,11 @@ event_response_t libmon::function_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
 
     for (const auto& target : targets)
         plugin->on_call(drakvuf, info, target);
+
+    auto proc = plugin->libs.find(info->proc_data.pid);
+    if (proc != plugin->libs.end() && proc->second.code_writable
+        && g_get_monotonic_time() - proc->second.checked_at > COPIED_PAGES_INTERVAL_US)
+        plugin->follow_copied_pages(drakvuf, info, info->proc_data.pid);
 
     return VMI_EVENT_RESPONSE_NONE;
 }

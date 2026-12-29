@@ -136,6 +136,12 @@ Several points are less obvious than they look:
   also 64 MiB of printed arguments). Each limit says so in a `not_tracked` or
   `calls_dropped` record. A forked child shares its parent's list until one of
   them loads a library.
+- The breakpoints are on the page cache's pages. A process that writes to a
+  library's code has a copy of the page from then on, without them. It is said
+  (`not_tracked`) when it makes hooked code writable, and its hooks are placed
+  again on its own pages at its next `mprotect` of hooked code and, at most every
+  100 ms, at calls of its other hooks; what it calls in between is not seen. A
+  write that needs no `mprotect` (`/proc/PID/mem`, `ptrace`) is not noticed.
 - glibc and x86-64 only. musl's linker is not handled, and 32-bit `r_debug`
   and `link_map` layouts differ.
 - Statically linked binaries have no interpreter, so no `link_map` to observe:

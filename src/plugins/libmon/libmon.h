@@ -84,6 +84,8 @@ private:
         addr_t dtb = 0;         // its page tables
         shared_so_map loaded;
         bool hooks_full = false;    // it has all the hooks it can have, which has been reported
+        bool code_writable = false; // it made hooked code writable, which has been reported
+        gint64 checked_at = 0;      // ... and when its hooks were last looked after (follow_copied_pages)
         // The executable, which the dynamic linker lists without a name
         addr_t exe_start = 0;
         addr_t exe_end = 0;
@@ -174,8 +176,7 @@ private:
 
     /*
      * The addresses of entries in one mapping of a library, in one pass over
-     * its symbol table, or none if a library with the same build ID was
-     * resolved before. 0: not resolvable yet, the symbol table could not be
+     * its symbol table, or none if the same file was resolved before. 0: not resolvable yet, the symbol table could not be
      * read; ~0: the library doesn't define the symbol.
      */
     std::vector<addr_t> resolve_symbols(drakvuf_t drakvuf, addr_t proc_base, addr_t dtb, addr_t so_base,
@@ -218,6 +219,19 @@ private:
     // keeps a maple tree) only the PT_LOAD extent read at discovery bounds it.
     bool within_library(drakvuf_t drakvuf, vmi_pid_t pid, addr_t proc_base,
         addr_t so_base, addr_t va) const;
+
+    /*
+     * A breakpoint is on a page of the page cache, and a process that writes
+     * to such a page has a copy of its own from then on, without breakpoints.
+     * To write it has to make the page writable first, which no program does
+     * with a library's code: that is said once, and from then on the process's
+     * hooks are placed again on the pages it has now -- when it changes the
+     * protection of hooked code again, and at calls of its other hooks.
+     * What is called in between is not seen, and neither is a write that asks
+     * for no protection (/proc/PID/mem, ptrace).
+     */
+    event_response_t mprotect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    void follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid);
 
     // Remove the hooks of a process accepted by drop, and the breakpoints
     // with them once no process has a hook on them.
@@ -309,6 +323,8 @@ private:
     // Held only while something is deferred; a CR3 hook fires on every
     // context switch.
     std::unique_ptr<libhook::Cr3Hook> cr3_hook;
+
+    std::unique_ptr<libhook::SyscallHook> mprotect_hook;
 
 #ifdef DRAKVUF_DEBUG
     // Debug builds: the pages return breakpoints were placed on, to match the
