@@ -1072,9 +1072,22 @@ enum linux_file_syscalls
     __NR_openat2 = 437,
 };
 
-// mmap's PROT_EXEC and MAP_ANONYMOUS, the same on x86-64 and i386
+// mmap's PROT_EXEC and flags, the same on x86-64 and i386
 static const uint64_t MMAP_PROT_EXEC = 0x4;
+static const uint64_t MMAP_MAP_FIXED = 0x10;
 static const uint64_t MMAP_MAP_ANONYMOUS = 0x20;
+static const uint64_t MMAP_MAP_DENYWRITE = 0x800;
+
+// Whether an mmap is one of a file to run code from: with PROT_EXEC, or the
+// first glibc's loader makes of a library, which has MAP_DENYWRITE and, unlike
+// those of the other segments, no address. A library need not have code in the
+// file: its segments can be data, and what it runs is written into anonymous
+// memory by its relocations.
+static bool maps_code(uint64_t prot, uint64_t flags)
+{
+    return !(flags & MMAP_MAP_ANONYMOUS) &&
+        ((prot & MMAP_PROT_EXEC) || (flags & (MMAP_MAP_DENYWRITE | MMAP_MAP_FIXED)) == MMAP_MAP_DENYWRITE);
+}
 
 static const char* get_syscall_name(uint64_t nr)
 {
@@ -1429,10 +1442,10 @@ event_response_t linux_filetracer::syscall_cb(drakvuf_t drakvuf, drakvuf_trap_in
     if (nr == __NR_mmap)
     {
         // Every allocation of a process is an mmap. The one of interest maps a file to run
-        // from, and its protection says so before anything else is read.
-        if (!read_pt_regs_arg(drakvuf, pt_regs_addr, 2, &args[2]) || !(args[2] & MMAP_PROT_EXEC))
+        // from, and these two say so before anything else is read.
+        if (!read_pt_regs_arg(drakvuf, pt_regs_addr, 2, &args[2]) || !read_pt_regs_arg(drakvuf, pt_regs_addr, 3, &args[3]) ||
+            !maps_code(args[2], args[3]))
             return VMI_EVENT_RESPONSE_NONE;
-        read_pt_regs_arg(drakvuf, pt_regs_addr, 3, &args[3]);
         read_pt_regs_arg(drakvuf, pt_regs_addr, 4, &args[4]);
     }
     else
@@ -1462,7 +1475,8 @@ event_response_t linux_filetracer::compat_syscall_cb(drakvuf_t drakvuf, drakvuf_
         return VMI_EVENT_RESPONSE_NONE;
     }
 
-    const auto* translation = linux_compat::find(nr);
+    static const linux_compat::translation old_mmap{ linux_compat::NR_OLD_MMAP, __NR_mmap, "mmap" };
+    const auto* translation = nr == linux_compat::NR_OLD_MMAP ? &old_mmap : linux_compat::find(nr);
     if (!translation || !is_file_syscall(translation->x64))
         return VMI_EVENT_RESPONSE_NONE;
 
@@ -1472,7 +1486,8 @@ event_response_t linux_filetracer::compat_syscall_cb(drakvuf_t drakvuf, drakvuf_
         this->regs[PT_REGS_RSI], this->regs[PT_REGS_RDI], this->regs[PT_REGS_RBP]
     };
     uint64_t args[6] = {};
-    if (!linux_compat::read_args(drakvuf, pt_regs_addr, arg_regs, args))
+    if (!linux_compat::read_args(drakvuf, pt_regs_addr, arg_regs, args) ||
+        (nr == linux_compat::NR_OLD_MMAP && !linux_compat::read_old_mmap_args(drakvuf, info, args)))
         return VMI_EVENT_RESPONSE_NONE;
     linux_compat::to_x64_args(nr, args);
 
@@ -1854,7 +1869,7 @@ bool linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             // PAM or NSS). Anonymous memory and a file mapped as data are not printed: they
             // are every allocation and every read of a file.
             const int fd = static_cast<int>(args[4]);
-            if (!(arg2 & MMAP_PROT_EXEC) || (arg3 & MMAP_MAP_ANONYMOUS) || fd < 0)
+            if (!maps_code(arg2, arg3) || fd < 0)
                 return true;
             params.filename = get_filename_from_fd(drakvuf, info, fd);
             if (params.filename.empty())
