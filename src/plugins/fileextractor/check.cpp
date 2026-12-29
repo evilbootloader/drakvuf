@@ -77,6 +77,37 @@ START_TEST(test_small_waiting_writes_count_whole)
 }
 END_TEST
 
+START_TEST(test_followed_files_have_a_limit)
+{
+    // Far more than a guest has open, with names of an ordinary length
+    followed_files followed;
+    for (int i = 0; i < 10000; i++)
+    {
+        ck_assert(!followed.full(200));
+        followed.add(200);
+    }
+
+    // As many as there can be, and what goes to make room
+    while (!followed.full(200))
+        followed.add(200);
+    ck_assert_uint_eq(followed.count, MAX_FOLLOWED_FILES);
+    size_t gone = 0;
+    for (; followed.crowded(); gone++)
+        followed.remove(200);
+    ck_assert_uint_eq(gone, MAX_FOLLOWED_FILES / 4);
+    ck_assert(!followed.full(200));
+
+    // Fewer with the longest names
+    followed = {};
+    while (!followed.full(98304))
+        followed.add(98304);
+    ck_assert_uint_lt(followed.count, 1000);
+    while (followed.crowded())
+        followed.remove(98304);
+    ck_assert(!followed.full(98304));
+}
+END_TEST
+
 static Suite* fileextractor_suite(void)
 {
     Suite* s = suite_create("fileextractor");
@@ -84,6 +115,7 @@ static Suite* fileextractor_suite(void)
     tcase_add_test(tc_core, test_buffer_has_one_user);
     tcase_add_test(tc_core, test_waiting_writes_have_a_limit);
     tcase_add_test(tc_core, test_small_waiting_writes_count_whole);
+    tcase_add_test(tc_core, test_followed_files_have_a_limit);
     suite_add_tcase(s, tc_core);
     return s;
 }

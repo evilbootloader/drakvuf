@@ -205,9 +205,15 @@ private:
         bool capped{false};
         /* Named by the exclude list: dropped the same way. */
         bool excluded{false};
+
+        size_t name_bytes() const
+        {
+            return filename.size() + dump_path.size();
+        }
     };
 
     std::map<std::pair<uint64_t, int>, file_info_t> tracked_files;
+    followed_files followed;    /* what they are, against the limits */
 
     /* Against MAX_TOTAL_BYTES */
     uint64_t extracted_total{0};
@@ -226,10 +232,12 @@ private:
     std::unique_ptr<libhook::SyscallHook> syscall_hook;
     /* The same for 32-bit processes, which do not go through do_syscall_64 */
     std::unique_ptr<libhook::SyscallHook> compat_syscall_hook;
+    std::unique_ptr<libhook::SyscallHook> exit_hook;
 
     /* Callbacks */
     event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t compat_syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t acct_collect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     /* What both do with a close or a write: `nr` an x86-64 number, `args` in its order */
     void handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const uint64_t args[4]);
 

@@ -141,6 +141,8 @@ private:
     uint32_t begin_stop_at{0};
     /* Internal data */
     std::unordered_map<task_id, std::unique_ptr<task_t>> tasks;
+    followed_files followed;    // what they are, against the limits
+    uint64_t next_task{0};
     bool is32bit{false};
     buffer_pools pools;
 
@@ -166,6 +168,7 @@ private:
     std::unique_ptr<libhook::SyscallHook> createsection_hook;
     std::unique_ptr<libhook::SyscallHook> createfile_hook;
     std::unique_ptr<libhook::SyscallHook> openfile_hook;
+    std::unique_ptr<libhook::SyscallHook> delete_process_hook;
     std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> createfile_ret_hooks;
     std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> writefile_ret_hooks;
 
@@ -191,6 +194,7 @@ private:
     event_response_t createsection_cb (drakvuf_t, drakvuf_trap_info_t*);
     event_response_t createfile_cb (drakvuf_t, drakvuf_trap_info_t*);
     event_response_t openfile_cb (drakvuf_t, drakvuf_trap_info_t*);
+    event_response_t delete_process_cb(drakvuf_t, drakvuf_trap_info_t*);
     event_response_t createfile_ret_cb(drakvuf_t, drakvuf_trap_info_t*);
     void createfile_cb_impl(drakvuf_t, drakvuf_trap_info_t*, addr_t handle, bool, bool);
 
@@ -255,6 +259,9 @@ private:
     bool dump_mem_to_file(uint64_t cr3, addr_t str, int idx, uint64_t offset, size_t size);
     uint64_t make_task_id(vmi_pid_t pid, handle_t handle);
     uint64_t make_task_id(task_t&);
+    task_t* add_task(drakvuf_trap_info_t*, handle_t handle, const std::string& filename, task_t::task_reason reason, addr_t file_obj);
+    void finish_open_task(task_t&);
+    void finish_oldest(drakvuf_trap_info_t*);
     void free_resources(drakvuf_trap_info_t*, task_t&);
     void remove_task(drakvuf_trap_info_t*, task_t&,
         const char* fail_msg = nullptr, bool restore_registers = true);

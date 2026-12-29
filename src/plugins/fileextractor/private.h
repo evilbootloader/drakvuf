@@ -123,6 +123,45 @@ static constexpr uint64_t MAX_TOTAL_BYTES = 4096ULL << 20;
 // the files it does write.
 static constexpr uint64_t MAX_HOLE_BYTES = 1024ULL << 20;
 
+/*
+ * The open files that are followed for what is written to them. A whole guest has some hundred
+ * at once: a file counts once it is written to, or opened to append, to delete or to map it for
+ * writing, and until it is closed. A program can leave as many open as it likes, each with a name
+ * of up to 64 KiB, so both have a limit.
+ */
+static constexpr size_t MAX_FOLLOWED_FILES = 16384;
+static constexpr size_t MAX_FOLLOWED_NAME_BYTES = 64ULL << 20;
+
+struct followed_files
+{
+    size_t count = 0;
+    size_t name_bytes = 0;
+
+    void add(size_t name)
+    {
+        count++;
+        name_bytes += name;
+    }
+
+    void remove(size_t name)
+    {
+        count--;
+        name_bytes -= name;
+    }
+
+    // Whether there is no room for one more with a name of this length
+    bool full(size_t name) const
+    {
+        return count >= MAX_FOLLOWED_FILES || name_bytes + name > MAX_FOLLOWED_NAME_BYTES;
+    }
+
+    // Whether some must still go once it was full: down to three quarters, so that it is rare
+    bool crowded() const
+    {
+        return count > MAX_FOLLOWED_FILES / 4 * 3 || name_bytes > MAX_FOLLOWED_NAME_BYTES / 4 * 3;
+    }
+};
+
 struct fileextractor_config
 {
     uint32_t timeout;
@@ -371,6 +410,7 @@ public:
     uint64_t pid{0};
     uint64_t ppid{0};
     std::string process_name{0};
+    uint64_t number{0};     // in the order they were added
 
     // information that is used after extracting the file to complete first NtWriteFile.
     addr_t first_len{0};
@@ -476,6 +516,11 @@ public:
         , reason(reason_)
         , file_obj(file_obj_)
     {}
+
+    size_t name_bytes() const
+    {
+        return filename.size() + process_name.size();
+    }
 
     uint64_t stack_marker()
     {

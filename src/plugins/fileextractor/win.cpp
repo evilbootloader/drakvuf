@@ -231,15 +231,8 @@ event_response_t win_fileextractor::createfile_ret_cb(drakvuf_t,
                 return VMI_EVENT_RESPONSE_NONE;
             }
 
-            tasks[id] = std::make_unique<task_t>(handle,
-                    filename,
-                    reason,
-                    file);
-            // save some process info
-            tasks[id]->pid = info->attached_proc_data.pid;
-            tasks[id]->ppid = info->attached_proc_data.ppid;
-            tasks[id]->process_name = info->proc_data.name;
-            tasks[id]->append = params_copy.append;
+            if (auto task = add_task(info, handle, filename, reason, file))
+                task->append = params_copy.append;
         }
     }
 
@@ -692,14 +685,7 @@ event_response_t win_fileextractor::createsection_cb(drakvuf_t,
                 return VMI_EVENT_RESPONSE_NONE;
             }
 
-            tasks[id] = std::make_unique<task_t>(handle,
-                    filename,
-                    task_t::task_reason::write,
-                    file);
-            // save some process info
-            tasks[id]->pid = info->attached_proc_data.pid;
-            tasks[id]->ppid = info->attached_proc_data.ppid;
-            tasks[id]->process_name = info->proc_data.name;
+            add_task(info, handle, filename, task_t::task_reason::write, file);
         }
     }
 
@@ -1969,6 +1955,95 @@ uint64_t win_fileextractor::make_task_id(task_t& task)
     return make_task_id(task.pid, task.handle);
 }
 
+// Follows a file from now on. Nothing when there is no room for it, which is said.
+task_t* win_fileextractor::add_task(drakvuf_trap_info_t* info, handle_t handle, const std::string& filename,
+    task_t::task_reason reason, addr_t file_obj)
+{
+    auto task = std::make_unique<task_t>(handle, filename, reason, file_obj);
+    // save some process info
+    task->pid = info->attached_proc_data.pid;
+    task->ppid = info->attached_proc_data.ppid;
+    task->process_name = info->proc_data.name;
+    task->number = this->next_task++;
+
+    if (followed.full(task->name_bytes()))
+        finish_oldest(info);
+    if (followed.full(task->name_bytes()))
+    {
+        print_extraction_failure(info, filename, "Too many files are read at once; the file is not extracted");
+        return nullptr;
+    }
+
+    followed.add(task->name_bytes());
+    auto& added = tasks[make_task_id(*task)];
+    added = std::move(task);
+    return added.get();
+}
+
+// A file that is still open, and is not followed to its close
+void win_fileextractor::finish_open_task(task_t& task)
+{
+    if (task.error)
+        return;
+
+    calc_checksum(task);
+    update_file_metadata(nullptr, task);
+    print_plugin_close_information(nullptr, task);
+}
+
+// Makes room for other files. One that is written to again is followed again, with a new copy;
+// one that is only mapped is not read at its close.
+void win_fileextractor::finish_oldest(drakvuf_trap_info_t* info)
+{
+    std::vector<task_t*> idle;
+    for (auto& i: tasks)
+        if (!i.second->injection_in_flight())
+            idle.push_back(i.second.get());
+    std::sort(idle.begin(), idle.end(), [](const task_t* a, const task_t* b)
+    {
+        return a->number < b->number;
+    });
+
+    size_t finished = 0;
+    for (; finished < idle.size() && followed.crowded(); finished++)
+    {
+        finish_open_task(*idle[finished]);
+        remove_task(info, *idle[finished], nullptr, false);
+    }
+
+    if (finished)
+        print_extraction_failure(info, "", "Too many files are open for writing: the " + std::to_string(finished) +
+            " that were opened first are taken as they are now");
+}
+
+// Windows closes what an ended process had open without a call of NtClose, and gives its number to
+// another process
+event_response_t win_fileextractor::delete_process_cb(drakvuf_t, drakvuf_trap_info_t* info)
+{
+    vmi_pid_t pid = 0;
+    if (this->is_stopping() ||
+        !drakvuf_get_process_pid(drakvuf, drakvuf_get_function_argument(drakvuf, info, 1), &pid))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    for (auto it = tasks.begin(); it != tasks.end();)
+    {
+        task_t& task = *(it++)->second;
+        if (task.pid != static_cast<uint64_t>(pid))
+            continue;
+
+        // Its thread is gone, and with it the call it was in
+        if (task.injection_in_flight())
+        {
+            mark_incomplete(info, task, "The process ended while the file was read; the copy is incomplete");
+            pools.give_back(task.pool);
+            apply_deferred_writes(info, task);
+        }
+        finish_open_task(task);
+        remove_task(info, task, nullptr, false);
+    }
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
 void win_fileextractor::free_resources(drakvuf_trap_info_t* info, task_t& task)
 {
     PRINT_DEBUG(
@@ -1999,6 +2074,7 @@ void win_fileextractor::remove_task(drakvuf_trap_info_t* info, task_t& task,
         free_resources(info, task);
 
     task.forget_deferred(this->deferred_total);
+    followed.remove(task.name_bytes());
     tasks.erase(make_task_id(task));
 }
 
@@ -2314,14 +2390,7 @@ task_t* win_fileextractor::get_task_for_delete(vmi_instance_t vmi,
             return nullptr;
         }
 
-        tasks[id] = std::make_unique<task_t>(handle,
-                filename,
-                task_t::task_reason::del,
-                file);
-        // save some process info
-        tasks[id]->pid = info->attached_proc_data.pid;
-        tasks[id]->ppid = info->attached_proc_data.ppid;
-        tasks[id]->process_name = info->proc_data.name;
+        return add_task(info, handle, filename, task_t::task_reason::del, file);
     }
 
     return tasks.find(id)->second.get();
@@ -2354,14 +2423,8 @@ task_t* win_fileextractor::get_task_for_eof(vmi_instance_t vmi,
             return nullptr;
         }
 
-        tasks[id] = std::make_unique<task_t>(handle,
-                filename,
-                task_t::task_reason::write,
-                file);
-        // save some process info
-        tasks[id]->pid = info->attached_proc_data.pid;
-        tasks[id]->ppid = info->attached_proc_data.ppid;
-        tasks[id]->process_name = info->proc_data.name;
+        if (!add_task(info, handle, filename, task_t::task_reason::write, file))
+            return nullptr;
     }
 
     task_t* task = tasks.find(id)->second.get();
@@ -2468,15 +2531,8 @@ task_t* win_fileextractor::writefile_cb_get_task(drakvuf_trap_info_t* info)
             }
 
             // create new task
-            tasks[id] = std::make_unique<task_t>(handle,
-                    filename,
-                    task_t::task_reason::write,
-                    file);
-
-            // save some process info
-            tasks[id]->pid = info->attached_proc_data.pid;
-            tasks[id]->ppid = info->attached_proc_data.ppid;
-            tasks[id]->process_name = info->proc_data.name;
+            if (!add_task(info, handle, filename, task_t::task_reason::write, file))
+                return nullptr;
         }
         task = tasks.find(id)->second.get();
         if (is_task_busy(info, task, "Defer NtWriteFile"))
@@ -2584,6 +2640,7 @@ win_fileextractor::win_fileextractor(drakvuf_t drakvuf,
     this->createsection_hook = createSyscallHook("ZwCreateSection", &win_fileextractor::createsection_cb);
     this->createfile_hook = createSyscallHook("NtCreateFile", &win_fileextractor::createfile_cb);
     this->openfile_hook = createSyscallHook("NtOpenFile", &win_fileextractor::openfile_cb);
+    this->delete_process_hook = createSyscallHook("PspProcessDelete", &win_fileextractor::delete_process_cb);
 }
 
 /* NOTE One should run drakvuf loop to restore VM state.
@@ -2614,17 +2671,8 @@ bool win_fileextractor::stop_impl()
         }
 
     //hash calculation and metadata update for still opened tasks
-    task_t* task;
     for (auto& i: tasks)
-    {
-        task = i.second.get();
-        if (!task->error)
-        {
-            calc_checksum(*task);
-            update_file_metadata(nullptr, *task);
-            print_plugin_close_information(nullptr, *task);
-        }
-    }
+        finish_open_task(*i.second);
 
     return true;
 }

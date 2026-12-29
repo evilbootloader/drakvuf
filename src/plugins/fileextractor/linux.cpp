@@ -105,6 +105,7 @@
 #include <inttypes.h>
 #include <sys/stat.h>
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <mutex>
 #include <fstream>
@@ -253,6 +254,8 @@ linux_fileextractor::linux_fileextractor(drakvuf_t drakvuf, const fileextractor_
     }
     if (!compat_syscall_hook)
         fprintf(stderr, "[FILEEXTRACTOR-LINUX] No 32-bit syscall dispatcher found, the files 32-bit processes write are not extracted\n");
+
+    exit_hook = createSyscallHook("acct_collect", &linux_fileextractor::acct_collect_cb, "acct_collect", UNLIMITED_TTL, true);
 }
 
 bool linux_fileextractor::stop_impl()
@@ -563,6 +566,26 @@ event_response_t linux_fileextractor::compat_syscall_cb(drakvuf_t drakvuf, drakv
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+/* acct_collect(long exitcode, int group_dead): do_exit calls it for every thread, for the last one with
+ * group_dead set. The kernel closes what an ended process had open without a close, and gives its
+ * number to another process. Runs on several vCPU threads at once, as syscall_cb. */
+event_response_t linux_fileextractor::acct_collect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    if (!static_cast<uint32_t>(drakvuf_get_function_argument(drakvuf, info, 2)))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    const uint64_t pid = info->proc_data.pid;
+    std::lock_guard<std::mutex> lock(this->write_mtx);
+    auto file = this->tracked_files.lower_bound({ pid, INT_MIN });
+    while (file != this->tracked_files.end() && file->first.first == pid)
+    {
+        this->followed.remove(file->second.name_bytes());
+        file = this->tracked_files.erase(file);
+    }
+    this->ignored_fds.erase(this->ignored_fds.lower_bound({ pid, INT_MIN }), this->ignored_fds.upper_bound({ pid, INT_MAX }));
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
 void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const uint64_t args[4])
 {
     const uint64_t fd_val = args[0], buf_addr = args[1], offset = args[3];
@@ -574,7 +597,11 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
     {
         auto key = std::make_pair(static_cast<uint64_t>(info->proc_data.pid), (int)fd_val);
         std::lock_guard<std::mutex> lock(this->write_mtx);
-        this->tracked_files.erase(key);
+        if (auto file = this->tracked_files.find(key); file != this->tracked_files.end())
+        {
+            this->followed.remove(file->second.name_bytes());
+            this->tracked_files.erase(file);
+        }
         this->ignored_fds.erase(key);
         return;
     }
@@ -613,6 +640,9 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
             return;
         ignored_fds.erase(ignored);
     }
+    /* Only spares looking at a descriptor again, for a while */
+    if (ignored_fds.size() >= MAX_FOLLOWED_FILES)
+        ignored_fds.clear();
 
     /* Get or create file tracking info */
     auto it = tracked_files.find(file_key);
@@ -664,6 +694,14 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
             file_info.dump_path = make_dump_filename(filename, file_info.sequence_num);
         }
 
+        if (this->followed.full(file_info.name_bytes()))
+        {
+            print_extraction_info(drakvuf, info, filename, 0, file_info.dump_path,
+                "Too many files are open for writing: what is written to those from now on goes into new copies");
+            this->tracked_files.clear();
+            this->followed = {};
+        }
+        this->followed.add(file_info.name_bytes());
         it = tracked_files.emplace(file_key, std::move(file_info)).first;
 
         PRINT_DEBUG("[FILEEXTRACTOR-LINUX] New file: %s (seq=%d, pid=%d, fd=%d)\n",
