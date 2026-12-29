@@ -1095,7 +1095,13 @@ static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvu
     std::unique_lock<std::shared_mutex> lock(plugin->dlls_mtx);
     auto dll_meta = get_pending_dll(drakvuf, info, plugin);
     if (dll_meta)
-        return perform_hooking(drakvuf, info, plugin, dll_meta);
+    {
+        auto ret = perform_hooking(drakvuf, info, plugin, dll_meta);
+        // Done: the call it was done in still has its own DLL. With injection
+        // the registers are the call's again only after this callback.
+        if (plugin->injection_mode || !dll_meta->v.is_hooked)
+            return ret;
+    }
 
     try_hook_ntdll(drakvuf, info, plugin);
 
@@ -1184,7 +1190,13 @@ static event_response_t map_view_of_section_hook_cb(drakvuf_t drakvuf, drakvuf_t
     std::unique_lock<std::shared_mutex> lock(plugin->dlls_mtx);
     auto dll_meta = get_pending_dll(drakvuf, info, plugin);
     if (dll_meta)
-        return perform_hooking(drakvuf, info, plugin, dll_meta);
+    {
+        auto ret = perform_hooking(drakvuf, info, plugin, dll_meta);
+        // Done: the call it was done in still has its own DLL. With injection
+        // the registers are the call's again only after this callback.
+        if (plugin->injection_mode || !dll_meta->v.is_hooked)
+            return ret;
+    }
 
     try_hook_ntdll(drakvuf, info, plugin);
 
