@@ -3,6 +3,7 @@
 #include "win-offsets.h"
 #include "linux.h"
 #include "linux-offsets.h"
+#include "linux-exports.h"
 
 #include <check.h>
 
@@ -342,6 +343,140 @@ START_TEST(test_registry_path)
 }
 END_TEST
 
+// A module at 0x700000: its headers, one page after another the dynamic section, .dynsym, .dynstr and the notes
+#define MODULE 0x700000
+static struct
+{
+    struct
+    {
+        uint32_t magic, pad[7];
+        uint64_t phoff, shoff;
+        uint32_t flags;
+        uint16_t ehsize, phentsize, phnum, shdr[3];
+        struct
+        {
+            uint32_t type, flags;
+            uint64_t offset, vaddr, paddr, filesz, memsz, align;
+        } ph[8];
+    } header;
+    uint64_t dynamic[8][2];
+    struct
+    {
+        uint32_t name, info;
+        uint64_t value, size;
+    } dynsym[4];
+    char dynstr[32];
+    uint32_t notes[16];
+} module;
+
+static bool module_pid(drakvuf_t drakvuf, addr_t process, vmi_pid_t* pid)
+{
+    *pid = 1;
+    return true;
+}
+
+static drakvuf_t module_start(void)
+{
+    static const char names[] = "\0fopen\0a_name_longer_than_any\0x";
+    static const uint32_t notes[] = { 4, 4, 1, 0x554e47, 7, 4, 4, 3, 0x554e47, 0x04030201 };
+    drakvuf_t drakvuf = reader_start();
+
+    drakvuf->osi.get_process_pid = module_pid;
+    drakvuf->offsets[ELF64HDR_PHOFF] = 32;
+    drakvuf->offsets[ELF64HDR_PHENTSIZE] = 54;
+    drakvuf->offsets[ELF64HDR_PHNUM] = 56;
+    drakvuf->offsets[ELF64PHDR_VADDR] = 16;
+    drakvuf->offsets[ELF64PHDR_MEMSZ] = 40;
+    drakvuf->offsets[ELF64SYM_VALUE] = 8;
+
+    memset(&module, 0, sizeof(module));
+    module.header.magic = 0x464c457f;
+    module.header.phoff = offsetof(typeof(module.header), ph);
+    module.header.phentsize = sizeof(module.header.ph[0]);
+    module.header.phnum = 2;
+    module.header.ph[0].type = 4;
+    module.header.ph[0].vaddr = 0x4000;
+    module.header.ph[0].memsz = sizeof(notes);
+    module.header.ph[1].type = 2;
+    module.header.ph[1].vaddr = 0x1000;
+    module.dynamic[0][0] = 5;
+    module.dynamic[0][1] = MODULE + 0x3000;
+    module.dynamic[1][0] = 6;
+    module.dynamic[1][1] = MODULE + 0x2000;
+    module.dynamic[2][0] = 0xb;
+    module.dynamic[2][1] = sizeof(module.dynsym[0]);
+    // "open" is the end of "fopen", and the last name ends with the memory
+    module.dynsym[1].name = 8;
+    module.dynsym[1].value = 0x10;
+    module.dynsym[2].name = 2;
+    module.dynsym[2].value = 0x20;
+    module.dynsym[3].name = sizeof(names) - 2;
+    module.dynsym[3].value = 0x30;
+    memcpy(module.dynstr, names, sizeof(names));
+    memcpy(module.notes, notes, sizeof(notes));
+    guest_map(MODULE, &module.header, sizeof(module.header));
+    guest_map(MODULE + 0x1000, module.dynamic, sizeof(module.dynamic));
+    guest_map(MODULE + 0x2000, module.dynsym, sizeof(module.dynsym));
+    guest_map(MODULE + 0x3000, module.dynstr, sizeof(names));
+    guest_map(MODULE + 0x4000, module.notes, sizeof(notes));
+    return drakvuf;
+}
+
+START_TEST(test_symbols_of_a_module)
+{
+    static const char* const wanted[] = { "open", "x", "fope", "missing" };
+    static uint8_t letters[VMI_PS_4KB], symbol[VMI_PS_4KB];
+    drakvuf_t drakvuf = module_start();
+    addr_t vas[G_N_ELEMENTS(wanted)];
+
+    linux_module_syms2va(drakvuf, 0x1000, MODULE, wanted, G_N_ELEMENTS(wanted), vas);
+    ck_assert_uint_eq(vas[0], MODULE + 0x20);
+    ck_assert_uint_eq(vas[1], MODULE + 0x30);
+    ck_assert_uint_eq(vas[2], 0);
+    ck_assert_uint_eq(vas[3], 0);
+
+    // The process says of its module what it likes: entries of one byte over 1 GiB, all with a name that has no end
+    memset(letters, 'a', sizeof(letters));
+    memset(symbol, 1, sizeof(symbol));
+    module.dynamic[0][1] = 0x100000000;
+    module.dynamic[1][1] = 0x100000000 - (1 << 30);
+    module.dynamic[2][1] = 1;
+    guest_map_again(0x100000000, letters, sizeof(letters), 1ULL << 30);
+    guest_map_again(0x100000000 - (1 << 30), symbol, sizeof(symbol), 1ULL << 30);
+    guest.reads = guest.bytes = 0;
+    guest.reads_max = 1000000;
+    linux_module_syms2va(drakvuf, 0x1000, MODULE, wanted, G_N_ELEMENTS(wanted), vas);
+    ck_assert(guest.reads < guest.reads_max);
+    ck_assert_uint_le(guest.bytes, 16 << 20);
+    reader_stop(drakvuf);
+}
+END_TEST
+
+START_TEST(test_build_id_of_a_module)
+{
+    static const uint8_t zero[VMI_PS_4KB];
+    drakvuf_t drakvuf = module_start();
+    uint8_t id[20];
+
+    ck_assert_uint_eq(linux_module_build_id(drakvuf, 0x1000, MODULE, id, sizeof(id)), 4);
+    ck_assert(!memcmp(id, "\x01\x02\x03\x04", 4));
+
+    // 1 GiB of empty notes, which the same header names 65535 times
+    module.header.ph[0].vaddr = 0x100000000;
+    module.header.ph[0].memsz = 1 << 30;
+    guest_map_again(MODULE + 0x100000000, zero, sizeof(zero), 1ULL << 30);
+    guest.reads = 0;
+    ck_assert_uint_eq(linux_module_build_id(drakvuf, 0x1000, MODULE, id, sizeof(id)), 0);
+    ck_assert_uint_le(guest.reads, 10000);
+    module.header.phentsize = 0;
+    module.header.phnum = 65535;
+    ck_assert_uint_eq(linux_module_build_id(drakvuf, 0x1000, MODULE, id, sizeof(id)), 0);
+    ck_assert_uint_eq(linux_module_span(drakvuf, 0x1000, MODULE), 0);
+    ck_assert_uint_le(guest.reads, 10000);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 int main(void)
 {
     Suite* s = suite_create("libdrakvuf");
@@ -354,6 +489,8 @@ int main(void)
     tcase_add_test(tc_core, test_lists_of_windows_end);
     tcase_add_test(tc_core, test_list_of_linux_ends);
     tcase_add_test(tc_core, test_registry_path);
+    tcase_add_test(tc_core, test_symbols_of_a_module);
+    tcase_add_test(tc_core, test_build_id_of_a_module);
     suite_add_tcase(s, tc_core);
 
     SRunner* sr = srunner_create(s);

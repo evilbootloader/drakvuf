@@ -147,6 +147,14 @@
 // VMAs, a dynamic section a few dozen entries.
 #define VMA_WALK_MAX            65536
 #define DYNAMIC_ENTRIES_MAX     1024
+// The same for what else a module says of itself. ld.so and the kernel take entries
+// of these sizes only, and the kernel no more than 64 KiB of program headers. libc
+// has some 3000 symbols, and a module two or three notes.
+#define PHDR_SIZE               56
+#define PHDRS_MAX               (65536 / PHDR_SIZE)
+#define DYNSYM_SIZE             0x18
+#define DYNSYM_MAX              65536
+#define NOTES_MAX               64
 
 addr_t linux_eprocess_sym2va(drakvuf_t drakvuf, addr_t eprocess_base, const char* lib, const char* sym)
 {
@@ -291,7 +299,8 @@ addr_t linux_module_span(drakvuf_t drakvuf, addr_t eprocess_base, addr_t module_
 
     uint16_t size_of_program_headers;
     ctx.addr = module_base + drakvuf->offsets[ELF64HDR_PHENTSIZE];
-    if (VMI_FAILURE == vmi_read_16(vmi, &ctx, &size_of_program_headers))
+    if (VMI_FAILURE == vmi_read_16(vmi, &ctx, &size_of_program_headers) ||
+        size_of_program_headers != PHDR_SIZE || num_of_program_headers > PHDRS_MAX)
         return 0;
 
     addr_t offset = 0, span = 0;
@@ -379,7 +388,8 @@ bool linux_module_syms2va(drakvuf_t drakvuf, addr_t eprocess_base, addr_t module
 
     uint16_t size_of_program_headers;
     ctx.addr = text_segment_address + drakvuf->offsets[ELF64HDR_PHENTSIZE];
-    if (VMI_FAILURE == vmi_read_16(vmi, &ctx, &size_of_program_headers))
+    if (VMI_FAILURE == vmi_read_16(vmi, &ctx, &size_of_program_headers) ||
+        size_of_program_headers != PHDR_SIZE || num_of_program_headers > PHDRS_MAX)
         return false;
 
     // Extracting DYNAMIC SEGMENT offset program headers
@@ -409,7 +419,7 @@ bool linux_module_syms2va(drakvuf_t drakvuf, addr_t eprocess_base, addr_t module
     // Exracting address of dynsym and dynstr sections from Dynamic section table entries
 
     addr_t dynsym_offset = 0, dynstr_offset = 0, versym_offset = 0;
-    addr_t dynsym_entry_size = 0x18, dynstr_size = 0;
+    addr_t dynstr_size = 0;
     // addr_t rela_section_offset =0, rela_section_size=0, rela_section_entry=0x18; // set defaults incase not defined
 
     ctx.addr = text_segment_address + dynamic_section_offset;
@@ -445,8 +455,6 @@ bool linux_module_syms2va(drakvuf_t drakvuf, addr_t eprocess_base, addr_t module
 
         if (word == 0xa) // size of .strtab section
             dynstr_size = ptr;
-        if (word == 0xb) // size of an entry in .symtab section
-            dynsym_entry_size = ptr;
         if (word == DT_VERSYM_TAG)
             versym_offset = ptr;
     } while (word != 0x0 && ptr != 0x0);
@@ -502,18 +510,24 @@ bool linux_module_syms2va(drakvuf_t drakvuf, addr_t eprocess_base, addr_t module
     size_t found = 0;
     bool ok = true;
 
-    size_t max_symbols = 65536;
-    if (dynstr_offset > dynsym_offset && dynsym_entry_size)
+    size_t max_symbols = DYNSYM_MAX;
+    if (dynstr_offset > dynsym_offset)
     {
         // .dynsym is conventionally laid out immediately before .dynstr, so
         // the gap between them bounds the symbol count. Falls back to the cap
         // above for anything unusual, since nothing records the count.
-        max_symbols = (dynstr_offset - dynsym_offset) / dynsym_entry_size;
+        max_symbols = MIN(max_symbols, (dynstr_offset - dynsym_offset) / DYNSYM_SIZE);
     }
+
+    // Of a name only what can match is read: a longer one is none of syms
+    size_t name_size = 0;
+    for (size_t j = 0; j < count; j++)
+        name_size = MAX(name_size, strlen(syms[j]) + 1);
+    char* symbol_name = g_malloc(name_size + 1);
 
     for (size_t i = 0; i < max_symbols && found < count; i++)
     {
-        addr_t entry = dynsym_offset + i * dynsym_entry_size;
+        addr_t entry = dynsym_offset + i * DYNSYM_SIZE;
 
         uint32_t st_name;
         ctx.addr = entry + drakvuf->offsets[ELF64SYM_NAME];
@@ -526,10 +540,12 @@ bool linux_module_syms2va(drakvuf_t drakvuf, addr_t eprocess_base, addr_t module
         if (!st_name || (dynstr_size && st_name >= dynstr_size))
             continue;
 
+        // The last names of the table can end right before memory that is not mapped
+        size_t bytes_read = 0;
         ctx.addr = dynstr_offset + st_name;
-        char* symbol_name = vmi_read_str(vmi, &ctx);
-        if (!symbol_name)
+        if (VMI_FAILURE == vmi_read(vmi, &ctx, name_size, symbol_name, &bytes_read) && !bytes_read)
             continue;
+        symbol_name[MIN(bytes_read, name_size)] = '\0';
 
         size_t match = count;
         for (size_t j = 0; j < count; j++)
@@ -540,7 +556,6 @@ bool linux_module_syms2va(drakvuf_t drakvuf, addr_t eprocess_base, addr_t module
                 break;
             }
         }
-        g_free(symbol_name);
 
         if (match == count)
             continue;
@@ -590,6 +605,7 @@ bool linux_module_syms2va(drakvuf_t drakvuf, addr_t eprocess_base, addr_t module
             if (!vas[j])
                 vas[j] = fallback[j];
 
+    g_free(symbol_name);
     g_free(fallback);
     return ok;
 }
@@ -639,10 +655,12 @@ size_t linux_module_build_id(drakvuf_t drakvuf, addr_t eprocess_base, addr_t mod
 
     uint16_t size_of_program_headers;
     ctx.addr = module_base + drakvuf->offsets[ELF64HDR_PHENTSIZE];
-    if (VMI_FAILURE == vmi_read_16(vmi, &ctx, &size_of_program_headers))
+    if (VMI_FAILURE == vmi_read_16(vmi, &ctx, &size_of_program_headers) ||
+        size_of_program_headers != PHDR_SIZE || num_of_program_headers > PHDRS_MAX)
         return 0;
 
     addr_t offset = 0;
+    unsigned notes = 0;
     for (uint16_t i = 0; i < num_of_program_headers; i++, offset += size_of_program_headers)
     {
         uint32_t ph_type;
@@ -664,7 +682,7 @@ size_t linux_module_build_id(drakvuf_t drakvuf, addr_t eprocess_base, addr_t mod
 
         // Elf64_Nhdr: namesz, descsz, type, then the name and the descriptor, each padded to 4 bytes
         addr_t note = module_base + ph_vaddr, end = note + ph_memsz;
-        while (note + 12 <= end)
+        while (note + 12 <= end && notes++ < NOTES_MAX)
         {
             uint32_t nhdr[3];
             ctx.addr = note;

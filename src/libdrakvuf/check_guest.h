@@ -29,6 +29,7 @@ struct va_block
     addr_t va;
     size_t size;
     const void* data;
+    size_t period;                  // of the data in the block: one page may be mapped again and again
 };
 
 static struct
@@ -113,13 +114,18 @@ static inline uint8_t guest_executes(uint16_t view, addr_t pa)
     return byte;
 }
 
-static inline void guest_map(addr_t va, const void* data, size_t size)
+static inline void guest_map_again(addr_t va, const void* data, size_t period, size_t size)
 {
     g_assert(guest.n_blocks < G_N_ELEMENTS(guest.blocks));
     guest.blocks[guest.n_blocks++] = (struct va_block)
     {
-        .va = va, .size = size, .data = data
+        .va = va, .size = size, .data = data, .period = period
     };
+}
+
+static inline void guest_map(addr_t va, const void* data, size_t size)
+{
+    guest_map_again(va, data, size, size);
 }
 
 // As LibVMI: what lies before the first byte that is not mapped is read
@@ -139,6 +145,8 @@ static status_t va_read(addr_t va, size_t count, void* buf, size_t* bytes_read)
             break;
         size_t offset = va + done - block->va;
         size_t n = MIN(count - done, block->size - offset);
+        offset %= block->period;
+        n = MIN(n, block->period - offset);
         memcpy((uint8_t*)buf + done, (const uint8_t*)block->data + offset, n);
         done += n;
     }
@@ -327,6 +335,27 @@ status_t vmi_read_32_va(vmi_instance_t vmi, addr_t vaddr, vmi_pid_t pid, uint32_
 status_t vmi_read_addr_va(vmi_instance_t vmi, addr_t vaddr, vmi_pid_t pid, addr_t* value)
 {
     return va_read(vaddr, sizeof(*value), value, NULL);
+}
+
+char* vmi_read_str(vmi_instance_t vmi, const access_context_t* ctx)
+{
+    GString* str = g_string_new(NULL);
+    char page[VMI_PS_4KB];
+    size_t n = 0;
+
+    do
+    {
+        va_read(ctx->addr + str->len, sizeof(page), page, &n);
+        g_string_append_len(str, page, strnlen(page, n));
+    } while (n == sizeof(page) && !memchr(page, 0, n) && str->len < VMI_READ_STR_MAX);
+
+    return g_string_free(str, !str->len && !n);
+}
+
+char* vmi_read_str_va(vmi_instance_t vmi, addr_t vaddr, vmi_pid_t pid)
+{
+    ACCESS_CONTEXT(ctx, .addr = vaddr);
+    return vmi_read_str(vmi, &ctx);
 }
 
 status_t vmi_read_addr_ksym(vmi_instance_t vmi, const char* sym, addr_t* value)
