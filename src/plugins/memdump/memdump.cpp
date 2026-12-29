@@ -226,6 +226,7 @@ bool dump_memory_region(
     size_t num_pages;
     size_t kept_pages;
     unsigned failures = 0;
+    bool is_new;
     // What was asked for. len_bytes is what is dumped of it.
     region_bytes = std::max(region_bytes, len_bytes);
     const bool cut = region_bytes > DUMP_MAX_BYTES;
@@ -371,9 +372,8 @@ bool dump_memory_region(
 
     display_file = (const char*)file;
 
-    // The same memory dumped again replaces its file
-    if (access(file_path, F_OK) != 0)
-        plugin->budget.take(access_ptrs, num_pages);
+    // The same memory dumped again replaces its file. It has its sidecar then: only the record is new.
+    is_new = access(file_path, F_OK) != 0;
     if (rename(tmp_file_path, file_path) != 0)
     {
         display_file = DUMP_NAME_FAILED;
@@ -382,10 +382,13 @@ bool dump_memory_region(
     if (cut)
         plugin->budget.count_cut(proc->pid);
 
-    if (asprintf(&metafile, "%s/memdump.%06d", plugin->memdump_dir, sequence_number) < 0)
-        goto done;
-
-    save_file_metadata(proc, metafile, file, len_bytes, region_bytes, absent_pages->value, dump_addr, info->trap->name, reason, sequence_number, extras);
+    if (is_new)
+    {
+        plugin->budget.take(access_ptrs, num_pages);
+        if (asprintf(&metafile, "%s/memdump.%06d", plugin->memdump_dir, sequence_number) < 0)
+            goto done;
+        save_file_metadata(proc, metafile, file, len_bytes, region_bytes, absent_pages->value, dump_addr, info->trap->name, reason, sequence_number, extras);
+    }
 
     ret = true;
 

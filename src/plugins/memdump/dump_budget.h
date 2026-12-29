@@ -23,8 +23,12 @@ static constexpr uint64_t DUMP_MAX_TOTAL_BYTES = 2ULL << 30;
 // nothing but is hashed and scanned like the rest
 static constexpr uint64_t DUMP_MAX_HOLE_BYTES = 2ULL << 30;
 
+// And how many files they are, each with its sidecar: the smallest takes 8 KiB, so without this the two limits above
+// would let a sample that changes a byte between its calls leave half a million. Far more than are looked at by anyone.
+static constexpr size_t DUMP_MAX_FILES = 16384;
+
 /*
- * The two above, as they are used up. Only memory that is there counts towards
+ * The limits above, as they are used up. Only memory that is there counts towards
  * the first: a call that names 64 MiB of nothing, which the kernel is about to
  * refuse, must not take the room of the payload that is unpacked later.
  *
@@ -43,14 +47,17 @@ public:
     // the first hole once there is no room for holes, or none
     size_t room_for(void* const* pages, size_t count) const
     {
+        if (files >= DUMP_MAX_FILES)
+            return 0;
         if (count * VMI_PS_4KB - present(pages, count) > DUMP_MAX_HOLE_BYTES - holes)
             count = std::find(pages, pages + count, nullptr) - pages;
         return present(pages, count) <= DUMP_MAX_TOTAL_BYTES - data ? count : 0;
     }
 
-    // For pages that room_for() had room for
+    // For a new file of pages that room_for() had room for
     void take(void* const* pages, size_t count)
     {
+        files++;
         data += present(pages, count);
         holes += count * VMI_PS_4KB - present(pages, count);
     }
@@ -70,6 +77,7 @@ private:
     std::map<vmi_pid_t, unsigned> cut;
     uint64_t data = 0;
     uint64_t holes = 0;
+    size_t files = 0;
 };
 
 /*

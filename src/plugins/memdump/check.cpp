@@ -186,6 +186,19 @@ START_TEST(test_large_region_is_cut_a_few_times)
 }
 END_TEST
 
+// One page each, with another byte in it
+START_TEST(test_files_have_a_limit)
+{
+    static char memory;
+    dump_budget budget;
+    const auto page = region(1, &memory);
+    size_t files = 0;
+    while (files < 1000000 && dump(budget, page))
+        files++;
+    ck_assert_uint_eq(files, DUMP_MAX_FILES);
+}
+END_TEST
+
 static Suite* memdump_suite(void)
 {
     Suite* s = suite_create("memdump");
@@ -196,6 +209,7 @@ static Suite* memdump_suite(void)
     tcase_add_test(tc_core, test_memory_takes_room);
     tcase_add_test(tc_core, test_page_that_cannot_be_mapped);
     tcase_add_test(tc_core, test_large_region_is_cut_a_few_times);
+    tcase_add_test(tc_core, test_files_have_a_limit);
     suite_add_tcase(s, tc_core);
     return s;
 }
