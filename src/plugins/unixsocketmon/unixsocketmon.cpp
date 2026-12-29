@@ -521,12 +521,24 @@ void unixsocketmon::record_send(drakvuf_t drakvuf, drakvuf_trap_info_t* info, ui
     print_message(drakvuf, info, family_type, ep, size, message);
 }
 
-// A message's record, sent or received: its endpoints, size and first
-// print_max_size bytes, as text when they are, else as a binary string
+/*
+ * A message's record, sent or received: its endpoints, size and first
+ * print_max_size bytes, as text when they are, else as a binary string.
+ *
+ * A send's bytes are read before the kernel copies them. The program decides
+ * whether they are in memory then: a file it mapped and never touched is not,
+ * and the copy brings it in. Read again at the return, they would be there, and
+ * a send that never returns would have no record. So how many of them are
+ * missing is said, as it is for pages, and for more segments than are read.
+ */
 void unixsocketmon::print_message(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t family,
     const socket_endpoints& ep, uint64_t size, const std::vector<uint8_t>& message)
 {
     auto socket_family_str = socket_family_to_str((socket_family_t)family);
+    std::vector<std::pair<std::string, fmt::Nval<uint64_t>>> unread;    // No key where there is none
+    const uint64_t wanted = std::min(size, this->print_max_size);
+    if (message.size() < wanted)
+        unread.emplace_back("Unread", fmt::Nval(wanted - message.size()));
     unicode_string_t msg =
     {
         .length = message.size(),
@@ -543,7 +555,8 @@ void unixsocketmon::print_message(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
             keyval("Type", fmt::Rstr(socket_family_str)),
             ep.keyvals(),
             keyval("Size", fmt::Nval(size)),
-            keyval("Value", fmt::BinaryString(message.data(), message.size()))
+            keyval("Value", fmt::BinaryString(message.data(), message.size())),
+            unread
         );
     }
     else
@@ -552,7 +565,8 @@ void unixsocketmon::print_message(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
             keyval("Type", fmt::Rstr(socket_family_str)),
             ep.keyvals(),
             keyval("Size", fmt::Nval(size)),
-            keyval("Value", fmt::Estr(reinterpret_cast<char*>(out.contents)))
+            keyval("Value", fmt::Estr(reinterpret_cast<char*>(out.contents))),
+            unread
         );
     }
 
