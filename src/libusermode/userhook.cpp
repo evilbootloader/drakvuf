@@ -353,6 +353,17 @@ static dll_t* create_dll_meta(drakvuf_t drakvuf, drakvuf_trap_info* info, userho
     if (dll_meta.targets.empty())
         return nullptr;
 
+    auto known = plugin->loaded_dlls.find(proc_data.pid);
+    if ((known != plugin->loaded_dlls.end() && known->second.size() >= userhook::MAX_VIEWS)
+        || plugin->tracked_targets + dll_meta.targets.size() > userhook::MAX_TARGETS)
+    {
+        if (plugin->full.insert(proc_data.base_addr).second)
+            for (const auto& reg : plugin->plugins)
+                if (reg.limit_cb)
+                    reg.limit_cb(drakvuf, proc_data.pid, "too many views of DLLs: what it maps from now on is not hooked", reg.extra);
+        return nullptr;
+    }
+
     PRINT_DEBUG("[USERHOOK] Found DLL which is worth processing %llx: %s\n", (unsigned long long)vad_start, dll_name.data());
 
     ACCESS_CONTEXT(ctx,
@@ -399,6 +410,7 @@ static dll_t* create_dll_meta(drakvuf_t drakvuf, drakvuf_trap_info* info, userho
     }
 
     auto it = plugin->loaded_dlls.emplace(proc_data.pid, std::vector<dll_t>()).first;
+    plugin->tracked_targets += dll_meta.targets.size();
     it->second.push_back(std::move(dll_meta));
     return &it->second.back();
 }
@@ -675,6 +687,7 @@ static void release_dll(drakvuf_t drakvuf, userhook* plugin, dll_t& dll)
     }
     if (dll.shares_image)
         release_shared_image(drakvuf, plugin, image_key(dll));
+    plugin->tracked_targets -= dll.targets.size();
 }
 
 bool is_pagetable_loaded(vmi_instance_t vmi, addr_t vaddr, addr_t process_dtb)
@@ -1214,6 +1227,8 @@ static event_response_t clean_process_address_space_hook_cb(drakvuf_t drakvuf, d
 
         process = dlls.empty() ? plugin->loaded_dlls.erase(process) : std::next(process);
     }
+
+    plugin->full.erase(cleaned_process_base);
 
     return VMI_EVENT_RESPONSE_NONE;
 }

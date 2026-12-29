@@ -261,6 +261,16 @@ public:
     // map pid -> list of loaded/hooked dlls
     std::map<vmi_pid_t, std::vector<dll_t>> loaded_dlls;
 
+    // A process can map one DLL again and again, each view with all its targets
+    // and, at an address of its own, breakpoints on the same functions. The hook
+    // list names about 70 DLLs, which a program has once each and ntdll twice
+    // under WoW64. A target takes about 250 bytes; all processes of a guest
+    // with every one of those DLLs would have 300000.
+    static constexpr size_t MAX_VIEWS = 256;            // of a process
+    static constexpr size_t MAX_TARGETS = 1000000;      // of all together
+    size_t tracked_targets = 0;
+    std::set<addr_t> full;      // the processes (EPROCESS) past a limit, which has been said
+
     /*
      * DLL images hooked once for all processes that map them at the same address.
      * Windows maps an image section at one address per boot, onto the same physical

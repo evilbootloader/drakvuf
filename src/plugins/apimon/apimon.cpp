@@ -738,6 +738,16 @@ void apimon::reload_hooks(drakvuf_t drakvuf)
     drakvuf_userhook_lists_changed(drakvuf);
 }
 
+static void on_not_hooked(drakvuf_t drakvuf, vmi_pid_t pid, const char* reason, void* extra)
+{
+    apimon* plugin = (apimon*)extra;
+    fmt::print(plugin->m_output_format, "apimon", drakvuf, nullptr,
+        keyval("Event", fmt::Rstr("not_tracked")),
+        keyval("PID", fmt::Nval(pid)),
+        keyval("Reason", fmt::Qstr(std::string(reason)))
+    );
+}
+
 static void on_dll_hooked(drakvuf_t drakvuf, const dll_view_t* dll, const std::vector<hook_target_view_t>& targets, void* extra)
 {
     apimon* plugin = (apimon*)extra;
@@ -1059,7 +1069,8 @@ true)
     {
         .pre_cb = on_dll_discovered,
         .post_cb = on_dll_hooked,
-        .extra = (void*)this
+        .extra = (void*)this,
+        .limit_cb = on_not_hooked
     };
     drakvuf_register_usermode_callback(drakvuf, &reg);
 
