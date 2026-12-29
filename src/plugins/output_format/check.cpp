@@ -417,6 +417,43 @@ START_TEST(test_small_integers_are_numbers)
 }
 END_TEST
 
+// A record is UTF-8 whatever the guest's bytes are, and says which they were
+START_TEST(test_jsonfmt_bytes_that_are_no_utf8)
+{
+    using namespace std::string_literals;
+    const auto printed = [](const std::string& text)
+    {
+        std::stringstream quoted, encoded;
+        jsonfmt::print_data(quoted, fmt::Qstr(text), ',');
+        // drakvuf_escape_str is not here: what it is given
+        const auto given = jsonfmt::is_utf8(text) ? text : jsonfmt::escape_non_utf8(text);
+        jsonfmt::print_data(encoded, fmt::Qstr(given), ',');
+        ck_assert(quoted.str() == encoded.str());
+        ck_assert(g_utf8_validate(quoted.str().c_str(), -1, nullptr));
+        return quoted.str();
+    };
+
+    // As it was
+    ck_assert(printed("simple") == "\"simple\"");
+    ck_assert(printed("простая строка \U0001f600") == "\"простая строка \U0001f600\"");
+    ck_assert(printed("a\0b"s) == "\"a\\u0000b\"");
+
+    ck_assert(printed("\xff") == "\"\\\\xFF\"");
+    ck_assert(printed("/tmp/\xe9t\xe9.elf") == "\"/tmp/\\\\xE9t\\\\xE9.elf\"");
+    // Next to what is, half of a character at the end, half of one before another
+    ck_assert(printed("я\xd1я") == "\"я\\\\xD1я\"");
+    ck_assert(printed("я\xd1") == "\"я\\\\xD1\"");
+    ck_assert(printed("\xe2\x82") == "\"\\\\xE2\\\\x82\"");
+    // A '/' in two bytes, half of a UTF-16 pair, past the last character
+    ck_assert(printed("\xc0\xaf") == "\"\\\\xC0\\\\xAF\"");
+    ck_assert(printed("\xed\xa0\x80") == "\"\\\\xED\\\\xA0\\\\x80\"");
+    ck_assert(printed("\xf4\x90\x80\x80") == "\"\\\\xF4\\\\x90\\\\x80\\\\x80\"");
+    // With a NUL and a control character
+    ck_assert(printed("я\0\x01"s) == "\"я\\u0000\\u0001\"");
+    ck_assert(printed("\xff\0\n\""s) == "\"\\\\xFF\\u0000\\u000a\\\"\"");
+}
+END_TEST
+
 Suite* kvfmt_suite(void)
 {
     Suite* s;
@@ -467,6 +504,7 @@ static Suite* jsonfmt_suite(void)
     tcase_add_test(tc_core, test_jsonfmt_flags);
     tcase_add_test(tc_core, test_jsonfmt_hier_flags);
     tcase_add_test(tc_core, test_small_integers_are_numbers);
+    tcase_add_test(tc_core, test_jsonfmt_bytes_that_are_no_utf8);
 
     suite_add_tcase(s, tc_core);
 

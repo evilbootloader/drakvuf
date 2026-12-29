@@ -115,10 +115,52 @@ namespace jsonfmt
 template <class T>
 constexpr bool print_data(std::ostream& os, const T& data, char sep);
 
+/*
+ * JSON is UTF-8, and a guest's bytes need not be: Linux allows any but NUL in a name, and a string
+ * argument may point at anything. Such a byte is `\xNN` here, as the user-mode printers write a
+ * control character (libusermode/printers/utils.cpp), so that it can still be told which it was; as
+ * it is it made the record one that a strict reader skips. The text itself is ASCII nearly always,
+ * which costs one look over it.
+ */
+inline bool is_utf8(std::string_view text)
+{
+    unsigned char seen = 0;
+    for (const char c : text)
+        seen |= static_cast<unsigned char>(c);
+    return seen < 0x80 || g_utf8_validate(text.data(), text.size(), nullptr);
+}
+
+inline std::string escape_non_utf8(std::string_view text)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    while (!text.empty())
+    {
+        const char* end = nullptr;
+        const bool valid = g_utf8_validate(text.data(), text.size(), &end);
+        const size_t length = end - text.data();
+        out.append(text.substr(0, length));
+        if (valid)
+            break;
+        // A NUL is none to g_utf8_validate either, and is one to JSON
+        const auto byte = static_cast<unsigned char>(*end);
+        if (byte)
+            out.append({'\\', 'x', hex[byte >> 4], hex[byte & 0xf]});
+        else
+            out += '\0';
+        text.remove_prefix(length + 1);
+    }
+    return out;
+}
+
 // std::quoted escapes the quote and the backslash only. A control character is no JSON either way,
 // and a line feed in a name the guest chose cut the record in two.
 inline void print_quoted(std::ostream& os, std::string_view text)
 {
+    std::string escaped;
+    if (!is_utf8(text))
+        text = escaped = escape_non_utf8(text);
+
     static const char hex[] = "0123456789abcdef";
     os << '"';
     for (const char c : text)
@@ -190,7 +232,8 @@ public:
     template <class Tv = T>
     static bool print(std::ostream& os, const fmt::Estr<Tv>& data, char)
     {
-        gchar* escaped = drakvuf_escape_str(data.value.c_str());
+        gchar* escaped = is_utf8(data.value) ? drakvuf_escape_str(data.value.c_str()) :
+            drakvuf_escape_str(escape_non_utf8(data.value).c_str());
         os << escaped;
         g_free(escaped);
         return true;
