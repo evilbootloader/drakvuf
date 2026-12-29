@@ -155,6 +155,7 @@ sources += fileextractor/win.cpp
 sources += fileextractor/win.h
 sources += fileextractor/linux.cpp
 sources += fileextractor/linux.h
+sources += fileextractor/linux_copy.h
 endif
 
 if PLUGIN_OBJMON

@@ -3,6 +3,7 @@
 #include "plugins/helpers/pending_returns.h"
 #include "plugins/helpers/linux_compat_syscall.h"
 #include "private.h"
+#include "linux_copy.h"
 
 #include <unistd.h>
 
@@ -293,6 +294,55 @@ START_TEST(test_long_name_is_not_excluded)
 }
 END_TEST
 
+START_TEST(test_linux_holes_do_not_use_up_the_copies)
+{
+    using room = copy_budget::room;
+    copy_budget budget;
+
+    // One byte at the end of what is copied of a file, in more files than MAX_TOTAL_BYTES has room for whole
+    for (int i = 0; i < 64; i++)
+    {
+        uint64_t size = 0, count = 1;
+        ck_assert(budget.add(size, MAX_FILE_BYTES - 1, count) == (i < 8 ? room::fits : room::past_holes));
+    }
+    ck_assert_uint_eq(budget.extracted, 8);
+
+    // A file without holes still has its room, all of it once
+    uint64_t size = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        uint64_t count = 16 << 20;
+        ck_assert(budget.add(size, 0, count) == room::fits);
+    }
+    ck_assert_uint_eq(size, 16 << 20);
+    ck_assert_uint_eq(budget.extracted, 8 + (16 << 20));
+
+    // Past the end of what is copied of one file: that write alone, and of one across it the part before
+    uint64_t count = 4096;
+    ck_assert(budget.add(size, MAX_FILE_BYTES, count) == room::past_file);
+    ck_assert_uint_eq(count, 0);
+    count = 4096;
+    ck_assert(budget.add(size, UINT64_MAX - 1, count) == room::past_file);
+    ck_assert_uint_eq(count, 0);
+    count = 4096;
+    ck_assert(budget.add(size, size, count) == room::fits);
+
+    budget = {};
+    size = MAX_FILE_BYTES - 10;
+    count = 4096;
+    ck_assert(budget.add(size, size, count) == room::past_file);
+    ck_assert_uint_eq(count, 10);
+    ck_assert_uint_eq(size, MAX_FILE_BYTES);
+
+    // The trace's own limit
+    budget.extracted = MAX_TOTAL_BYTES - 100;
+    size = 0;
+    count = 101;
+    ck_assert(budget.add(size, 0, count) == room::past_trace);
+    ck_assert_uint_eq(size, 0);
+}
+END_TEST
+
 START_TEST(test_linux_numbers_of_the_64_bit_entry)
 {
     bool x32 = true;
@@ -347,6 +397,7 @@ static Suite* fileextractor_suite(void)
     tcase_add_test(tc_core, test_calls_of_an_ended_process_go);
     tcase_add_test(tc_core, test_changed_buffer_is_seen);
     tcase_add_test(tc_core, test_long_name_is_not_excluded);
+    tcase_add_test(tc_core, test_linux_holes_do_not_use_up_the_copies);
     tcase_add_test(tc_core, test_linux_numbers_of_the_64_bit_entry);
     tcase_add_test(tc_core, test_linux_32_bit_arguments_of_two_halves);
     suite_add_tcase(s, tc_core);

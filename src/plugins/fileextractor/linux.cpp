@@ -514,6 +514,14 @@ void linux_fileextractor::print_extraction_info(drakvuf_t drakvuf, drakvuf_trap_
         g_free(const_cast<char*>(process_name));
 }
 
+void linux_fileextractor::print_extraction_failure(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename, const char* message)
+{
+    fmt::print(this->m_output_format, "fileextractor_fail", drakvuf, info,
+        keyval("FileName", fmt::Estr(filename)),
+        keyval("Message", fmt::Qstr(message))
+    );
+}
+
 void linux_fileextractor::print_extraction_exclusion(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename)
 {
     fmt::print(this->m_output_format, "fileextractor_skip", drakvuf, info,
@@ -731,34 +739,8 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
 
     file_info_t& file_info = it->second;
 
-    if (file_info.capped || file_info.excluded)
+    if (file_info.excluded)
         return;
-
-    /* Where this write ends in the dump, and what it adds on Dom0's disk: a
-     * positioned write adds only what reaches past the current extent, so a
-     * sample rewriting the same 16 MiB adds nothing after the first time. The
-     * arithmetic is done so a huge offset cannot wrap past the cap. */
-    const bool positioned = (nr == __NR_pwrite64);
-    uint64_t extent;
-    if (positioned)
-        extent = (offset > MAX_FILE_BYTES || count > MAX_FILE_BYTES - offset) ? MAX_FILE_BYTES + 1 : offset + count;
-    else
-        extent = (count > MAX_FILE_BYTES - file_info.size) ? MAX_FILE_BYTES + 1 : file_info.size + count;
-    if (extent > MAX_FILE_BYTES)
-    {
-        file_info.capped = true;
-        print_extraction_info(drakvuf, info, file_info.filename, extent,
-            file_info.dump_path, "WriteFile past the per-file cap; this file is no longer extracted");
-        return;
-    }
-    const uint64_t added = extent > file_info.size ? extent - file_info.size : 0;
-    if (added > MAX_TOTAL_BYTES - this->extracted_total)
-    {
-        this->total_capped = true;
-        print_extraction_info(drakvuf, info, file_info.filename, this->extracted_total + added,
-            file_info.dump_path, "per-trace extraction cap reached; nothing more is extracted");
-        return;
-    }
 
     /* Read buffer from guest memory */
     std::vector<uint8_t> buffer;
@@ -768,14 +750,42 @@ void linux_fileextractor::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t*
         return;
     }
 
+    /* Whether there is room for it. Only this write is refused: the next one
+     * can lie where the limits allow it. */
+    const bool positioned = (nr == __NR_pwrite64);
+    const uint64_t at = positioned ? offset : file_info.size;
+    count = buffer.size();
+    const auto room = this->budget.add(file_info.size, at, count);
+    if (room == copy_budget::room::past_trace)
+    {
+        this->total_capped = true;
+        print_extraction_info(drakvuf, info, file_info.filename, this->budget.extracted + count,
+            file_info.dump_path, "per-trace extraction cap reached; nothing more is extracted");
+        return;
+    }
+    if (room == copy_budget::room::past_holes)
+    {
+        if (!file_info.hole_refused)
+            print_extraction_failure(drakvuf, info, file_info.filename,
+                "A write is far past the end of the file, and the copies of the trace span too much without content: the copy is incomplete");
+        file_info.hole_refused = true;
+        return;
+    }
+    if (room == copy_budget::room::past_file && !file_info.capped)
+    {
+        file_info.capped = true;
+        print_extraction_info(drakvuf, info, file_info.filename, at,
+            file_info.dump_path, "WriteFile past the per-file cap; what lies there is not extracted");
+    }
+    if (!count)
+        return;
+    buffer.resize(count);
+
     /* Save to file */
     bool append = !file_info.is_new;
     if (save_file_chunk(file_info.dump_path, buffer, append, positioned ? static_cast<int64_t>(offset) : -1))
     {
         file_info.total_bytes += buffer.size();
-        if (extent > file_info.size)
-            file_info.size = extent;
-        this->extracted_total += added;
         file_info.is_new = false;
 
         /* Print extraction info for first write or periodically */

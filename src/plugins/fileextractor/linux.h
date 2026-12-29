@@ -108,6 +108,7 @@
 #include "plugins/plugins_ex.h"
 #include "helpers/exclude_matcher.h"
 #include "private.h"
+#include "linux_copy.h"
 
 #include <map>
 #include <mutex>
@@ -219,10 +220,10 @@ private:
         uint64_t size{0};
         int sequence_num{0};
         bool is_new{true};
-        /* Past MAX_FILE_BYTES: this descriptor's writes are dropped until it
-         * is closed, and the record that said so was printed once. */
+        /* A write went past MAX_FILE_BYTES, or was past MAX_HOLE_BYTES: said once */
         bool capped{false};
-        /* Named by the exclude list: dropped the same way. */
+        bool hole_refused{false};
+        /* Named by the exclude list: its writes are dropped. */
         bool excluded{false};
 
         size_t name_bytes() const
@@ -234,8 +235,7 @@ private:
     std::map<std::pair<uint64_t, int>, file_info_t> tracked_files;
     followed_files followed;    /* what they are, against the limits */
 
-    /* Against MAX_TOTAL_BYTES */
-    uint64_t extracted_total{0};
+    copy_budget budget;
     bool total_capped{false};
 
     /* Descriptors of pipes, sockets and the like, skipped without resolving
@@ -278,6 +278,7 @@ private:
     void print_extraction_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
         const std::string& filename, uint64_t size,
         const std::string& dump_path, const char* reason);
+    void print_extraction_failure(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename, const char* message);
     void print_extraction_exclusion(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename);
 };
 
