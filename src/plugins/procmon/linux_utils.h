@@ -105,7 +105,11 @@
 #ifndef PROCMON_LINUX_UTILS_H
 #define PROCMON_LINUX_UTILS_H
 
+#include <cstdint>
+#include <functional>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 /**
  * The name of a "NAME=value" string: what is before its first '='.
@@ -114,5 +118,30 @@
  * @return the name, empty when there is none
  */
 std::string environment_variable_name(const char* var);
+
+/*
+ * What the strings of an exec can take, each with the pointer to it: the kernel
+ * takes no more than three quarters of its 8 MiB for a stack (bprm_stack_limits).
+ */
+static constexpr uint64_t MAX_EXEC_BYTES = 6ULL << 20;
+
+struct exec_strings
+{
+    std::string command_line;               // the arguments, a space between them
+    std::vector<std::string> environment;   // the variables that were asked for
+    bool cut = false;                       // there were more than an exec can have
+};
+
+/**
+ * The arguments and variables of an exec from the new program's stack, where they
+ * lie one behind the other.
+ *
+ * @param stack where the first one is
+ * @param argc,envc how many there are; read from the guest like the strings, and as little to be trusted
+ * @param wanted the names of the variables to keep
+ * @param read reads the string at an address
+ */
+exec_strings read_exec_strings(uint64_t stack, uint32_t argc, uint32_t envc, const std::unordered_set<std::string>& wanted,
+    const std::function<bool(uint64_t, std::string*)>& read);
 
 #endif

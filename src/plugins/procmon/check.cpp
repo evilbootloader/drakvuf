@@ -104,6 +104,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <vector>
 
 #include <check.h>
@@ -167,6 +168,62 @@ START_TEST(test_privileges)
 }
 END_TEST
 
+START_TEST(test_exec_strings)
+{
+    // As the kernel lays them out: the arguments, then the variables
+    const std::vector<std::string> given{ "sh", "-c", "id; ls", "", "PATH=/bin", "LD_PRELOAD=a.so", "HOME=/", "LD_PRELOAD=b.so" };
+    std::map<uint64_t, std::string> stack;
+    uint64_t top = 0x7ffd0000;
+    for (const auto& s : given)
+    {
+        stack[top] = s;
+        top += s.size() + 1;
+    }
+    auto read = [&](uint64_t addr, std::string* text)
+    {
+        auto found = stack.find(addr);
+        if (found == stack.end())
+            return false;
+        *text = found->second;
+        return true;
+    };
+
+    auto strings = read_exec_strings(0x7ffd0000, 4, 4, { "LD_PRELOAD" }, read);
+    ck_assert(strings.command_line == "sh -c id; ls ");
+    ck_assert(strings.environment == std::vector<std::string>({ "LD_PRELOAD=a.so", "LD_PRELOAD=b.so" }));
+    ck_assert(!strings.cut);
+
+    // More than are there, as after a stack that could not be read
+    strings = read_exec_strings(0x7ffd0000, 3, 100, { "HOME" }, read);
+    ck_assert(strings.command_line == "sh -c id; ls");
+    ck_assert(strings.environment.size() == 1 && !strings.cut);
+}
+END_TEST
+
+START_TEST(test_exec_strings_without_end)
+{
+    // One page mapped over the whole address space, and counts that a kernel module wrote
+    size_t reads = 0, length = 0;
+    auto read = [&](uint64_t, std::string* text)
+    {
+        reads++;
+        text->assign(length, 'A');
+        return true;
+    };
+
+    length = 128 * 1024;
+    auto strings = read_exec_strings(0x7ffd0000, 0xffffffff, 0xffffffff, {}, read);
+    ck_assert(strings.cut);
+    ck_assert(strings.command_line.size() <= MAX_EXEC_BYTES + length);
+
+    length = 0;
+    reads = 0;
+    strings = read_exec_strings(0x7ffd0000, 0, 0xffffffff, { "" }, read);
+    ck_assert(strings.cut);
+    ck_assert(reads <= MAX_EXEC_BYTES / 9 + 1);
+}
+END_TEST
+
 Suite* protection_attributes_suite(void)
 {
     Suite* s;
@@ -195,6 +252,8 @@ Suite* environment_variables_suite(void)
     tc_core = tcase_create("Core");
 
     tcase_add_test(tc_core, test_environment_variable_name);
+    tcase_add_test(tc_core, test_exec_strings);
+    tcase_add_test(tc_core, test_exec_strings_without_end);
     suite_add_tcase(s, tc_core);
 
     return s;

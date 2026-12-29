@@ -230,14 +230,12 @@ std::string linux_procmon::get_cwd(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     return result;
 }
 
-static std::pair<std::string, std::vector<std::string>> parse_top_stack(drakvuf_t drakvuf, drakvuf_trap_info_t* info, std::unordered_set<std::string> filter, uint64_t p, uint32_t argc, uint32_t envc)
+static exec_strings parse_top_stack(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::unordered_set<std::string>& filter, uint64_t p, uint32_t argc, uint32_t envc)
 {
     if (!p)
         return {};
 
-    // setup variables
     auto vmi = vmi_lock_guard(drakvuf);
-    auto stack = p;
 
     // By the task's new page tables, not by its PID: LibVMI keeps the page tables
     // it once found for a PID, up to VMI_FLUSH_RATE events long, and an exec has
@@ -249,44 +247,16 @@ static std::pair<std::string, std::vector<std::string>> parse_top_stack(drakvuf_
         .dtb = info->regs->cr3);
     vmi_v2pcache_flush(vmi, info->regs->cr3);
 
-    // parse argv
-    std::string command_line;
-    for (uint32_t i = 0; i < argc; i++)
+    return read_exec_strings(p, argc, envc, filter, [&](uint64_t addr, std::string* text)
     {
-        ctx.addr = stack;
+        ctx.addr = addr;
         auto tmp = vmi_read_str(vmi, &ctx);
-        if (tmp == nullptr)
-            break;
-
-        stack += strnlen(tmp, MAX_ARG_STRLEN) + 1; // null byte
-        command_line.append(tmp);
-        command_line.push_back(' ');
-
+        if (!tmp)
+            return false;
+        text->assign(tmp, strnlen(tmp, MAX_ARG_STRLEN));
         g_free(tmp);
-    }
-
-    // Just remove last space
-    if (!command_line.empty())
-        command_line.pop_back();
-
-    // The variables of the filter, each whole and as it was given. One that is
-    // there twice is printed twice: which of them counts is for the program
-    // that reads it to say (ld.so takes the last LD_PRELOAD, getenv the first)
-    std::vector<std::string> envp;
-    for (uint32_t i = 0; i < envc; i++)
-    {
-        ctx.addr = stack;
-        auto env_string = vmi_read_str(vmi, &ctx);
-        if (env_string == nullptr)
-            break;
-
-        stack += strnlen(env_string, MAX_ARG_STRLEN) + 1; // null byte
-        if (filter.count(environment_variable_name(env_string)))
-            envp.emplace_back(env_string);
-        g_free(env_string);
-    }
-
-    return make_pair(command_line, envp);
+        return true;
+    });
 }
 
 void linux_procmon::configure_filter(const procmon_config* cfg)
@@ -587,15 +557,18 @@ event_response_t linux_procmon::execve_ret_cb(drakvuf_t drakvuf, drakvuf_trap_in
         return VMI_EVENT_RESPONSE_NONE;
 
     // collect main information
-    auto [command_line, envp] = parse_top_stack(drakvuf, info, this->filter, p, argc, envc);
-    params->command_line = command_line;
-    params->envp = envp;
+    auto strings = parse_top_stack(drakvuf, info, this->filter, p, argc, envc);
+    params->command_line = std::move(strings.command_line);
+    params->envp = std::move(strings.environment);
     params->image_path_name = info->proc_data.name;
     params->new_creds = get_current_credentials(drakvuf, info);
 
     // collect extra usefull information
     // std::vector<std::pair<std::string, fmt::Estr<std::string>>> extra_args;
     std::vector<std::pair<std::string, std::variant<fmt::Nval<int>, fmt::Nval<unsigned int>, fmt::Estr<std::string>>>> extra_args;
+    if (strings.cut)
+        extra_args.emplace_back(keyval("ArgumentsCut", fmt::Nval(1)));
+
     auto interp = get_string_from_struct(drakvuf, info, params->bprm, _LINUX_BINPRM_INTERP);
     if (!interp.empty())
         extra_args.emplace_back(keyval("interp", fmt::Estr(interp)));

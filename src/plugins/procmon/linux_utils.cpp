@@ -110,3 +110,39 @@ std::string environment_variable_name(const char* var)
     const auto end = s.find('=');
     return end == std::string::npos ? std::string() : s.substr(0, end);
 }
+
+exec_strings read_exec_strings(uint64_t stack, uint32_t argc, uint32_t envc, const std::unordered_set<std::string>& wanted,
+    const std::function<bool(uint64_t, std::string*)>& read)
+{
+    exec_strings strings;
+    uint64_t taken = 0;
+
+    // The next one, unless it can't be read or there can't be one more
+    auto next = [&](std::string* text)
+    {
+        strings.cut = taken >= MAX_EXEC_BYTES;
+        if (strings.cut || !read(stack, text))
+            return false;
+        stack += text->size() + 1;
+        taken += text->size() + 1 + sizeof(uint64_t);
+        return true;
+    };
+
+    std::string text;
+    uint32_t i = 0;
+    for (; i < argc && next(&text); i++)
+    {
+        if (i)
+            strings.command_line += ' ';
+        strings.command_line += text;
+    }
+
+    // Each whole and as it was given. One that is there twice is printed twice:
+    // which of them counts is for the program that reads it to say (ld.so takes
+    // the last LD_PRELOAD, getenv the first)
+    for (uint32_t j = 0; i == argc && j < envc && next(&text); j++)
+        if (wanted.count(environment_variable_name(text.c_str())))
+            strings.environment.push_back(text);
+
+    return strings;
+}
