@@ -752,6 +752,12 @@ static bool linux_get_process_env_start_end(drakvuf_t drakvuf, addr_t process_ba
             && get_kernel_struct_field_pointer(drakvuf, mm_struct, MM_STRUCT_ENV_END, env_end));
 }
 
+/*
+ * The injector passes the environment on through half of a buffer of 64 KiB. That of init is some hundred
+ * bytes, that of an Android zygote a few thousand; the guest says how long it is.
+ */
+#define ENVIRON_MAX 32768
+
 static bool linux_get_process_environ_buffer(drakvuf_t drakvuf, addr_t process_base, addr_t process_dtb, void** buffer, size_t* size)
 {
     addr_t env_start, env_end;
@@ -763,7 +769,14 @@ static bool linux_get_process_environ_buffer(drakvuf_t drakvuf, addr_t process_b
     }
 
     size_t buffer_size = env_end - env_start;
-    void* _buffer = g_new0(char, buffer_size);
+    if (buffer_size > ENVIRON_MAX)
+    {
+        fprintf(stderr, "The environment of the process has %zu bytes, more than %d: not used\n", buffer_size, ENVIRON_MAX);
+        return false;
+    }
+
+    // One byte more: the last string need not have an end
+    void* _buffer = g_new0(char, buffer_size + 1);
 
     ACCESS_CONTEXT(ctx,
         .translate_mechanism = VMI_TM_PROCESS_DTB,
@@ -798,6 +811,10 @@ bool linux_get_current_process_environ(drakvuf_t drakvuf, drakvuf_trap_info_t* i
         offset += strlen((char*)((uint64_t)buffer + offset)) + 1)
     {
         gchar* var_str = (char*)((uint64_t)buffer + offset);
+        // A process may have written anything there, such as its title
+        if (!strchr(var_str, '='))
+            continue;
+
         gchar** var_kv = g_strsplit(var_str, "=", 2);
         g_hash_table_insert(*environ, g_strdup(var_kv[0]), g_strdup(var_kv[1]));
         g_strfreev(var_kv);

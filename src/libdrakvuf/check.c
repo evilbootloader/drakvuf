@@ -477,6 +477,41 @@ START_TEST(test_build_id_of_a_module)
 }
 END_TEST
 
+START_TEST(test_environment_of_a_process)
+{
+    // An empty string, one that is no variable, and no NUL at the end
+    static const char strings[] = "PATH=/bin:/usr/bin\0\0title\0EMPTY=\0A=b=c";
+    static const uint8_t page[VMI_PS_4KB];
+    static uint64_t task[] = { 0x2000 }, mm[2];
+    drakvuf_t drakvuf = reader_start();
+    x86_registers_t regs = { 0 };
+    drakvuf_trap_info_t info = { .regs = &regs, .proc_data.base_addr = 0x1000 };
+    GHashTable* env = NULL;
+
+    drakvuf->offsets[MM_STRUCT_ENV_END] = 8;
+    guest_map(0x1000, task, sizeof(task));
+    guest_map(0x2000, mm, sizeof(mm));
+    guest_map(0x10000, strings, sizeof(strings) - 1);
+    guest_map_again(0x100000, page, sizeof(page), 64 << 20);
+
+    // One page, mapped again and again
+    mm[0] = 0x100000;
+    mm[1] = mm[0] + (64 << 20);
+    ck_assert(!linux_get_current_process_environ(drakvuf, &info, &env));
+    ck_assert_uint_le(guest.bytes, 1 << 20);
+
+    mm[0] = 0x10000;
+    mm[1] = mm[0] + sizeof(strings) - 1;
+    ck_assert(linux_get_current_process_environ(drakvuf, &info, &env));
+    ck_assert_uint_eq(g_hash_table_size(env), 3);
+    ck_assert_str_eq(g_hash_table_lookup(env, "PATH"), "/bin:/usr/bin");
+    ck_assert_str_eq(g_hash_table_lookup(env, "EMPTY"), "");
+    ck_assert_str_eq(g_hash_table_lookup(env, "A"), "b=c");
+    g_hash_table_destroy(env);
+    reader_stop(drakvuf);
+}
+END_TEST
+
 int main(void)
 {
     Suite* s = suite_create("libdrakvuf");
@@ -491,6 +526,7 @@ int main(void)
     tcase_add_test(tc_core, test_registry_path);
     tcase_add_test(tc_core, test_symbols_of_a_module);
     tcase_add_test(tc_core, test_build_id_of_a_module);
+    tcase_add_test(tc_core, test_environment_of_a_process);
     suite_add_tcase(s, tc_core);
 
     SRunner* sr = srunner_create(s);
