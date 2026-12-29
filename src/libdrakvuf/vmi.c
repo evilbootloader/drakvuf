@@ -2478,6 +2478,37 @@ bool stop_parallel_events(drakvuf_t drakvuf)
     return ret;
 }
 
+/*
+ * The shadow pages are frames of the guest, and a kernel in it can give one back to Xen, which then empties the
+ * views (p2m_altp2m_propagate_change): no breakpoint is hit any more, and nothing says so. The access rights
+ * init_vmi set on the sink page in view X go with the rest of the view. When the page is put there again, because
+ * the guest touched it, it has the rights of the guest's own page tables, all of them.
+ */
+static bool views_are_whole(drakvuf_t drakvuf)
+{
+    vmi_mem_access_t access;
+
+    return VMI_SUCCESS == vmi_get_mem_access(drakvuf->vmi, drakvuf->sink_page_gfn, drakvuf->altp2m_idx, &access) &&
+        access == VMI_MEMACCESS_RWX;
+}
+
+// One hypercall: once a second, not for every event
+static void check_views(drakvuf_t drakvuf, bool now)
+{
+    const gint64 time = g_get_monotonic_time();
+
+    if (!drakvuf->views_checked || (!now && time - drakvuf->views_checked < G_USEC_PER_SEC))
+        return;
+    drakvuf->views_checked = time;
+
+    if (drakvuf->domain_gone || views_are_whole(drakvuf) || check_domain_gone(drakvuf))
+        return;
+
+    fprintf(stderr, "The guest gave a page of DRAKVUF back to Xen, and all breakpoints went with it\n");
+    drakvuf->views_checked = 0; // said once
+    drakvuf->interrupted = -1;
+}
+
 static void drakvuf_poll(drakvuf_t drakvuf, unsigned int timeout)
 {
     int rc = poll(drakvuf->event_fds, drakvuf->event_fd_cnt, timeout);
@@ -2520,12 +2551,17 @@ void drakvuf_loop(drakvuf_t drakvuf, bool (*is_interrupted)(drakvuf_t, void*), v
     drakvuf_force_resume(drakvuf);
 
     while (!is_interrupted(drakvuf, data))
+    {
         drakvuf_poll(drakvuf, 1000);
+        check_views(drakvuf, false);
+    }
 
     drakvuf_pause(drakvuf);
 
     // Ensures all events are processed from the ring
     drakvuf_poll(drakvuf, 0);
+
+    check_views(drakvuf, true);
 
     PRINT_DEBUG("DRAKVUF polling loop finished\n");
 }
@@ -2726,6 +2762,12 @@ bool init_vmi(drakvuf_t drakvuf, bool fast_singlestep)
         PRINT_DEBUG("Sink page protection failed in IDRX view\n");
         return 0;
     }
+
+    // With a Xen or a libxc that does not tell, no trace is to end for that
+    if (views_are_whole(drakvuf))
+        drakvuf->views_checked = g_get_monotonic_time();
+    else
+        fprintf(stderr, "Xen does not tell the access rights of a page in a view: breakpoints a guest kernel removes go unnoticed\n");
 
     status = vmi_slat_switch(drakvuf->vmi, drakvuf->altp2m_idx);
     if (VMI_FAILURE == status)

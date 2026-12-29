@@ -37,7 +37,9 @@ static struct
     GHashTable* frames;             // gfn -> page, for what was written to
     GHashTable* no_memory;          // frames of the guest that cannot be read
     GHashTable* remap[GUEST_VIEWS]; // gfn -> gfn, per altp2m view
+    GHashTable* access[GUEST_VIEWS]; // gfn -> vmi_mem_access_t, per altp2m view
     uint16_t views;
+    bool access_not_told;           // neither Xen nor libxc has the call that reads them
     unsigned populated;             // host pages the domain got on top of its own
     bool refuse_mem_access;         // Xen refuses to change the access rights of a frame
 
@@ -61,13 +63,19 @@ static void guest_reset(void)
         g_hash_table_destroy(guest.no_memory);
     for (int i = 0; i < GUEST_VIEWS; i++)
         if (guest.remap[i])
+        {
             g_hash_table_destroy(guest.remap[i]);
+            g_hash_table_destroy(guest.access[i]);
+        }
     memset(&guest, 0, sizeof(guest));
     guest.reads_max = 5000000;
     guest.frames = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     guest.no_memory = g_hash_table_new(g_direct_hash, g_direct_equal);
     for (int i = 0; i < GUEST_VIEWS; i++)
+    {
         guest.remap[i] = g_hash_table_new(g_direct_hash, g_direct_equal);
+        guest.access[i] = g_hash_table_new(g_direct_hash, g_direct_equal);
+    }
 }
 
 // A frame nobody wrote to holds the low byte of its number
@@ -218,7 +226,41 @@ status_t vmi_slat_change_gfn(vmi_instance_t vmi, uint16_t slat_idx, addr_t old_g
 
 status_t vmi_set_mem_event(vmi_instance_t vmi, addr_t gfn, vmi_mem_access_t access, uint16_t vmm_pagetable_id)
 {
-    return guest.refuse_mem_access ? VMI_FAILURE : VMI_SUCCESS;
+    if (guest.refuse_mem_access)
+        return VMI_FAILURE;
+    g_hash_table_insert(guest.access[vmm_pagetable_id], GSIZE_TO_POINTER(gfn), GUINT_TO_POINTER(access));
+    return VMI_SUCCESS;
+}
+
+// A page is in a view from the first time something needs it there
+status_t vmi_get_mem_access(vmi_instance_t vmi, addr_t gfn, uint16_t vmm_pagetable_id, vmi_mem_access_t* access)
+{
+    gpointer value;
+    if (guest.access_not_told || !g_hash_table_lookup_extended(guest.access[vmm_pagetable_id], GSIZE_TO_POINTER(gfn), NULL, &value))
+        return VMI_FAILURE;
+    *access = GPOINTER_TO_UINT(value);
+    return VMI_SUCCESS;
+}
+
+// A kernel in the guest gives a frame back: Xen empties each view that has a page mapped to one in whose range it is
+static void guest_gives_back(addr_t gfn)
+{
+    for (unsigned i = 0; i < GUEST_VIEWS; i++)
+    {
+        addr_t min = ~(addr_t)0, max = 0;
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, guest.remap[i]);
+        while (g_hash_table_iter_next(&iter, &key, &value))
+        {
+            min = MIN(min, GPOINTER_TO_SIZE(value));
+            max = MAX(max, GPOINTER_TO_SIZE(value));
+        }
+        if (gfn < min || gfn > max)
+            continue;
+        g_hash_table_remove_all(guest.remap[i]);
+        g_hash_table_remove_all(guest.access[i]);
+    }
 }
 
 status_t vmi_register_event(vmi_instance_t vmi, vmi_event_t* event)

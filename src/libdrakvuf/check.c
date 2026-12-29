@@ -121,6 +121,58 @@ START_TEST(test_no_page_for_a_frame_that_has_no_memory)
 }
 END_TEST
 
+static bool loop_ends(drakvuf_t drakvuf, void* rounds)
+{
+    return drakvuf_is_interrupted(drakvuf) || !(*(int*)rounds)--;
+}
+
+static int trace_for(drakvuf_t drakvuf, int rounds)
+{
+    drakvuf_loop(drakvuf, loop_ends, &rounds);
+    return drakvuf_is_interrupted(drakvuf);
+}
+
+// The shadow pages are frames of the guest: when its kernel gives one back, Xen empties the views. No breakpoint is
+// left then, and the trace is not a whole one
+START_TEST(test_views_the_guest_emptied_end_the_trace)
+{
+    drakvuf_t drakvuf = engine_start();
+    drakvuf_trap_t trap = breakpoint_trap();
+    ck_assert(inject_trap_pa(drakvuf, &trap, 5 << 12));
+    const addr_t shadow = drakvuf->max_gpfn;
+
+    ck_assert_int_eq(trace_for(drakvuf, 2), 0);
+    guest_gives_back(0x100);    // one of its own, which is in no view's range
+    ck_assert_int_eq(trace_for(drakvuf, 0), 0);
+    ck_assert_uint_eq(guest_executes(drakvuf->altp2m_idx, 5 << 12), TRAP);
+
+    // At the end of the trace, and while it runs, which ends it
+    guest_gives_back(shadow);
+    ck_assert_uint_eq(guest_executes(drakvuf->altp2m_idx, 5 << 12), 5);
+    ck_assert_int_eq(trace_for(drakvuf, 0), -1);
+    engine_stop(drakvuf);
+
+    drakvuf = engine_start();
+    ck_assert(inject_trap_pa(drakvuf, &trap, 5 << 12));
+    guest_gives_back(drakvuf->max_gpfn);
+    // It touched the page since: the page is in the view again, as the guest has it
+    vmi_set_mem_event(drakvuf->vmi, drakvuf->sink_page_gfn, VMI_MEMACCESS_N, drakvuf->altp2m_idx);
+    ck_assert_int_eq(trace_for(drakvuf, 5), -1);
+    engine_stop(drakvuf);
+
+    // Where the rights cannot be read, nothing is taken for that
+    guest_reset();
+    drakvuf = g_new0(struct drakvuf, 1);
+    g_rec_mutex_init(&drakvuf->vmi_lock);
+    g_mutex_init(&drakvuf->serial_cb_lock);
+    guest.access_not_told = true;
+    ck_assert(init_vmi(drakvuf, false));
+    ck_assert(inject_trap_pa(drakvuf, &trap, 5 << 12));
+    ck_assert_int_eq(trace_for(drakvuf, 2), 0);
+    engine_stop(drakvuf);
+}
+END_TEST
+
 // The guest runs an INT3 with prefixes, length bytes in all, that starts at gla in the frame gfn. Returns "reinject"
 static int guest_runs_int3(addr_t gfn, addr_t gla, uint32_t length)
 {
@@ -861,6 +913,7 @@ int main(void)
     tcase_add_test(tc_core, test_shadow_pages_are_bounded);
     tcase_add_test(tc_core, test_breakpoints_on_more_pages_are_refused);
     tcase_add_test(tc_core, test_no_page_for_a_frame_that_has_no_memory);
+    tcase_add_test(tc_core, test_views_the_guest_emptied_end_the_trace);
     tcase_add_test(tc_core, test_int3_of_the_guest_does_not_end_the_trace);
     tcase_add_test(tc_core, test_lists_of_windows_end);
     tcase_add_test(tc_core, test_list_of_linux_ends);

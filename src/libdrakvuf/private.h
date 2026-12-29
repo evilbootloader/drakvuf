@@ -186,6 +186,7 @@ struct drakvuf
     bool vcpu_monitor[MAX_DRAKVUF_VCPU];
 
     xen_pfn_t sink_page_gfn;
+    gint64 views_checked;   // when the views were last seen whole, 0 when that is not checked
 
     event_response_t int3_response_flags;
 
