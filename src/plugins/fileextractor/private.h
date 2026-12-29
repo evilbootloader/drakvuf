@@ -122,9 +122,9 @@
  */
 static constexpr uint64_t MAX_FILE_BYTES = 128ULL << 20;
 static constexpr uint64_t MAX_TOTAL_BYTES = 4096ULL << 20;
-// On Windows, what the copies of a trace span without holding it: a file's end
-// set past its data costs a sample nothing, and must not use up the room for
-// the files it does write.
+// What the copies of a trace span without holding it: a file's end set past
+// its data costs a sample nothing, and must not use up the room for the files
+// it does write.
 static constexpr uint64_t MAX_HOLE_BYTES = 1024ULL << 20;
 
 /*
