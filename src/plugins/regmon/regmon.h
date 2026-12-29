@@ -117,9 +117,12 @@
 // What few records have. None of it: a record as all the others.
 struct rare_t
 {
-    char const* after_nul = nullptr;    // what a string has behind its first NUL
-    char const* unread = nullptr;       // the fields that could not be read
+    char const* after_nul = nullptr;        // what a string has behind its first NUL
+    char const* unread = nullptr;           // the fields that could not be read
+    char const* name_at_return = nullptr;   // where it is another one by then
+    char const* value_at_return = nullptr;
 };
+
 // The data of NtSetValueKey as the call gives it
 struct data_argument_t
 {
@@ -127,6 +130,7 @@ struct data_argument_t
     addr_t addr;
     size_t size;
 };
+
 // What could be read of a value that is written or deleted
 struct registry_value_t
 {
@@ -180,22 +184,28 @@ public:
     event_response_t restore_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* Calls that are followed to their return */
-    // Ordinary programs have some two hundred in a trace, one at a time. More at once are calls that do not return.
+    // Ordinary programs have some thousand in a trace, one at a time. More at once are calls that do not return.
     static constexpr size_t MAX_FOLLOWED_CALLS = 1024;
+    static constexpr size_t MAX_FOLLOWED_BYTES = 64ULL << 20;   // of the values they write
     struct followed_call_t : public PluginResult
     {
         std::function<void(drakvuf_trap_info_t*)> at_return;
+        size_t bytes = 0;
+        bool unprinted = false;     // its record is made at the return
     };
     std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> followed;
+    size_t followed_bytes = 0;
     size_t never_returned = 0;
+    size_t not_compared = 0;
     event_response_t now_or_at_return(drakvuf_trap_info_t* info, std::function<bool(drakvuf_trap_info_t*, bool)> attempt);
-    bool follow(drakvuf_trap_info_t* info, std::function<void(drakvuf_trap_info_t*)> at_return);
+    bool follow(drakvuf_trap_info_t* info, bool unprinted, size_t bytes, std::function<void(drakvuf_trap_info_t*)> at_return);
+    void forget(const std::pair<uint64_t, addr_t>& id);
     event_response_t return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     virtual bool stop_impl() override;
 
     /* Helper functions */
     void print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, char const* key_name, char const* value_name, char const* value, uint32_t reg_opts, const rare_t& rare);
-    void print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& key, const registry_value_t& value, bool with_data);
+    void print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& key, const registry_value_t& value, bool with_data, rare_t rare = {});
     event_response_t log_reg_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* value_name, char const* data, const rare_t& rare = {});
     event_response_t log_reg_key(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle);
     event_response_t log_reg_key_move(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t key_handle, char const* new_name, char const* file_name, char const* unread = nullptr);

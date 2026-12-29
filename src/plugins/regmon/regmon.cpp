@@ -166,7 +166,7 @@ void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         flags = parse_flags(reg_opts, reg_options, this->m_output_format);
 
     // In a record of its own form: there are a hundred thousand of the other in a trace
-    if (rare.after_nul || rare.unread)
+    if (rare.after_nul || rare.unread || rare.name_at_return || rare.value_at_return)
     {
         fmt::print(this->m_output_format, "regmon", drakvuf, info,
             keyval("Key", fmt::Qstr(key_name)),
@@ -174,6 +174,8 @@ void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             keyval("Value", optional(value)),
             keyval("ValueAfterNul", optional(rare.after_nul)),
             keyval("Unread", optional(rare.unread)),
+            keyval("ValueNameAtReturn", optional(rare.name_at_return)),
+            keyval("ValueAtReturn", optional(rare.value_at_return)),
             flagsval("RegOptions", flags)
         );
         return;
@@ -203,14 +205,14 @@ event_response_t regmon::now_or_at_return(drakvuf_trap_info_t* info, std::functi
     {
         attempt(now, true);
     };
-    if (!follow(info, at_return))
+    if (!follow(info, true, 0, at_return))
         attempt(info, true);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
-bool regmon::follow(drakvuf_trap_info_t* info, std::function<void(drakvuf_trap_info_t*)> at_return)
+bool regmon::follow(drakvuf_trap_info_t* info, bool unprinted, size_t bytes, std::function<void(drakvuf_trap_info_t*)> at_return)
 {
-    if (this->followed.size() >= MAX_FOLLOWED_CALLS)
+    if (this->followed.size() >= MAX_FOLLOWED_CALLS || this->followed_bytes + bytes > MAX_FOLLOWED_BYTES)
         return false;
 
     auto hook = createReturnHook<followed_call_t>(info, &regmon::return_cb, info->trap->name);
@@ -219,12 +221,26 @@ bool regmon::follow(drakvuf_trap_info_t* info, std::function<void(drakvuf_trap_i
 
     auto call = libhook::GetTrapParams<followed_call_t>(hook->trap_);
     call->at_return = std::move(at_return);
-    auto& place = this->followed[make_hook_id(info, call->target_rsp)];
-    // The thread left an earlier call without returning from it
-    if (place)
-        this->never_returned++;
-    place = std::move(hook);
+    call->unprinted = unprinted;
+    call->bytes = bytes;
+    const auto id = make_hook_id(info, call->target_rsp);
+    // The thread can have left an earlier call without returning from it
+    forget(id);
+    this->followed[id] = std::move(hook);
+    this->followed_bytes += bytes;
     return true;
+}
+
+// A call that has not returned and is not waited for any more
+void regmon::forget(const std::pair<uint64_t, addr_t>& id)
+{
+    auto it = this->followed.find(id);
+    if (it == this->followed.end())
+        return;
+    auto call = libhook::GetTrapParams<followed_call_t>(it->second->trap_);
+    this->never_returned += call->unprinted;
+    this->followed_bytes -= call->bytes;
+    this->followed.erase(it);
 }
 
 event_response_t regmon::return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
@@ -232,19 +248,26 @@ event_response_t regmon::return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     auto call = libhook::GetTrapParams<followed_call_t>(info);
     const auto id = make_hook_id(info, call->target_rsp);
     call->at_return(info);
-    this->followed.erase(id);
+    call->unprinted = false;
+    forget(id);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
 bool regmon::stop_impl()
 {
-    this->never_returned += this->followed.size();
-    this->followed.clear();
-    if (this->never_returned)
-        fmt::print(this->m_output_format, "regmon", drakvuf, nullptr,
-            keyval("Event", fmt::Rstr("not_tracked")),
-            keyval("Reason", fmt::Qstr(std::to_string(this->never_returned) + " registry calls whose names or data could not be read at first have not returned: they are in no record"))
-        );
+    while (!this->followed.empty())
+        forget(this->followed.begin()->first);
+
+    auto report = [&](size_t calls, const char* what)
+    {
+        if (calls)
+            fmt::print(this->m_output_format, "regmon", drakvuf, nullptr,
+                keyval("Event", fmt::Rstr("not_tracked")),
+                keyval("Reason", fmt::Qstr(std::to_string(calls) + what))
+            );
+    };
+    report(this->never_returned, " registry calls whose names or data could not be read at first have not returned: they are in no record");
+    report(this->not_compared, " registry values were written or deleted while too many such calls had not returned: whether their names or data were changed meanwhile is not known");
     return pluginex::stop_impl();
 }
 
@@ -412,9 +435,8 @@ bool regmon::read_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t val
     return value->name && (value->data || !data);
 }
 
-void regmon::print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& key, const registry_value_t& value, bool with_data)
+void regmon::print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& key, const registry_value_t& value, bool with_data, rare_t rare)
 {
-    rare_t rare;
     if (!value.after_nul.empty())
         rare.after_nul = value.after_nul.c_str();
     const bool no_data = with_data && !value.data;
@@ -424,7 +446,12 @@ void regmon::print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std
         value.data ? value.data->c_str() : nullptr, 0, rare);
 }
 
-// A value written, with its data, or deleted
+/*
+ * A value written, with its data, or deleted. The name and the data are in the program's memory, and
+ * the kernel takes them from there after this hook did: another thread can change them in between.
+ * So they are read again at the return, and a second record says what was there then, if it is
+ * something else. It is no proof of the opposite: a program can put the first text back in time.
+ */
 event_response_t regmon::log_reg_value_change( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     uint64_t key_handle, addr_t value_name_addr, const std::optional<data_argument_t>& data )
 {
@@ -436,13 +463,39 @@ event_response_t regmon::log_reg_value_change( drakvuf_t drakvuf, drakvuf_trap_i
     g_free(key_path);
 
     registry_value_t value;
-    return now_or_at_return(info, [=](drakvuf_trap_info_t* now, bool last) mutable
+    const bool whole = read_value(drakvuf, info, value_name_addr, data, &value);
+    if (whole)
+        print_value(drakvuf, info, key, value, data.has_value());
+
+    const size_t bytes = value.data ? value.data->size() + value.after_nul.size() : 0;
+    const bool followed_now = follow(info, !whole, bytes, [=](drakvuf_trap_info_t* now) mutable
     {
-        if (!read_value(drakvuf, now, value_name_addr, data, &value) && !last)
-            return false;
-        print_value(drakvuf, now, key, value, data.has_value());
-        return true;
+        registry_value_t then;
+        read_value(drakvuf, now, value_name_addr, data, &then);
+        const bool other_name = value.name && then.name && *value.name != *then.name;
+        const bool other_data = value.data && then.data && (*value.data != *then.data || value.after_nul != then.after_nul);
+        if (whole && !other_name && !other_data)
+            return;
+
+        if (!value.name)
+            value.name = then.name;
+        if (!value.data)
+        {
+            value.data = then.data;
+            value.after_nul = then.after_nul;
+        }
+        if (!then.after_nul.empty())
+            *then.data += " (after a NUL: " + then.after_nul + ")";
+        rare_t rare;
+        rare.name_at_return = other_name ? then.name->c_str() : nullptr;
+        rare.value_at_return = other_data ? then.data->c_str() : nullptr;
+        print_value(drakvuf, now, key, value, data.has_value(), rare);
     });
+    if (!followed_now && whole)
+        this->not_compared++;
+    else if (!followed_now)
+        print_value(drakvuf, info, key, value, data.has_value());
+    return VMI_EVENT_RESPONSE_NONE;
 }
 
 event_response_t regmon::log_reg_key_value_entries( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
