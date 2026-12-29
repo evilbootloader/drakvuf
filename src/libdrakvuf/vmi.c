@@ -1554,6 +1554,8 @@ void remove_trap(drakvuf_t drakvuf,
                 return;
 
             container->traps = g_slist_remove(container->traps, trap);
+            // Its memory can be the next trap's, which would be found under this one's container
+            g_hash_table_remove(drakvuf->memaccess_lookup_trap, trap);
 
             if (!container->traps)
             {
@@ -1567,7 +1569,6 @@ void remove_trap(drakvuf_t drakvuf,
                     if ( remapped_gfn )
                         remapped_gfn->active = 0;
 
-                    g_hash_table_remove(drakvuf->memaccess_lookup_trap, trap);
                     g_hash_table_remove(drakvuf->memaccess_lookup_gfn, GSIZE_TO_POINTER(container->memaccess.gfn));
 
                 }
@@ -1804,7 +1805,6 @@ static bool arm_trap_pa(drakvuf_t drakvuf,
     if ( !remapped_gfn->active )
     {
         PRINT_DEBUG("Activating remapped gfns in the altp2m views!\n");
-        remapped_gfn->active = 1;
 
         if (VMI_FAILURE == vmi_slat_change_gfn(
                 drakvuf->vmi, drakvuf->altp2m_idx, current_gfn, remapped_gfn->r))
@@ -1826,6 +1826,7 @@ static bool arm_trap_pa(drakvuf_t drakvuf,
             goto err_exit;
         }
 
+        remapped_gfn->active = 1;
     }
 
     /*
@@ -1919,10 +1920,34 @@ static bool arm_trap_pa(drakvuf_t drakvuf,
     return 1;
 
 err_exit:
-    if ( container->traps )
-        g_slist_free(container->traps);
-    if ( remapped_gfn )
-        g_hash_table_remove(drakvuf->remapped_gfns, GSIZE_TO_POINTER(remapped_gfn->o));
+    /*
+     * A guard that was added is listed by its address, which is inside the
+     * container: take it out before the container is freed. This does nothing
+     * for a guard that was not added.
+     */
+    remove_trap(drakvuf, &container->breakpoint.guard);
+    remove_trap(drakvuf, &container->breakpoint.guard2);
+
+    /*
+     * The shadow copy is shared by all breakpoints of the page, so it stays
+     * for them and for the next one placed there. When there is none, the
+     * views go back to the original page, as when the last one is removed: the
+     * copy is not kept up to date from here on.
+     */
+    if ( remapped_gfn && !g_hash_table_lookup(drakvuf->breakpoint_lookup_gfn, GSIZE_TO_POINTER(current_gfn)) )
+    {
+        if ( !g_hash_table_lookup(drakvuf->memaccess_lookup_gfn, GSIZE_TO_POINTER(current_gfn)) )
+        {
+            remapped_gfn->active = 0;
+            if ( VMI_FAILURE == vmi_slat_change_gfn(vmi, drakvuf->altp2m_idx, current_gfn, ~(addr_t)0) )
+                PRINT_DEBUG("%s: Failed to reset gfn on view %u\n", __FUNCTION__, drakvuf->altp2m_idx);
+        }
+        if ( VMI_FAILURE == vmi_slat_change_gfn(vmi, drakvuf->altp2m_idrx, current_gfn, ~(addr_t)0) ||
+            VMI_FAILURE == vmi_slat_change_gfn(vmi, drakvuf->altp2m_idrx, remapped_gfn->r, ~(addr_t)0) )
+            PRINT_DEBUG("%s: Failed to reset gfn on view %u\n", __FUNCTION__, drakvuf->altp2m_idrx);
+    }
+
+    g_slist_free(container->traps);
     g_slice_free(struct wrapper, container);
     return 0;
 }
