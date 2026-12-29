@@ -375,21 +375,20 @@ std::map<std::string, std::string> ShellExecuteExW_hook(
 
 void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call, std::optional<uint64_t> return_value)
 {
-    hook_target_entry_t* target = call.target;
     const auto& module_name = call.module_name;
 
     // The output formatters emit the trap's name as Method, and at the return
     // the trap is the breakpoint shared by all calls returning there
     drakvuf_trap_t trap = *hit_info->trap;
-    trap.name = target->target_name.c_str();
+    trap.name = call.target_name.c_str();
     drakvuf_trap_info_t call_info = *hit_info;
     call_info.trap = &trap;
     drakvuf_trap_info_t* info = &call_info;
 
     std::optional<fmt::Qstr<std::string>> clsid;
 
-    if (!target->clsid.empty())
-        clsid = fmt::Qstr(target->clsid);
+    if (!call.clsid.empty())
+        clsid = fmt::Qstr(call.clsid);
     /*
     std::vector<fmt::Rstr<std::string>> fmt_args{};
     {
@@ -422,11 +421,11 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
     fmt_args.reserve(call.args.size());
     for (const auto& arg : call.args)
         fmt_args.push_back(fmt::Rstr(arg.index
-                ? print_argument(drakvuf, info, target->argument_printers, call.raw, *arg.index, return_value)
+                ? print_argument(drakvuf, info, *call.printers, call.raw, *arg.index, return_value)
                 : arg.text));
 
     // A BOOL: there is a key once the call has returned true
-    if (return_value && static_cast<uint32_t>(*return_value) && target->target_name == "CryptGenKey")
+    if (return_value && static_cast<uint32_t>(*return_value) && call.target_name == "CryptGenKey")
     {
         for (const auto& [key, value] : CryptGenKey_hook(drakvuf, info, call.raw))
             fmt_args.push_back(fmt::Rstr(key + "=" + value));
@@ -490,7 +489,8 @@ static event_response_t usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* i
 
     // Read at the hook: the registers holding the arguments are not preserved
     // across the call, and an in parameter may be freed or changed by then
-    apimon_call call{ target, {}, {}, ret_addr, plugin->find_caller(drakvuf, info, ret_addr), std::nullopt };
+    apimon_call call{ target->target_name, target->clsid, &printers, {}, {}, ret_addr,
+        plugin->find_caller(drakvuf, info, ret_addr), std::nullopt };
     auto& fmt_args = call.args;
 
     // All of them first: a buffer's length may be a later argument

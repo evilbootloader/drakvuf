@@ -149,7 +149,12 @@ struct apimon_argument
 // A hooked call in progress, reported at its return
 struct apimon_call
 {
-    hook_target_entry_t* target;
+    // Of the hook's target, which can be gone before the call returns: its
+    // process's hooks go when the guest cleans the process up. The printers
+    // are the hook list's, which stays.
+    std::string target_name;
+    std::string clsid;
+    const std::vector<std::unique_ptr<ArgumentPrinter>>* printers;
     std::vector<apimon_argument> args;
     // Every argument's raw value, read at the hook (print_argument)
     std::vector<uint64_t> raw;

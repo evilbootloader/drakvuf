@@ -180,6 +180,10 @@ struct dll_t
 {
     dll_view_t v;
 
+    // The process's EPROCESS, which is what it is known by when it goes: the
+    // PID in there is the guest kernel's to write
+    addr_t eprocess{0};
+
     // one entry per hooked function
     std::vector<hook_target_entry_t> targets;
 
@@ -230,12 +234,14 @@ struct map_view_of_section_result_t : public call_result_t
 
 struct copy_on_write_result_t : public call_result_t
 {
-    copy_on_write_result_t() : call_result_t(), vaddr(), pte(), old_cow_pa() {}
+    copy_on_write_result_t() : call_result_t(), pid(), vaddr(), pte(), old_cow_pa() {}
 
+    // Whose hooks on the old page are placed again. Looked up at the return:
+    // the process can be cleaned up before that, and its targets with it.
+    vmi_pid_t pid;
     addr_t vaddr;
     addr_t pte;
     addr_t old_cow_pa;
-    std::vector<hook_target_entry_t*> hooks;
 };
 
 class userhook : public pluginex

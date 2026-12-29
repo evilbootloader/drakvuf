@@ -319,7 +319,8 @@ static dll_t* create_dll_meta(drakvuf_t drakvuf, drakvuf_trap_info* info, userho
         .v.real_dll_base = vad_start,
         .v.mmvad = *mmvad,
         .v.is_hooked = false,
-        .v.is_32bit = proc_data.bitness == PROC_TYPE_32
+        .v.is_32bit = proc_data.bitness == PROC_TYPE_32,
+        .eprocess = proc_data.base_addr
     };
 
     auto dll_name = drakvuf_read_unicode(drakvuf, dll_meta.v.mmvad.file_name_ptr);
@@ -461,9 +462,10 @@ static event_response_t shared_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* i
     auto hook = static_cast<const userhook::shared_hook*>(info->trap->data);
     auto& plugin = userhook::get_instance(drakvuf);
 
-    // The target stays while the callback runs without the lock: it is the calling
-    // thread's process's, which is not cleaned up while the thread waits here
-    hook_target_entry_t* target = nullptr;
+    // A copy: the callback runs without the lock, and nothing holds the guest to
+    // cleaning up a process only once its threads are gone. So a callback must not
+    // keep a pointer to its target either.
+    std::optional<hook_target_entry_t> target;
     {
         std::shared_lock<std::shared_mutex> lock(plugin.dlls_mtx);
         auto it = plugin.loaded_dlls.find(get_proc_data(drakvuf, info).pid);
@@ -477,7 +479,7 @@ static event_response_t shared_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* i
 
             // After a copy-on-write of the page the process has its own breakpoint
             if (dll.targets[hook->slot].shared)
-                target = &dll.targets[hook->slot];
+                target.emplace(dll.targets[hook->slot]);
             break;
         }
     }
@@ -487,7 +489,7 @@ static event_response_t shared_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* i
         return VMI_EVENT_RESPONSE_NONE;
 
     drakvuf_trap_t trap = *info->trap;
-    trap.data = target;
+    trap.data = &*target;
     drakvuf_trap_info_t target_info = *info;
     target_info.trap = &trap;
     return target->callback(drakvuf, &target_info);
@@ -1156,32 +1158,43 @@ static event_response_t clean_process_address_space_hook_cb(drakvuf_t drakvuf, d
 
     addr_t cleaned_process_base = drakvuf_get_function_argument(drakvuf, info, 1);
 
-    vmi_pid_t exit_pid;
-    if (!drakvuf_get_process_pid(drakvuf, cleaned_process_base, &exit_pid))
-        return VMI_EVENT_RESPONSE_NONE;
-
-    auto vec_it = plugin->loaded_dlls.find(exit_pid);
-
-    if (vec_it == plugin->loaded_dlls.end())
-        return VMI_EVENT_RESPONSE_NONE;
-
-    for (auto& it : vec_it->second)
+    // Not by the PID in the EPROCESS: a guest kernel can write another process's
+    // there, and that one's hooks would go
+    for (auto process = plugin->loaded_dlls.begin(); process != plugin->loaded_dlls.end(); )
     {
-        for (auto& target : it.targets)
+        auto& dlls = process->second;
+        for (auto dll = dlls.begin(); dll != dlls.end(); )
         {
-            if (target.state == HOOK_OK && !target.shared)
+            if (dll->eprocess != cleaned_process_base)
             {
-                PRINT_DEBUG("[USERHOOK] Erased trap for pid %d %s\n", exit_pid,
-                    target.target_name.c_str());
-                drakvuf_remove_trap(drakvuf, target.trap, wrap_delete);
+                ++dll;
+                continue;
             }
+
+            for (auto& target : dll->targets)
+            {
+                if (target.state == HOOK_OK && !target.shared)
+                {
+                    PRINT_DEBUG("[USERHOOK] Erased trap for pid %d %s\n", process->first,
+                        target.target_name.c_str());
+                    drakvuf_remove_trap(drakvuf, target.trap, wrap_delete);
+                }
+            }
+            if (dll->shares_image)
+                release_shared_image(drakvuf, plugin, image_key(*dll));
+            dll = dlls.erase(dll);
         }
-        if (it.shares_image)
-            release_shared_image(drakvuf, plugin, image_key(it));
+
+        process = dlls.empty() ? plugin->loaded_dlls.erase(process) : std::next(process);
     }
 
-    plugin->loaded_dlls.erase(vec_it);
     return VMI_EVENT_RESPONSE_NONE;
+}
+
+// A hook in place on the physical page of pa
+static bool is_on_page(const hook_target_entry_t& hook, addr_t pa)
+{
+    return hook.state == HOOK_OK && hook.trap && hook.trap->breakpoint.addr >> 12 == pa >> 12;
 }
 
 static event_response_t copy_on_write_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
@@ -1216,25 +1229,31 @@ static event_response_t copy_on_write_ret_cb(drakvuf_t drakvuf, drakvuf_trap_inf
         return VMI_EVENT_RESPONSE_NONE;
     }
 
-    auto proc_data = get_proc_data(drakvuf, info);
-    for (auto& hook : params->hooks)
+    auto process = plugin->loaded_dlls.find(params->pid);
+    if (process == plugin->loaded_dlls.end())
+        return VMI_EVENT_RESPONSE_NONE;
+
+    for (auto& dll : process->second)
     {
-        if (hook->trap)
+        for (auto& hook : dll.targets)
         {
-            addr_t hook_va = ((params->vaddr >> 12) << 12) + (hook->trap->breakpoint.addr & 0xFFF);
+            if (!is_on_page(hook, params->old_cow_pa))
+                continue;
+
+            addr_t hook_va = ((params->vaddr >> 12) << 12) + (hook.trap->breakpoint.addr & 0xFFF);
             PRINT_DEBUG("adding hook at %lx\n", hook_va);
 
             // The page is this process's own now, the shared breakpoint stays for the others
-            if (!hook->shared)
-                drakvuf_remove_trap(drakvuf, hook->trap, wrap_delete);
-            hook->state = HOOK_FAILED;
-            hook->trap = nullptr;
-            hook->shared = false;
-            hook->pid = proc_data.pid;
+            if (!hook.shared)
+                drakvuf_remove_trap(drakvuf, hook.trap, wrap_delete);
+            hook.state = HOOK_FAILED;
+            hook.trap = nullptr;
+            hook.shared = false;
+            hook.pid = params->pid;
 
             // Not HOOK_OK, it would be left in place when the process and its targets are gone
-            if (make_trap(vmi, drakvuf, info->regs->cr3, hook, hook_va))
-                hook->state = HOOK_OK;
+            if (make_trap(vmi, drakvuf, info->regs->cr3, &hook, hook_va))
+                hook.state = HOOK_OK;
         }
     }
 
@@ -1265,28 +1284,20 @@ static event_response_t copy_on_write_handler(drakvuf_t drakvuf, drakvuf_trap_in
         }
     }
 
-    std::vector < hook_target_entry_t* > hooks;
-    for (auto& dll : plugin->loaded_dlls[proc_data.pid])
-    {
-        for (auto& hook : dll.targets)
+    size_t hooks = 0;
+    if (auto process = plugin->loaded_dlls.find(proc_data.pid); process != plugin->loaded_dlls.end())
+        for (const auto& dll : process->second)
+            hooks += std::count_if(dll.targets.begin(), dll.targets.end(), [pa](const hook_target_entry_t& hook)
         {
-            if (hook.state == HOOK_OK)
-            {
-                addr_t hook_addr = hook.trap->breakpoint.addr;
-                if (hook_addr >> 12 == pa >> 12)
-                {
-                    hooks.push_back(&hook);
-                }
-            }
-        }
-    }
+            return is_on_page(hook, pa);
+        });
 
     PRINT_DEBUG("[USERHOOK] copy on write called: vaddr: %llx pte: %llx, pid: %d, cr3: %llx\n", (unsigned long long)vaddr, (unsigned long long)pte, proc_data.pid, (unsigned long long)info->regs->cr3);
     PRINT_DEBUG("[USERHOOK] old CoW PA: %llx\n", (unsigned long long)pa);
 
-    if (!hooks.empty())
+    if (hooks)
     {
-        PRINT_DEBUG("USERHOOK] Found %zu hooks on CoW page, registering return trap\n", hooks.size());
+        PRINT_DEBUG("USERHOOK] Found %zu hooks on CoW page, registering return trap\n", hooks);
 
         auto trap = plugin->register_trap<copy_on_write_result_t>(
                 info,
@@ -1299,10 +1310,10 @@ static event_response_t copy_on_write_handler(drakvuf_t drakvuf, drakvuf_trap_in
 
         params->set_result_call_params(info);
 
+        params->pid = proc_data.pid;
         params->vaddr = vaddr;
         params->pte = pte;
         params->old_cow_pa = pa;
-        params->hooks = hooks;
     }
 
     return VMI_EVENT_RESPONSE_NONE;
