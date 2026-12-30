@@ -134,6 +134,7 @@ sources += filetracer/filetracer.h
 sources += filetracer/private.h
 sources += filetracer/linux.cpp
 sources += filetracer/linux.h
+sources += filetracer/linux_names.h
 sources += filetracer/win.cpp
 sources += filetracer/win.h
 sources += filetracer/win_acl.cpp

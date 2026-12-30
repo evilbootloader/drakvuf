@@ -1497,12 +1497,14 @@ event_response_t linux_filetracer::compat_syscall_cb(drakvuf_t drakvuf, drakvuf_
 
 void linux_filetracer::trace_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], addr_t pt_regs_addr)
 {
-    if (handle_syscall(drakvuf, info, nr, syscall_name, args, false) && nr != __NR_io_uring_setup)
+    call_names names;
+    const bool whole = handle_syscall(drakvuf, info, nr, syscall_name, args, names, at::entry) && nr != __NR_io_uring_setup;
+    if (whole && (names.empty() || this->kernel_name_hooks.empty()))
         return;
 
     if (this->returns && !this->is_stopping())
     {
-        pending_call call{ nr, syscall_name, {}, 0, info->trap->name, info->event_uid, info->timestamp };
+        pending_call call{ nr, syscall_name, {}, 0, info->trap->name, info->event_uid, info->timestamp, std::move(names) };
         std::copy(args, args + 6, call.args.begin());
         // These store the result where the process gets it from, and return nothing
         if (!strcmp(info->trap->name, "do_syscall_64") || !strcmp(info->trap->name, "do_int80_syscall_32"))
@@ -1512,13 +1514,30 @@ void linux_filetracer::trace_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
         if (ret_addr && return_track_result::tracked == this->returns->track(drakvuf, info, ret_addr, std::move(call)))
             return;
     }
-    print_lost(drakvuf, info, nr, syscall_name);
+    if (!whole)
+        print_lost(drakvuf, info, nr, syscall_name);
 }
 
-// The record of the return is one of the call too: it has the call's time and
+// The second record of a call is one of the call too: it has the call's time and
 // EventUID, by which a reader finds the call's other records and its result
-void linux_filetracer::syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_call& call)
+void linux_filetracer::print_again(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_call& call, at when)
 {
+    drakvuf_trap_t trap = *info->trap;
+    trap.name = call.method;
+    drakvuf_trap_info_t call_info = *info;
+    call_info.trap = &trap;
+    call_info.event_uid = call.event_uid;
+    call_info.timestamp = call.timestamp;
+    if (call.nr == __NR_io_uring_setup || !handle_syscall(drakvuf, &call_info, call.nr, call.syscall_name, call.args.data(), call.names, when))
+        print_lost(drakvuf, &call_info, call.nr, call.syscall_name);
+}
+
+void linux_filetracer::syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_call& call)
+{
+    // Nothing is left to say of nearly every one
+    if (call.nr != __NR_io_uring_setup && !call.names.unread())
+        return;
+
     uint64_t result = info->regs->rax;
     if (call.result_va)
     {
@@ -1528,25 +1547,69 @@ void linux_filetracer::syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* 
     // An i386 result is the low half of what is there
     const int error = result >= -4095ull || (result >> 32 == 0 && result >= 0xfffff001) ? static_cast<int>(result) : 0;
 
-    drakvuf_trap_t trap = *info->trap;
-    trap.name = call.method;
-    drakvuf_trap_info_t call_info = *info;
-    call_info.trap = &trap;
-    call_info.event_uid = call.event_uid;
-    call_info.timestamp = call.timestamp;
+    // No ring was made, or the kernel could not read the name either, and did nothing
+    if (call.nr == __NR_io_uring_setup ? error : error == -EFAULT)
+        return;
+    print_again(drakvuf, info, call, at::returned);
+}
 
-    if (call.nr == __NR_io_uring_setup)
+// At a function that is given the kernel's copies of a call's names, in the
+// thread that makes the call. The kernel's own opens and those of an exec come
+// here as well: they belong to no call that waits.
+event_response_t linux_filetracer::kernel_names_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    const auto function = std::find_if(std::begin(kernel_name_functions), std::end(kernel_name_functions), [&](const auto& f)
     {
-        if (!error)
-            print_lost(drakvuf, &call_info, call.nr, call.syscall_name);
-        return;
-    }
+        return !strcmp(f.name, info->trap->name);
+    });
+    if (function == std::end(kernel_name_functions) || !this->returns)
+        return VMI_EVENT_RESPONSE_NONE;
 
-    // The kernel could not read the name either, and did nothing
-    if (error == -EFAULT)
-        return;
-    if (!handle_syscall(drakvuf, &call_info, call.nr, call.syscall_name, call.args.data(), true))
-        print_lost(drakvuf, &call_info, call.nr, call.syscall_name);
+    // Whether the call this thread is in waits for the kernel's copy of the
+    // name at an address, or of any
+    const auto waits_for = [&](std::optional<addr_t> from)
+    {
+        bool yes = false;
+        this->returns->update_current(info, [&](pending_call& pending)
+        {
+            yes = from ? pending.names.wants(*from) : pending.names.wants_any();
+        });
+        return yes;
+    };
+
+    std::optional<pending_call> call;
+    for (int argument : function->arguments)
+    {
+        // Before anything is read: most of what comes here is of no call that waits
+        if (!argument || !waits_for({}))
+            break;
+
+        const addr_t filename = drakvuf_get_function_argument(drakvuf, info, argument);
+        addr_t text = 0, from = 0;
+        {
+            vmi_reader_guard vmi(drakvuf);
+            // An error in place of one is no address
+            if (VMI_SUCCESS != vmi_read_addr_va(vmi, filename + this->filename_uptr, 0, &from) ||
+                VMI_SUCCESS != vmi_read_addr_va(vmi, filename + this->filename_name, 0, &text))
+                continue;
+        }
+        if (!waits_for(from))
+            continue;
+
+        char* copy = read_user_string(drakvuf, info, text);
+        if (!copy)
+            continue;
+        this->returns->update_current(info, [&](pending_call& pending)
+        {
+            pending.names.copied(from, copy);
+            if (pending.names.to_correct())
+                call = pending;
+        });
+        g_free(copy);
+    }
+    if (call)
+        print_again(drakvuf, info, *call, at::copies);
+    return VMI_EVENT_RESPONSE_NONE;
 }
 
 void linux_filetracer::print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name)
@@ -1582,13 +1645,21 @@ void linux_filetracer::call_replaced(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
     syscall_cb(drakvuf, info);
 }
 
-bool linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], bool returned)
+bool linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], call_names& names, at when)
 {
     linux_data params;
     bool unread = false;
+    size_t name_number = 0;
     auto read_name = [&](uint64_t address)
     {
-        char* name = read_user_string(drakvuf, info, address);
+        char* name = nullptr;
+        if (const auto known = names.text(name_number))
+            name = g_strdup(known->c_str());
+        else
+            name = read_user_string(drakvuf, info, address);
+        if (when == at::entry)
+            names.add(address, name ? std::make_optional<std::string>(name) : std::nullopt);
+        name_number++;
         unread = unread || (address && !name);
         return name;
     };
@@ -1953,13 +2024,18 @@ bool linux_filetracer::handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* in
     if (relative)
         params.cwd = get_cwd(drakvuf, info);
     // By then it is where the call went
-    if (returned && nr == __NR_chdir && !params.cwd.empty())
+    if (when == at::returned && nr == __NR_chdir && !params.cwd.empty())
         params.filename.swap(params.cwd), params.cwd.clear();
     if (unread)
         params.args["name_unread"] = "1";
+    // The first name is FileName, the second one `newpath`
+    if (const auto before = names.replaced(0))
+        params.args["name_at_call"] = *before;
+    if (const auto before = names.replaced(1))
+        params.args["newpath_at_call"] = *before;
 
-    // At the return only the names are new
-    if (!returned || !unread)
+    // The second time only the names are new
+    if (when == at::entry || !unread)
         print_syscall_info(drakvuf, info, syscall_name, &params);
     return !unread;
 }
@@ -1993,6 +2069,30 @@ void linux_filetracer::hook_tracer_stops()
         this->tracer_stop_hook = createSyscallHook(linux_tracer_stops::function, &linux_filetracer::tracer_stop_cb, linux_tracer_stops::function, UNLIMITED_TTL, true);
     if (!this->tracer_stop_hook)
         fprintf(stderr, "[FILETRACER] The stops of a traced thread cannot be followed: what a tracer makes of its calls is not traced\n");
+}
+
+// A call is kept until it returns for this, so not with --disable-sysret
+void linux_filetracer::hook_kernel_names()
+{
+    if (!this->returns)
+        return;
+
+    std::string missing;
+    const bool known = drakvuf_get_kernel_struct_member_rva(drakvuf, "filename", "name", &this->filename_name) &&
+        drakvuf_get_kernel_struct_member_rva(drakvuf, "filename", "uptr", &this->filename_uptr);
+    for (const auto& function : kernel_name_functions)
+    {
+        auto hook = known ? createSyscallHook(function.name, &linux_filetracer::kernel_names_cb, function.name, UNLIMITED_TTL, true) : nullptr;
+        if (hook)
+            this->kernel_name_hooks.push_back(std::move(hook));
+        else
+            missing += (missing.empty() ? "" : ", ") + std::string(function.name);
+    }
+    if (!missing.empty())
+        fmt::print(this->m_output_format, "filetracer_fail", drakvuf, nullptr,
+            keyval("Message", fmt::Qstr("The kernel's own copy of a file name is not looked at in " + missing +
+                    ", which the kernel profile lacks: a name in the record of a call can be one that another thread put there for it"))
+        );
 }
 
 linux_filetracer::linux_filetracer(drakvuf_t drakvuf, bool disable_sysret, output_format_t output) : pluginex(drakvuf, output)
@@ -2034,6 +2134,7 @@ linux_filetracer::linux_filetracer(drakvuf_t drakvuf, bool disable_sysret, outpu
         PRINT_DEBUG("[FILETRACER] Hooked do_syscall_64\n");
         hook_tracer_stops();
         hook_compat_syscalls();
+        hook_kernel_names();
         return;  // Success - no need for legacy hooks
     }
     fprintf(stderr, "[FILETRACER] do_syscall_64 hook failed, trying x64_sys_call\n");
@@ -2044,6 +2145,7 @@ linux_filetracer::linux_filetracer(drakvuf_t drakvuf, bool disable_sysret, outpu
     {
         PRINT_DEBUG("[FILETRACER] Hooked x64_sys_call\n");
         hook_compat_syscalls();
+        hook_kernel_names();
         return;  // Success - no need for legacy hooks
     }
     fprintf(stderr, "[FILETRACER] x64_sys_call hook failed\n");

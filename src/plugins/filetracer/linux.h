@@ -109,6 +109,7 @@
 #include "plugins/helpers/linux_tracer_stop.h"
 #include "plugins/helpers/return_tracker.h"
 #include "private.h"
+#include "linux_names.h"
 
 using namespace filetracer_ns;
 
@@ -162,10 +163,18 @@ public:
     // What both do with a file syscall: `nr` an x86-64 number, `args` in its order
     void trace_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], addr_t pt_regs_addr);
     // Prints its record. False when a name it was given could not be read
-    bool handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], bool returned);
+    // `names` gets those it was given, or, for its second record, has what became of them
+    enum class at
+    {
+        entry,
+        copies,         // of its names, which the kernel is about to use
+        returned,
+    };
+    bool handle_syscall(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name, const uint64_t args[6], call_names& names, at when);
 
-    // A call that is looked at again where it returns: a name that was not in
-    // memory at its entry is there once the kernel has read it
+    // A call that has a second record when its names turn out to be others. The
+    // kernel's copies of them are seen on the way (kernel_names_cb); without
+    // those, a name that was not in memory at the entry is there at the return.
     struct pending_call
     {
         uint64_t nr;
@@ -176,15 +185,23 @@ public:
         const char* method;
         uint64_t event_uid;
         gint64 timestamp;
+        call_names names;
 
         size_t heap_bytes() const
         {
-            return 0;
+            return names.heap_bytes();
         }
     };
     // By a breakpoint shared with sysret, so none without it (--disable-sysret)
     std::unique_ptr<return_tracker<pending_call>> returns;
-    void syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_call& call);
+    void syscall_returned(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_call& call);
+    void print_again(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_call& call, at when);
+
+    // The kernel's copies of the names, by the functions of kernel_name_functions
+    std::vector<std::unique_ptr<libhook::SyscallHook>> kernel_name_hooks;
+    addr_t filename_name = 0, filename_uptr = 0;        // struct filename
+    void hook_kernel_names();
+    event_response_t kernel_names_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     void print_lost(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t nr, const char* syscall_name);
     void print_failure(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const char* syscall_name, const char* message);
 

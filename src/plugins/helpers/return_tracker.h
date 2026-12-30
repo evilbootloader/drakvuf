@@ -270,6 +270,25 @@ public:
         return return_track_result::tracked;
     }
 
+    // The innermost call in progress of the thread that runs, for what is learned of it on its way: f(payload), under
+    // the tracker's lock. False when there is none.
+    template<typename F>
+    bool update_current(const drakvuf_trap_info_t* info, F&& f)
+    {
+        std::lock_guard<std::mutex> lock(pending_mtx);
+        auto it = pending.find(thread_key(info));
+        if (it == pending.end() || it->second.empty())
+            return false;
+
+        auto& call = it->second.back();
+        const size_t before = call.payload.heap_bytes();
+        f(call.payload);
+        const size_t change = call.payload.heap_bytes() - before;       // or less than nothing, modulo 2^64
+        call.bytes += change;
+        pending_bytes += change;
+        return true;
+    }
+
     // Drops the calls of a process that never returned. mapped: its address space is still there.
     void forget_process(vmi_pid_t pid, bool mapped = false)
     {

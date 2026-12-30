@@ -1,3 +1,4 @@
+#include "linux_names.h"
 #include "win_acl.h"
 #include "plugins/helpers/object_attributes.h"
 
@@ -117,6 +118,54 @@ START_TEST(test_name_has_its_counted_length)
 }
 END_TEST
 
+// What became of a call's names between its entry and the kernel's own copies of them
+START_TEST(test_kernel_s_copy_of_a_name)
+{
+    call_names names;
+    ck_assert(names.empty() && !names.wants_any() && !names.to_correct());
+    names.add(0x1000, "/tmp/a");
+    names.add(0x2000, {});          // not in memory
+    ck_assert(names.unread() && names.wants(0x1000) && !names.wants(0x3000) && !names.wants(0));
+
+    names.copied(0x3000, "/tmp/of another");
+    names.copied(0x1000, "/tmp/a");
+    ck_assert(!names.to_correct() && names.wants_any() && !names.wants(0x1000));
+    names.copied(0x2000, "/tmp/b");
+    ck_assert(names.to_correct() && !names.unread() && !names.wants_any());
+    same(*names.text(0), "/tmp/a");
+    same(*names.text(1), "/tmp/b");
+    ck_assert(!names.replaced(0) && !names.replaced(1) && !names.replaced(2) && !names.text(2));
+
+    // The same in the kernel: nothing to say
+    call_names ordinary;
+    ordinary.add(0x1000, "/tmp/a");
+    ordinary.copied(0x1000, "/tmp/a");
+    ck_assert(!ordinary.to_correct());
+
+    // One address for both, written to between the copies. A second look at one changes nothing
+    call_names both;
+    both.add(0x1000, "/tmp/a");
+    both.add(0x1000, "/tmp/a");
+    both.copied(0x1000, "/tmp/a");
+    both.copied(0x1000, "/tmp/c");
+    both.copied(0x1000, "/tmp/d");
+    ck_assert(both.to_correct() && !both.replaced(0));
+    same(*both.replaced(1), "/tmp/a");
+    same(*both.text(1), "/tmp/c");
+
+    // A name that was not given is none that is missing
+    call_names none;
+    none.add(0, {});
+    ck_assert(!none.unread() && !none.wants_any() && !none.wants(0));
+
+    const size_t before = both.heap_bytes();
+    call_names large;
+    large.add(0x1000, std::string(4096, 'n'));
+    ck_assert_uint_lt(4096, large.heap_bytes());
+    ck_assert_uint_lt(before, 4096);
+}
+END_TEST
+
 static Suite* filetracer_suite(void)
 {
     Suite* s = suite_create("filetracer");
@@ -125,6 +174,7 @@ static Suite* filetracer_suite(void)
     tcase_add_test(tc_core, test_entry_is_not_read_past_its_end);
     tcase_add_test(tc_core, test_list_has_a_limit);
     tcase_add_test(tc_core, test_name_has_its_counted_length);
+    tcase_add_test(tc_core, test_kernel_s_copy_of_a_name);
     suite_add_tcase(s, tc_core);
     return s;
 }
