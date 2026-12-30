@@ -112,6 +112,7 @@
 #include "win.h"
 #include "linux.h"
 #include "private.h"
+#include "protected_pages.h"
 
 #define DUMP_NAME_PLACEHOLDER "(not configured)"
 
@@ -151,6 +152,7 @@ static void save_file_metadata(const proc_data_t* proc,
     size_t dump_size,
     size_t region_size,
     size_t absent_pages,
+    size_t protected_pages,
     addr_t dump_address,
     const char* method,
     const char* dump_reason,
@@ -173,6 +175,8 @@ static void save_file_metadata(const proc_data_t* proc,
     json_object_object_add(jobj, "DumpSize", json_object_new_string_fmt("0x%" PRIx64, dump_size));
     json_object_object_add(jobj, "RegionSize", json_object_new_string_fmt("0x%" PRIx64, region_size));
     json_object_object_add(jobj, "AbsentPages", json_object_new_int64(absent_pages));
+    if (protected_pages)
+        json_object_object_add(jobj, "ProtectedPages", json_object_new_int64(protected_pages));
     json_object_object_add(jobj, "PID", json_object_new_int(proc->pid));
     json_object_object_add(jobj, "PPID", json_object_new_int(proc->ppid));
     json_object_object_add(jobj, "ProcessName", json_object_new_string(proc->name ? proc->name : ""));
@@ -231,6 +235,7 @@ bool dump_memory_region(
     region_bytes = std::max(region_bytes, len_bytes);
     const bool cut = region_bytes > DUMP_MAX_BYTES;
     std::optional<fmt::Nval<size_t>> absent_pages;
+    size_t protected_pages = 0;
 
     GChecksum* checksum = nullptr;
 
@@ -275,6 +280,18 @@ bool dump_memory_region(
         return VMI_SUCCESS == vmi_mmap_guest(vmi, ctx, count, PROT_READ, pages);
     }, 0, num_pages, access_ptrs, failures);
     ctx->addr = aligned_addr;
+
+    // What the program took the rights from before it asks for more is in memory all the same
+    if (drakvuf_get_os_type(drakvuf) == VMI_OS_LINUX && drakvuf_get_page_mode(drakvuf) == VMI_PM_IA32E)
+    {
+        protected_pages = map_protected_pages([&](addr_t va, page_info_t* page)
+        {
+            return vmi_pagetable_lookup_extended(vmi, ctx->dtb, va, page);
+        }, [&](unsigned long* pfns, size_t count, void** pages)
+        {
+            return VMI_SUCCESS == vmi_mmap_guest_pfns(vmi, pfns, count, PROT_READ, pages);
+        }, aligned_addr, access_ptrs, num_pages);
+    }
 
     if (len_bytes && !dump_budget::present(access_ptrs, num_pages))
     {
@@ -387,7 +404,8 @@ bool dump_memory_region(
         plugin->budget.take(access_ptrs, num_pages);
         if (asprintf(&metafile, "%s/memdump.%06d", plugin->memdump_dir, sequence_number) < 0)
             goto done;
-        save_file_metadata(proc, metafile, file, len_bytes, region_bytes, absent_pages->value, dump_addr, info->trap->name, reason, sequence_number, extras);
+        save_file_metadata(proc, metafile, file, len_bytes, region_bytes, absent_pages->value, protected_pages,
+            dump_addr, info->trap->name, reason, sequence_number, extras);
     }
 
     ret = true;
@@ -404,12 +422,15 @@ printout:
                 keyval("RegionSize", fmt::Xval(region_bytes)),
                 keyval("AbsentPages", absent_pages)
             );
+        std::vector<std::pair<std::string, fmt::Aarg>> only_where_any;
+        if (protected_pages)
+            only_where_any.emplace_back(keyval("ProtectedPages", fmt::Nval<size_t>(protected_pages)));
         if (print_extras && extras->type == ControlTransferExtras)
         {
             // DumpPID is the caller's: the process whose thread was made to run is this one
             target_pid = fmt::Nval(extras->control_transfer_extras.target_pid);
             fmt::print(plugin->m_output_format, "memdump", drakvuf, info, default_print,
-                std::make_tuple(keyval("TargetPID", target_pid)));
+                std::make_tuple(keyval("TargetPID", target_pid)), std::move(only_where_any));
         }
         else if (print_extras)
         {
@@ -419,11 +440,11 @@ printout:
                     keyval("TargetPID", target_pid),
                     keyval("WriteAddr", write_addr)
                 );
-            fmt::print(plugin->m_output_format, "memdump", drakvuf, info, default_print, extra_arguments);
+            fmt::print(plugin->m_output_format, "memdump", drakvuf, info, default_print, extra_arguments, std::move(only_where_any));
         }
         else
         {
-            fmt::print(plugin->m_output_format, "memdump", drakvuf, info, default_print);
+            fmt::print(plugin->m_output_format, "memdump", drakvuf, info, default_print, std::move(only_where_any));
         }
     }
 

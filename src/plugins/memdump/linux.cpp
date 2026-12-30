@@ -115,6 +115,7 @@
 #include "memdump.h"
 #include "linux.h"
 #include "private.h"
+#include "protected_pages.h"
 #include "plugins/helpers/linux_compat_syscall.h"
 
 using namespace memdump_ns;
@@ -190,7 +191,15 @@ bool linux_memdump::check_elf_header(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
 
     uint32_t magic;
     if (VMI_SUCCESS != vmi_read_32(vmi, &ctx, &magic))
-        return false;
+    {
+        // Or a program is about to free what it took the rights from
+        page_info_t page = {};
+        if (drakvuf_get_page_mode(drakvuf) != VMI_PM_IA32E || VMI_SUCCESS == vmi_pagetable_lookup_extended(vmi, info->regs->cr3, addr, &page))
+            return false;
+        const addr_t frame = linux_protected_frame(page);
+        if (!frame || VMI_SUCCESS != vmi_read_32_pa(vmi, frame + (addr & (VMI_PS_4KB - 1)), &magic))
+            return false;
+    }
 
     // ELF magic: 0x7F 'E' 'L' 'F'
     return magic == 0x464C457F;

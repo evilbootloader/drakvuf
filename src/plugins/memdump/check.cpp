@@ -1,5 +1,6 @@
 #include "dump_budget.h"
 #include "module_list.h"
+#include "protected_pages.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -199,6 +200,74 @@ START_TEST(test_files_have_a_limit)
 }
 END_TEST
 
+// The entry of a page as Linux 5.15 on x86-64 leaves it: the flags of PAGE_NONE, or those of a swapped-out page
+static uint64_t protnone(uint64_t pa, uint64_t flags = 0x8000000000000160)
+{
+    return (~pa & 0x000ffffffffff000) | flags;
+}
+
+START_TEST(test_protected_page_is_in_memory)
+{
+    page_info_t info = {};
+    info.x86_ia32e.pgd_value = 0x1234067;
+    info.x86_ia32e.pte_value = protnone(0x12345000);
+    ck_assert_uint_eq(linux_protected_frame(info), 0x12345000);
+    // Never touched, swapped out, or there for anybody to read
+    const std::vector<uint64_t> others = { 0, 0x7c00000000000200, 0x12345067, 0x12345167 };
+    for (uint64_t entry : others)
+    {
+        info.x86_ia32e.pte_value = entry;
+        ck_assert_uint_eq(linux_protected_frame(info), 0);
+    }
+
+    // One of 2 MiB, and what is left of a walk that ended before it
+    info.vaddr = 0x7f0000345678;
+    info.x86_ia32e.pte_value = 0;
+    info.x86_ia32e.pgd_value = protnone(0x40000000, 0x80000000000001e0);
+    ck_assert_uint_eq(linux_protected_frame(info), 0x40145000);
+    info.x86_ia32e.pgd_value = 0;
+    ck_assert_uint_eq(linux_protected_frame(info), 0);
+}
+END_TEST
+
+START_TEST(test_protected_pages_are_dumped)
+{
+    static char memory, own[8];
+    static constexpr addr_t VA = 0x7f00001ff000;    // the last page of one table, the rest in the next ones
+    std::vector<void*> pages(2000, nullptr);
+    pages[1] = &memory;
+    size_t looks = 0;
+    std::vector<unsigned long> asked;
+    const auto lookup = [&](addr_t va, page_info_t* info)
+    {
+        looks++;
+        const size_t page = (va - VA) / VMI_PS_4KB;
+        if (page <= 512)
+            info->x86_ia32e.pgd_value = 0x1234067;
+        if (page == 0 || page == 3 || page == 4)
+            info->x86_ia32e.pte_value = protnone((0x500 + page) << 12);
+        return VMI_FAILURE;
+    };
+    const auto map = [&](unsigned long* pfns, size_t count, void** to)
+    {
+        for (size_t i = 0; i < count; i++)
+            if (pfns[i] == 0x503)       // no memory behind it
+                return false;
+        for (size_t i = 0; i < count; i++)
+        {
+            asked.push_back(pfns[i]);
+            to[i] = &own[pfns[i] & 7];
+        }
+        return true;
+    };
+    ck_assert_uint_eq(map_protected_pages(lookup, map, VA, pages.data(), pages.size()), 2);
+    ck_assert(pages[0] == &own[0] && pages[1] == &memory && !pages[2] && !pages[3] && pages[4] == &own[4] && !pages[5]);
+    ck_assert_uint_eq(asked.size(), 2);
+    // The tables that are not there are passed over whole
+    ck_assert_uint_le(looks, 516);
+}
+END_TEST
+
 static Suite* memdump_suite(void)
 {
     Suite* s = suite_create("memdump");
@@ -210,6 +279,8 @@ static Suite* memdump_suite(void)
     tcase_add_test(tc_core, test_page_that_cannot_be_mapped);
     tcase_add_test(tc_core, test_large_region_is_cut_a_few_times);
     tcase_add_test(tc_core, test_files_have_a_limit);
+    tcase_add_test(tc_core, test_protected_page_is_in_memory);
+    tcase_add_test(tc_core, test_protected_pages_are_dumped);
     suite_add_tcase(s, tc_core);
     return s;
 }

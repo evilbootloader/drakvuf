@@ -271,6 +271,7 @@ sources += memdump/memdump.cpp
 sources += memdump/memdump.h
 sources += memdump/private.h
 sources += memdump/dump_budget.h
+sources += memdump/protected_pages.h
 sources += memdump/module_list.h
 sources += memdump/stack_util.cpp
 sources += memdump/userhook.cpp
