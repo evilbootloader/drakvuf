@@ -1160,6 +1160,11 @@ std::set<addr_t> libmon::hooked_pages(vmi_pid_t pid, addr_t start, uint64_t len)
         for (const auto& target : waiting->second)
             if (target.va >= start && target.va - start < len && target.va != SYMBOL_ABSENT)
                 pages.insert(page_of(target.va));
+
+    // ld.so's, where what is loaded later is seen
+    const addr_t brk = this->rendezvous->breakpoint_of(pid);
+    if (brk && brk >= start && brk - start < len)
+        pages.insert(page_of(brk));
     return pages;
 }
 
@@ -1174,8 +1179,7 @@ event_response_t libmon::mprotect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
     const uint64_t prot = drakvuf_get_function_argument(drakvuf, info, 3);
 
     const auto pages = this->hooked_pages(pid, start, len);
-    const bool in_rendezvous = this->rendezvous->is_hooked(pid, start, len);
-    if (pages.empty() && !in_rendezvous)
+    if (pages.empty())
         return VMI_EVENT_RESPONSE_NONE;
 
     auto proc = this->libs.find(pid);
@@ -1199,13 +1203,12 @@ event_response_t libmon::mprotect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
         return VMI_EVENT_RESPONSE_NONE;
     }
 
-    if (!pages.empty())
-        this->writable_code[pid].insert(pages.begin(), pages.end());
+    this->writable_code[pid].insert(pages.begin(), pages.end());
     this->hold_fault_hook();
     if (!proc->second.code_writable)
     {
         proc->second.code_writable = true;
-        if (!this->fault_hook || in_rendezvous)
+        if (!this->fault_hook)
             this->print_not_tracked(pid, "it made hooked code writable: calls can be missing from then on");
         else
             fmt::print(m_output_format, "libmon", drakvuf, nullptr,
@@ -1248,6 +1251,10 @@ void libmon::follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, v
         return;
     const addr_t dtb = proc->second.dtb;
     flush_translations(drakvuf, dtb);
+
+    const addr_t brk = this->rendezvous->breakpoint_of(pid);
+    if (brk && brk >= start && brk - start < len && !this->rendezvous->follow_copied_page(drakvuf, info, pid))
+        this->print_not_tracked(pid, "the breakpoint of its dynamic linker could not follow a page it wrote to: what it loads from then on is not monitored");
 
     std::vector<hooked_function> moved;
     for (const auto& [pa, shared] : this->pa_hooks)

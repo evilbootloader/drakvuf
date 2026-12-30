@@ -152,10 +152,10 @@ Several points are less obvious than they look:
   and until it takes the right away again every page fault of the guest is looked
   at (`handle_mm_fault`): when the one that copied a hooked page returns, before
   the write is done, the hooks of that page are placed on the copy, with another
-  `hook_placed` each. Not covered: a write that needs no `mprotect`
-  (`/proc/PID/mem`, `ptrace`); memory that a process maps over the library
-  (`MAP_FIXED`, `mremap`) and never gives to `mprotect`; the breakpoint on the
-  rendezvous, whose loss is said (`not_tracked`). Without `handle_mm_fault` in
+  `hook_placed` each. The rendezvous breakpoint in ld.so moves in the same way.
+  Not covered: a write that needs no `mprotect` (`/proc/PID/mem`, `ptrace`), and
+  memory that a process maps over the library (`MAP_FIXED`, `mremap`) and never
+  gives to `mprotect`. Without `handle_mm_fault` in
   the kernel profile `code_writable` is a `not_tracked` too, and the hooks follow
   at the next `mprotect` and, at most every 100 ms, at calls of others.
 - glibc and x86-64 only. musl's linker is not handled, and 32-bit `r_debug`

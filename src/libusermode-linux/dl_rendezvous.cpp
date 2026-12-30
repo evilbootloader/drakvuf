@@ -485,10 +485,39 @@ event_response_t dl_rendezvous::arming_tick(drakvuf_t drakvuf, drakvuf_trap_info
     return VMI_EVENT_RESPONSE_NONE;
 }
 
-bool dl_rendezvous::is_hooked(vmi_pid_t pid, addr_t start, uint64_t len) const
+addr_t dl_rendezvous::breakpoint_of(vmi_pid_t pid) const
 {
     auto it = this->procs.find(pid);
-    return it != this->procs.end() && it->second.armed() && it->second.r_brk_va >= start && it->second.r_brk_va - start < len;
+    return it != this->procs.end() && it->second.armed() ? it->second.r_brk_va : 0;
+}
+
+bool dl_rendezvous::follow_copied_page(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid)
+{
+    auto it = this->procs.find(pid);
+    if (it == this->procs.end() || !it->second.armed() || it->second.needs_rearm)
+        return true;
+    auto& state = it->second;
+
+    addr_t pa = 0;
+    {
+        auto vmi = vmi_lock_guard(drakvuf);
+        vmi_v2pcache_flush(vmi, state.dtb);
+        // Not there at all: not touched since, or the kernel took it back
+        if (VMI_SUCCESS != vmi_pagetable_lookup(vmi, state.dtb, state.r_brk_va, &pa) || pa == state.trap_pa)
+            return true;
+    }
+
+    // Nobody is to find ld.so's own page through this process any more
+    state.own_page = true;
+    auto donor = this->donors.find(state.ld_key);
+    if (donor != this->donors.end() && donor->second.dtb == state.dtb)
+        this->donors.erase(donor);
+
+    const bool verified = state.verified;
+    this->release_trap(state);
+    const bool attached = this->attach_trap(info, state, pa);
+    state.verified = verified;
+    return attached;
 }
 
 void dl_rendezvous::report_dormant()
@@ -685,7 +714,7 @@ std::optional<addr_t> dl_rendezvous::resolve_frame(drakvuf_t drakvuf, const proc
 
     for (const auto& [other_pid, other] : this->procs)
     {
-        if (other.dtb == state.dtb || other.ld_key != state.ld_key)
+        if (other.dtb == state.dtb || other.ld_key != state.ld_key || other.own_page)
             continue;
 
         if (auto pa = try_donor(other.dtb, other.ld_base))
@@ -928,7 +957,8 @@ event_response_t dl_rendezvous::rendezvous_hook_cb(drakvuf_t drakvuf, drakvuf_tr
         // resident and its r_debug filled in, which is exactly what arming the
         // next process needs to translate through. Nothing else refreshes this:
         // the layout is already known, so learn_layout() is not called again.
-        plugin->donors[state.ld_key] = ld_so_donor{ state.proc_base, state.dtb, state.ld_base };
+        if (!state.own_page)
+            plugin->donors[state.ld_key] = ld_so_donor{ state.proc_base, state.dtb, state.ld_base };
     }
 
     // ld.so calls this once before and once after each change to the list;
