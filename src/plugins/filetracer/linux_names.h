@@ -138,6 +138,7 @@ static constexpr kernel_name_function kernel_name_functions[] =
     { "do_unlinkat", { 2, 0 } },        // unlink, unlinkat
     { "do_rmdir", { 2, 0 } },           // rmdir, unlinkat of a directory
     { "do_mkdirat", { 2, 0 } },         // mkdir, mkdirat
+    { "do_linkat", { 2, 4 } },          // link, linkat
 };
 
 #endif
