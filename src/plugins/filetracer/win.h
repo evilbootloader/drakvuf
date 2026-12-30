@@ -134,6 +134,7 @@ public:
     std::unique_ptr<libhook::SyscallHook> set_information_file_hook;
     std::unique_ptr<libhook::SyscallHook> read_file_hook;
     std::unique_ptr<libhook::SyscallHook> write_file_hook;
+    std::unique_ptr<libhook::SyscallHook> delete_file_hook;
     std::unique_ptr<libhook::SyscallHook> query_information_file_hook;
     std::unique_ptr<libhook::SyscallHook> delete_process_hook;
 

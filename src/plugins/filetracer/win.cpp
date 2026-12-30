@@ -1489,6 +1489,7 @@ win_filetracer::win_filetracer(drakvuf_t drakvuf, const filetracer_config* c, ou
     set_information_file_hook = createSyscallHook("NtSetInformationFile", &win_filetracer::set_information_file_cb);
     read_file_hook = createSyscallHook("NtReadFile", &win_filetracer::read_file_cb);
     write_file_hook = createSyscallHook("NtWriteFile", &win_filetracer::write_file_cb);
+    delete_file_hook = createSyscallHook("NtDeleteFile", &win_filetracer::late_name_cb);
     query_information_file_hook = createSyscallHook("NtQueryInformationFile", &win_filetracer::query_information_file_cb);
     delete_process_hook = createSyscallHook("PspProcessDelete", &win_filetracer::delete_process_cb);
 }
