@@ -1115,6 +1115,36 @@ event_response_t win_filetracer::open_directory_object_ret_cb(drakvuf_t drakvuf,
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+// Calls that the syscalls plugin has the record of. It reads the name at the entry, and says nothing of
+// one that is not in memory then: that one has a record here.
+event_response_t win_filetracer::late_name_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    // NtDeleteFile(ObjectAttributes), the two others (FileHandle, DesiredAccess, ObjectAttributes, ...)
+    const addr_t attrs = drakvuf_get_function_argument(drakvuf, info, strcmp(info->trap->name, "NtDeleteFile") ? 3 : 1);
+    if (!attrs || std::get<0>(objattr_read(drakvuf, info, attrs)))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    auto hook = this->createReturnHook<win_data>(info, &win_filetracer::late_name_ret_cb, info->trap->name);
+    if (!hook)
+        return VMI_EVENT_RESPONSE_NONE;
+    libhook::GetTrapParams<win_data>(hook->trap_)->obj_attr = attrs;
+    this->follow_to_return(info, std::move(hook));
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+event_response_t win_filetracer::late_name_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto params = libhook::GetTrapParams<win_data>(info);
+
+    read_attrs(info, params);
+    if (get_asked_attrs(info, params))
+        print_file_obj_info(drakvuf, info, params->attrs);
+
+    auto hookID = make_hook_id(info, params->target_rsp);
+    this->ret_hooks.erase(hookID);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
 event_response_t win_filetracer::query_attributes_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     auto params = libhook::GetTrapParams<win_data>(info);

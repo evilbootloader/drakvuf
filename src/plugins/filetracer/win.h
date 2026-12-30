@@ -152,6 +152,7 @@ public:
     event_response_t write_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t query_information_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t delete_process_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t late_name_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* Return callbacks */
     event_response_t create_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -161,6 +162,7 @@ public:
     event_response_t set_information_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t query_information_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t open_directory_object_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t late_name_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t read_write_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* File info parsing */
