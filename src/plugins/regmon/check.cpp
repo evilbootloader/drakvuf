@@ -1,3 +1,4 @@
+#include "kernel_copy.h"
 #include "value_text.h"
 
 #include <cstdlib>
@@ -104,6 +105,25 @@ START_TEST(test_value_names)
 }
 END_TEST
 
+START_TEST(test_kernel_copy)
+{
+    // The program's memory is none
+    ck_assert(is_kernel_address(0xffffa00012345678, 8));
+    ck_assert(is_kernel_address(0xffff800000000000, 8));
+    ck_assert(!is_kernel_address(0x7ffff7fff000, 8));
+    ck_assert(!is_kernel_address(0xfffffff0, 8));
+    ck_assert(!is_kernel_address(0, 8));
+    ck_assert(is_kernel_address(0x8a001000, 4));
+    ck_assert(!is_kernel_address(0x7ffe1000, 4));
+
+    ck_assert(is_same_value_name("Updater", "Updater"));
+    ck_assert(!is_same_value_name("Updater", "Shell"));
+    ck_assert(!is_same_value_name("Updater", "(Default)"));
+    // L"" with its NUL counted, as some programs name the default value
+    ck_assert(is_same_value_name("", "(Default)"));
+}
+END_TEST
+
 static Suite* regmon_suite(void)
 {
     Suite* s = suite_create("regmon");
@@ -112,6 +132,7 @@ static Suite* regmon_suite(void)
     tcase_add_test(tc_core, test_string_value);
     tcase_add_test(tc_core, test_multi_string_value);
     tcase_add_test(tc_core, test_value_names);
+    tcase_add_test(tc_core, test_kernel_copy);
     suite_add_tcase(s, tc_core);
     return s;
 }

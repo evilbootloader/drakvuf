@@ -493,7 +493,7 @@ if check.found()
         endif
 
         if get_option('plugin-regmon')
-            # value_text.h is header-only, so nothing to link against.
+            # value_text.h and kernel_copy.h are header-only, so nothing to link against.
             regmon_check = executable('regmon_check',
                 sources : 'regmon/check.cpp',
                 include_directories : incdir,

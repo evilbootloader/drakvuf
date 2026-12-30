@@ -203,6 +203,7 @@ if PLUGIN_REGMON
 sources += regmon/regmon.cpp
 sources += regmon/regmon.h
 sources += regmon/value_text.h
+sources += regmon/kernel_copy.h
 endif
 
 if PLUGIN_PROCMON

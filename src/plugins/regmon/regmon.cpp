@@ -115,6 +115,7 @@
 #include "plugins/helpers/object_attributes.h"
 
 #include "regmon.h"
+#include "kernel_copy.h"
 #include "value_text.h"
 
 enum RegistryValueTypes
@@ -176,6 +177,7 @@ void regmon::print_registry_call_info(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             keyval("Unread", optional(rare.unread)),
             keyval("ValueNameAtEntry", optional(rare.name_at_entry)),
             keyval("ValueAtEntry", optional(rare.value_at_entry)),
+            keyval("ReadFrom", optional(rare.read_from)),
             flagsval("RegOptions", flags)
         );
         return;
@@ -210,7 +212,7 @@ event_response_t regmon::now_or_at_return(drakvuf_trap_info_t* info, std::functi
     return VMI_EVENT_RESPONSE_NONE;
 }
 
-bool regmon::follow(drakvuf_trap_info_t* info, bool unprinted, size_t bytes, std::function<void(drakvuf_trap_info_t*)> at_return)
+bool regmon::follow(drakvuf_trap_info_t* info, bool unprinted, size_t bytes, std::function<void(drakvuf_trap_info_t*)> at_return, std::shared_ptr<value_write_t> write)
 {
     if (this->followed.size() >= MAX_FOLLOWED_CALLS || this->followed_bytes + bytes > MAX_FOLLOWED_BYTES)
         return false;
@@ -223,6 +225,7 @@ bool regmon::follow(drakvuf_trap_info_t* info, bool unprinted, size_t bytes, std
     call->at_return = std::move(at_return);
     call->unprinted = unprinted;
     call->bytes = bytes;
+    call->write = std::move(write);
     const auto id = make_hook_id(info, call->target_rsp);
     // The thread can have left an earlier call without returning from it
     forget(id);
@@ -251,6 +254,74 @@ event_response_t regmon::return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     call->unprinted = false;
     forget(id);
     return VMI_EVENT_RESPONSE_NONE;
+}
+
+// The write or deletion of a value that the thread is in: the innermost one, a driver that filters the
+// registry can make one of its own meanwhile
+regmon::followed_call_t* regmon::find_value_write(drakvuf_trap_info_t* info)
+{
+    // The call's make_hook_id. By now the thread can be attached to the Registry process, which the hives are mapped in
+    const std::pair<uint64_t, addr_t> here(static_cast<uint64_t>(info->proc_data.pid) << 32 | info->proc_data.tid, info->regs->rsp);
+    for (auto it = this->followed.lower_bound(here); it != this->followed.end() && it->first.first == here.first; ++it)
+    {
+        auto call = libhook::GetTrapParams<followed_call_t>(it->second->trap_);
+        if (call->write)
+            return call;
+    }
+    return nullptr;
+}
+
+/*
+ * What the kernel is about to store. In memory of its own it is what will be stored, whatever the
+ * program does to its buffers. What it has not copied by now is compared at the return of the call,
+ * as well as that can be done.
+ */
+void regmon::take_kernel_copy(drakvuf_trap_info_t* info, followed_call_t& call, addr_t name, const std::optional<data_argument_t>& data)
+{
+    const size_t width = drakvuf_get_address_width(this->drakvuf);
+    uint16_t length = 0;
+    addr_t text = 0;
+    if (is_kernel_address(name, width))
+    {
+        auto vmi = vmi_lock_guard(this->drakvuf);
+        ACCESS_CONTEXT(ctx,
+            .translate_mechanism = VMI_TM_PROCESS_DTB,
+            .dtb = info->regs->cr3,
+            .addr = name
+        );
+        // UNICODE_STRING.Buffer follows two lengths, and is aligned
+        if (VMI_SUCCESS != vmi_read_16(vmi, &ctx, &length) || (ctx.addr = name + width, VMI_SUCCESS != vmi_read_addr(vmi, &ctx, &text)))
+            name = 0;
+    }
+
+    registry_value_t& taken = call.write->taken;
+    if (is_kernel_address(name, width) && (!length || is_kernel_address(text, width)))
+        taken.name = get_value_name(this->drakvuf, info, name);
+
+    std::string value;
+    if (data && (!data->size || is_kernel_address(data->addr, width)) &&
+        get_data_as_string(this->drakvuf, info, data->type, data->addr, data->size, &value, &taken.after_nul))
+    {
+        call.bytes += value.size() + taken.after_nul.size();
+        this->followed_bytes += value.size() + taken.after_nul.size();
+        taken.data = std::move(value);
+    }
+
+    if (!taken.name || (data && !taken.data))
+        say_once(this->said_no_copy, "the kernel's own copy of a registry value could not be read: one that is changed during the call, "
+            "and back before it returns, is not seen");
+}
+
+// In a record of its own, when it is first of use: a trace may have no such call
+void regmon::say_once(bool& said, const char* what)
+{
+    if (said)
+        return;
+    said = true;
+    fmt::print(this->m_output_format, "regmon", this->drakvuf, nullptr,
+        keyval("Event", fmt::Rstr("not_tracked")),
+        keyval("Reason", fmt::Qstr(what))
+    );
 }
 
 bool regmon::stop_impl()
@@ -462,8 +533,9 @@ void regmon::print_value(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std
 /*
  * A value written, with its data, or deleted. The name and the data are in the program's memory, and
  * the kernel takes them from there after this hook did: another thread can change them in between.
- * So they are read again at the return, and what is there then, if it is something else, has a record
- * like any write: either can be what is stored, and the report and the signatures see both. It is no
+ * What the kernel has taken is read where it stores it (store_value_cb), and has a record like any
+ * write if it is something else. Where that could not be seen, the program's memory is read again at
+ * the return: either can be what is stored then, the report and the signatures see both, and it is no
  * proof of the opposite: a program can put the first text back in time.
  */
 event_response_t regmon::log_reg_value_change( drakvuf_t drakvuf, drakvuf_trap_info_t* info,
@@ -478,11 +550,14 @@ event_response_t regmon::log_reg_value_change( drakvuf_t drakvuf, drakvuf_trap_i
         print_value(drakvuf, info, *key, value, data.has_value());
 
     const size_t bytes = value.data ? value.data->size() + value.after_nul.size() : 0;
+    auto write = std::make_shared<value_write_t>();
+    write->data = data;
     const bool followed_now = follow(info, !whole, bytes, [=](drakvuf_trap_info_t* now) mutable
     {
-        registry_value_t then;
+        registry_value_t then = std::move(write->taken);
+        const bool name_taken = then.name.has_value(), data_taken = then.data.has_value();
         read_value(drakvuf, now, value_name_addr, data, &then);
-        const bool other_name = value.name && then.name && *value.name != *then.name;
+        const bool other_name = value.name && then.name && !is_same_value_name(*value.name, *then.name);
         const bool other_data = value.data && then.data && (*value.data != *then.data || value.after_nul != then.after_nul);
 
         // Each takes from the other what it has not itself
@@ -511,8 +586,9 @@ event_response_t regmon::log_reg_value_change( drakvuf_t drakvuf, drakvuf_trap_i
         rare_t rare;
         rare.name_at_entry = other_name ? value.name->c_str() : nullptr;
         rare.value_at_entry = other_data ? value.data->c_str() : nullptr;
+        rare.read_from = (!other_name || name_taken) && (!other_data || data_taken) ? "kernel" : nullptr;
         print_value(drakvuf, now, *key, then, data.has_value(), rare);
-    });
+    }, write);
     if (!followed_now && whole)
         this->not_compared++;
     else if (!followed_now)
@@ -620,7 +696,43 @@ event_response_t regmon::set_value_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_
     uint32_t type = drakvuf_get_function_argument(drakvuf, info, 4);
     addr_t data_addr = drakvuf_get_function_argument(drakvuf, info, 5);
     uint32_t data_size = drakvuf_get_function_argument(drakvuf, info, 6);
+    if (!this->store_value_hook)
+        say_once(this->said_no_hook, "CmSetValueKey is not in this Windows' profile: a registry value that is changed during the call, "
+            "and back before it returns, is not seen");
     return log_reg_value_change( drakvuf, info, key_handle, value_name_addr, data_argument_t{ type, data_addr, data_size } );
+}
+
+event_response_t regmon::store_value_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
+{
+    /*
+    NTSTATUS CmSetValueKey(
+      PVOID           Key,
+      PUNICODE_STRING ValueName,
+      ULONG           Type,
+      PVOID           Data,
+      ULONG           DataSize,
+      ...
+    );
+
+    NtSetValueKey calls it once it has the key and has judged its arguments. It is in no documentation:
+    the type and the size, which nobody can change under way, say whether the arguments are these.
+    */
+    auto call = find_value_write(info);
+    if (!call || !call->write->data)
+        return VMI_EVENT_RESPONSE_NONE;
+
+    data_argument_t data = *call->write->data;
+    if (static_cast<uint32_t>(drakvuf_get_function_argument(drakvuf, info, 3)) != data.type ||
+        static_cast<uint32_t>(drakvuf_get_function_argument(drakvuf, info, 5)) != data.size)
+    {
+        say_once(this->said_no_copy, "CmSetValueKey has other arguments than are known: a registry value that is changed during the call, "
+            "and back before it returns, is not seen");
+        return VMI_EVENT_RESPONSE_NONE;
+    }
+
+    data.addr = drakvuf_get_function_argument(drakvuf, info, 4);
+    take_kernel_copy(info, *call, drakvuf_get_function_argument(drakvuf, info, 2), data);
+    return VMI_EVENT_RESPONSE_NONE;
 }
 
 event_response_t regmon::delete_value_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
@@ -898,4 +1010,6 @@ regmon::regmon(drakvuf_t drakvuf, output_format_t output)
     rename_key_hook = createSyscallHook("NtRenameKey", &regmon::rename_key_cb);
     replace_key_hook = createSyscallHook("NtReplaceKey", &regmon::replace_key_cb);
     restore_key_hook = createSyscallHook("NtRestoreKey", &regmon::restore_key_cb);
+    // Internal, so it need not be there
+    store_value_hook = createSyscallHook("CmSetValueKey", &regmon::store_value_cb);
 }

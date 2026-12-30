@@ -119,8 +119,9 @@ struct rare_t
 {
     char const* after_nul = nullptr;        // what a string has behind its first NUL
     char const* unread = nullptr;           // the fields that could not be read
-    char const* name_at_entry = nullptr;    // where it is another one at the return
+    char const* name_at_entry = nullptr;    // where it is another one later in the call
     char const* value_at_entry = nullptr;
+    char const* read_from = nullptr;        // "kernel": it is what the kernel took, which nobody can change
 };
 
 // The data of NtSetValueKey as the call gives it
@@ -137,6 +138,13 @@ struct registry_value_t
     std::optional<std::string> name;
     std::optional<std::string> data;
     std::string after_nul;
+};
+
+// A call that writes a value, or deletes one
+struct value_write_t
+{
+    std::optional<data_argument_t> data;    // none when it is deleted
+    registry_value_t taken;                 // what the kernel has in memory of its own, where that was seen
 };
 
 class regmon: public pluginex
@@ -163,6 +171,7 @@ public:
     std::unique_ptr<libhook::SyscallHook> rename_key_hook;
     std::unique_ptr<libhook::SyscallHook> replace_key_hook;
     std::unique_ptr<libhook::SyscallHook> restore_key_hook;
+    std::unique_ptr<libhook::SyscallHook> store_value_hook;
 
     /* Callbacks */
     event_response_t delete_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -182,6 +191,7 @@ public:
     event_response_t rename_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t replace_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t restore_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t store_value_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* Calls that are followed to their return */
     // An ordinary trace has 1100 to 1700, and a thread one at a time. More at once are calls that do not return.
@@ -192,13 +202,19 @@ public:
         std::function<void(drakvuf_trap_info_t*)> at_return;
         size_t bytes = 0;
         bool unprinted = false;     // its record is made at the return
+        std::shared_ptr<value_write_t> write;   // of a value
     };
     std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> followed;
     size_t followed_bytes = 0;
     size_t never_returned = 0;
     size_t not_compared = 0;
     event_response_t now_or_at_return(drakvuf_trap_info_t* info, std::function<bool(drakvuf_trap_info_t*, bool)> attempt);
-    bool follow(drakvuf_trap_info_t* info, bool unprinted, size_t bytes, std::function<void(drakvuf_trap_info_t*)> at_return);
+    bool follow(drakvuf_trap_info_t* info, bool unprinted, size_t bytes, std::function<void(drakvuf_trap_info_t*)> at_return, std::shared_ptr<value_write_t> write = {});
+    followed_call_t* find_value_write(drakvuf_trap_info_t* info);
+    void take_kernel_copy(drakvuf_trap_info_t* info, followed_call_t& call, addr_t name, const std::optional<data_argument_t>& data);
+    void say_once(bool& said, const char* what);
+    bool said_no_hook = false;
+    bool said_no_copy = false;
     void forget(const std::pair<uint64_t, addr_t>& id);
     event_response_t return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     virtual bool stop_impl() override;
