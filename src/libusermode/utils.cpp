@@ -288,6 +288,11 @@ std::unique_ptr<ArgumentPrinter> make_arg_printer(
         const size_t open = type.find('[');
         return std::make_unique<BufferPrinter>(name, type.substr(open + 1, type.size() - open - 2), output, config);
     }
+    // script[Len], the same for what AMSI is given to scan
+    else if (type.rfind("script[", 0) == 0 && type.back() == ']')
+    {
+        return std::make_unique<ScriptPrinter>(name, type.substr(7, type.size() - 8), config);
+    }
     // Integers narrower than a register. Not `long`/`ulong`: 32 bits on
     // Windows, 64 on Linux, and a hook list does not say which it is for.
     // Not `byte` either: hooks.txt gives that type to buffer pointers.

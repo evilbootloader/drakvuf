@@ -241,6 +241,42 @@ static std::string utf16le_to_utf8(const uint8_t* buf, size_t units)
     return out;
 }
 
+static bool is_control(uint16_t c)
+{
+    return c < 0x20 && c != '\t' && c != '\r' && c != '\n' && c != '\f' && c != '\v';
+}
+
+std::optional<std::string> utf16_text(const uint8_t* buf, size_t size)
+{
+    constexpr size_t LOOKED_AT = 256;
+    size_t units = size / 2;
+    // A byte order mark, and the NUL a string of the caller's ends in
+    if (units && buf[0] == 0xff && buf[1] == 0xfe)
+    {
+        buf += 2;
+        units--;
+    }
+    while (units && !buf[2 * units - 2] && !buf[2 * units - 1])
+        units--;
+    const size_t looked = std::min(units, LOOKED_AT);
+    size_t ascii = 0;
+    for (size_t i = 0; i < looked; ++i)
+    {
+        const uint16_t c = buf[2 * i] | (buf[2 * i + 1] << 8);
+        if (is_control(c))
+            return {};
+        ascii += c < 0x80;
+    }
+    if (!looked || ascii * 4 < looked)
+        return {};
+    return utf16le_to_utf8(buf, units);
+}
+
+bool is_text(const uint8_t* buf, size_t size)
+{
+    return size && std::none_of(buf, buf + std::min<size_t>(size, 512), is_control);
+}
+
 std::optional<std::string> format_sid(const uint8_t* buf, size_t len)
 {
     if (len < 8 || buf[0] != 1 || buf[1] > 15 || len < 8 + buf[1] * size_t(4))

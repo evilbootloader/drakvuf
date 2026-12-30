@@ -119,6 +119,17 @@ std::string escape_str(const std::string& s);
 std::string escape_bytes(const uint8_t* data, size_t size);
 
 /*
+ * UTF-16 text as UTF-8, `size` bytes of it; nothing where it is none. A script
+ * has spaces, brackets and keywords whatever language its texts are in, so a
+ * quarter of its first characters are ASCII -- none is in ASCII read as UTF-16
+ * -- and no NUL is among them.
+ */
+std::optional<std::string> utf16_text(const uint8_t* buf, size_t size);
+
+// Whether bytes are text of one byte a character, by the first of them: UTF-8, or a code page's
+bool is_text(const uint8_t* buf, size_t size);
+
+/*
  * The address a sockaddr holds, as text: "203.0.113.7:443",
  * "[2001:db8::1]:443", an AF_UNIX path, or "@name" for a Linux abstract
  * socket. Nothing for another family, or for fewer bytes than the family's

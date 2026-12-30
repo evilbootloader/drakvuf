@@ -932,6 +932,30 @@ std::string ContextPrinter::print(drakvuf_t drakvuf, drakvuf_trap_info* info, ui
     return quoted(name, config, argument, joined(fields, ";"));
 }
 
+std::string ScriptPrinter::print_sized(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument, uint64_t length) const
+{
+    if (!argument || reported >= MAX_ALL)
+        return ArgumentPrinter::print(drakvuf, info, argument);
+    std::vector<uint8_t> data(std::min<uint64_t>(length, MAX_SCRIPT));
+    size_t got = 0;
+    if (!data.empty())
+    {
+        ACCESS_CONTEXT(ctx,
+            .translate_mechanism = VMI_TM_PROCESS_DTB,
+            .dtb = info->regs->cr3,
+            .addr = argument
+        );
+        vmi_reader_guard vmi(drakvuf);
+        vmi_read(vmi, &ctx, data.size(), data.data(), &got);
+    }
+    if (!got && length)
+        return ArgumentPrinter::print(drakvuf, info, argument);
+    reported += got;
+    if (auto text = utf16_text(data.data(), got))
+        return quoted(name, config, argument, *text);
+    return print_bytes(name, config, argument, data.data(), is_text(data.data(), got) ? got : std::min(got, MAX_BYTES));
+}
+
 std::optional<std::vector<std::string>> RpcMessagePrinter::select(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
 {
     if (!argument)

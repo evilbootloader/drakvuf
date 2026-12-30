@@ -372,6 +372,34 @@ public:
         const uint8_t* data, size_t size);
 };
 
+/*
+ * What a script engine hands to AMSI before it runs it (AmsiScanBuffer's
+ * buffer), `script[Len]` in a hook list. All of Windows' engines give UTF-16,
+ * which is printed as text; what is no text -- the CLR has an assembly
+ * scanned that is loaded from memory -- as a buffer's first bytes. How much
+ * there was is the length argument's to say.
+ *
+ * A program can have as much scanned as it likes, so what is read of all of
+ * it has an end: after it a call has the buffer's address alone.
+ */
+class ScriptPrinter : public BufferPrinter
+{
+public:
+    // A script of 32,000 characters. PowerShell's own modules have longer ones
+    static constexpr size_t MAX_SCRIPT = 64 * 1024;
+    static constexpr size_t MAX_ALL = 32 * 1024 * 1024;
+
+    ScriptPrinter(std::string arg_name, std::string length_name, PrinterConfig config = PrinterConfig{})
+        : BufferPrinter(std::move(arg_name), std::move(length_name), false, config)
+    {}
+
+    std::string print_sized(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument, uint64_t length) const;
+
+private:
+    // The callbacks of several vCPUs run at once (--parallel-events)
+    mutable std::atomic<size_t> reported{ 0 };
+};
+
 // A .NET string object (System.String): a method table pointer, the length
 // in characters, then the UTF-16 text, which the runtime keeps terminated.
 class ClrStringPrinter : public StringPrinterInterface

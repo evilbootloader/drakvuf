@@ -357,6 +357,34 @@ START_TEST(test_ndr_strings_none)
 }
 END_TEST
 
+static std::optional<std::string> utf16(const std::u16string& s, size_t less = 0)
+{
+    std::vector<uint8_t> bytes;
+    for (char16_t c : s)
+    {
+        bytes.push_back(c & 0xff);
+        bytes.push_back(c >> 8);
+    }
+    return utf16_text(bytes.data(), bytes.size() - less);
+}
+
+START_TEST(test_script_text)
+{
+    ck_assert(utf16(u"IWshShell3.Run(\"calc\");\r\n") == std::string("IWshShell3.Run(\"calc\");\r\n"));
+    ck_assert(utf16(u"\ufeffx = 1") == std::string("x = 1") && utf16(std::u16string(u"x\0", 2)) == std::string("x"));
+    // A comment and texts in another language, and half a character at the end of what was read
+    ck_assert(utf16(u"# \u0437\u0430\u043f\u0443\u0441\u043a\nif (1) {}").has_value());
+    ck_assert(utf16(u"abc", 1) == std::string("ab"));
+    // None: nothing, ASCII, an executable, UTF-16 with a control character at its start
+    ck_assert(!utf16(u"") && !utf16_text(nullptr, 0) && !utf16(u"\x01\x02"));
+    const std::string ascii = "Write-Host 'one byte a character'";
+    const auto* a = reinterpret_cast<const uint8_t*>(ascii.data());
+    ck_assert(!utf16_text(a, ascii.size()) && is_text(a, ascii.size()));
+    const uint8_t mz[] = { 'M', 'Z', 0x90, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0xff, 0xff, 0, 0 };
+    ck_assert(!utf16_text(mz, sizeof(mz)) && !is_text(mz, sizeof(mz)) && !is_text(mz, 0));
+}
+END_TEST
+
 START_TEST(test_ndr_bstrs)
 {
     for (size_t width : { 4, 8 })
@@ -509,6 +537,7 @@ Suite* escape_str_suite(void)
     tcase_add_test(tc_core, test_process_entry);
     tcase_add_test(tc_core, test_ndr_strings);
     tcase_add_test(tc_core, test_ndr_strings_none);
+    tcase_add_test(tc_core, test_script_text);
     tcase_add_test(tc_core, test_ndr_bstrs);
     tcase_add_test(tc_core, test_wmi_object);
     tcase_add_test(tc_core, test_wmi_interface);
