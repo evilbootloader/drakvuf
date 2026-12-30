@@ -110,6 +110,7 @@
 #include <string>
 #include <unordered_map>
 #include "plugins/plugins_ex.h"
+#include "image_parts.h"
 #include "private.h"
 
 // What a process has in its own memory of how it was started; nothing where that cannot be read
@@ -146,6 +147,9 @@ public:
     std::array<size_t, procmon_ns::__WINDOWS_OFFSET_MAX> offsets;
     // _PEB32.ProcessParameters, 0 where the kernel runs no 32-bit programs beside its own
     addr_t peb32_process_parameters = 0;
+    // Nothing where the profile has not all of it
+    std::optional<image_parts> image;
+    bool said_no_image = false;
 
     // Without a lock: only used by callbacks that are not mt_safe, which run one at a time.
     // By the TID of the thread that is in NtCreateUserProcess

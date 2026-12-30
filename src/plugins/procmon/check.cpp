@@ -102,6 +102,7 @@
  *                                                                         *
  ***************************************************************************/
 
+#include "image_parts.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -166,6 +167,56 @@ START_TEST(test_privileges)
     {
         return false;
     }, &count, &privileges));
+}
+END_TEST
+
+START_TEST(test_parts_of_an_image)
+{
+    // The header, .text, .data and .rsrc: 1, 4, 3 and 2 pages
+    constexpr uint64_t VAD = 0x1000, AREA = 0x2000, PARTS = AREA + 0x80;
+    constexpr uint32_t READONLY = 1, EXECUTE_READ = 3, WRITECOPY = 5, EXECUTE_WRITECOPY = 7;
+    const image_parts where{ 0x48, 0x80, 0, 0x10, 0x20, 0x2c, 1 };
+    std::map<uint64_t, uint64_t> words;
+    const auto part = [&](size_t n, uint32_t pages, uint32_t protection, bool last = false)
+    {
+        const uint64_t at = PARTS + n * 0x38;
+        words[at] = AREA, words[at + 0x10] = last ? 0 : at + 0x38;
+        // Accessed, and a part of StartingSector, are beside it
+        words[at + 0x20] = 1 | protection << 1 | 0x5 << 6, words[at + 0x2c] = pages;
+    };
+    const auto read = [&](uint64_t from, void* to, size_t size)
+    {
+        const auto it = words.find(from);
+        return it != words.end() && memcpy(to, &it->second, size);
+    };
+    words[VAD + 0x48] = PARTS + 0x38;
+    part(0, 1, READONLY), part(1, 4, EXECUTE_READ), part(2, 3, WRITECOPY), part(3, 2, READONLY, true);
+
+    ck_assert(where.has_data(VAD, 10, 1, 1, read) == false);
+    ck_assert(where.has_data(VAD, 10, 4, 4, read) == false);
+    ck_assert(where.has_data(VAD, 10, 5, 5, read) == true);
+    ck_assert(where.has_data(VAD, 10, 4, 5, read) == true);
+    ck_assert(where.has_data(VAD, 10, 7, 7, read) == true);
+    ck_assert(where.has_data(VAD, 10, 9, 9, read) == true);
+    ck_assert(where.has_data(VAD, 10, 0, 0, read) == true);
+    ck_assert(where.has_data(VAD, 10, 0, 9, read) == true);
+    // A section that is for both by the file is code: programs that unpack themselves have one
+    part(2, 3, EXECUTE_WRITECOPY);
+    ck_assert(where.has_data(VAD, 10, 1, 7, read) == false);
+
+    // Not an image of this size, not all there, somebody else's, without an end, of one part
+    ck_assert(!where.has_data(VAD, 11, 5, 5, read));
+    words.erase(PARTS + 2 * 0x38 + 0x2c);
+    ck_assert(!where.has_data(VAD, 10, 5, 5, read));
+    part(2, 3, WRITECOPY);
+    words[PARTS + 2 * 0x38] = AREA + 8;
+    ck_assert(!where.has_data(VAD, 10, 5, 5, read));
+    part(2, 3, WRITECOPY), words[PARTS + 3 * 0x38 + 0x10] = PARTS;
+    ck_assert(!where.has_data(VAD, 10, 5, 5, read));
+    part(0, 10, EXECUTE_WRITECOPY, true);
+    ck_assert(!where.has_data(VAD, 10, 5, 5, read));
+    words[VAD + 0x48] = 0;
+    ck_assert(!where.has_data(VAD, 10, 5, 5, read));
 }
 END_TEST
 
@@ -253,6 +304,7 @@ Suite* environment_variables_suite(void)
     tc_core = tcase_create("Core");
 
     tcase_add_test(tc_core, test_environment_variable_name);
+    tcase_add_test(tc_core, test_parts_of_an_image);
     tcase_add_test(tc_core, test_exec_strings);
     tcase_add_test(tc_core, test_exec_strings_without_end);
     suite_add_tcase(s, tc_core);

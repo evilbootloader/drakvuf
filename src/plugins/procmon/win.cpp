@@ -978,6 +978,93 @@ static event_response_t open_thread_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+// Memory that is made executable. Private memory is what every program with a compiler of its own does
+// that to; the stack of a thread, or the data of an image, is not.
+struct executable_memory
+{
+    const char* type;           // as Windows names it
+    const char* use = nullptr;
+};
+
+static constexpr uint32_t PAGE_EXECUTE_ANY = 0xf0;
+static constexpr uint32_t VAD_IMAGE_MAP = 2;
+
+static bool read_guest(vmi_instance_t vmi, addr_t dtb, addr_t from, void* to, size_t size)
+{
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = dtb,
+        .addr = from
+    );
+    return VMI_SUCCESS == vmi_read(vmi, &ctx, size, to, nullptr);
+}
+
+// Whether the calling thread has its stack there: where its stack pointer is, also when an exploit has
+// moved it into other memory, or where the thread's block says that the stack ends
+static bool is_stack(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_instance_t vmi, const mmvad_info_t& vad)
+{
+    const auto is_in = [&](addr_t address)
+    {
+        return address >> 12 >= vad.starting_vpn && address >> 12 <= vad.ending_vpn;
+    };
+    addr_t sp = 0, frame = 0;
+    if (drakvuf_get_user_rsp(drakvuf, info, &sp) && sp && is_in(sp))
+        return true;
+    if (drakvuf_process_is32bit(drakvuf, info) && drakvuf_get_user_stack32(drakvuf, info, &sp, &frame) && sp && is_in(sp))
+        return true;
+
+    constexpr size_t STACK_BASE = 8;    // _NT_TIB.StackBase
+    const addr_t teb = drakvuf_get_current_thread_teb(drakvuf, info);
+    uint64_t base = 0;
+    return teb && read_guest(vmi, info->regs->cr3, teb + STACK_BASE, &base, sizeof(base)) && base && is_in(base - 1);
+}
+
+static std::optional<executable_memory> find_executable_memory(win_procmon* plugin, drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint64_t process_handle)
+{
+    if (drakvuf_get_page_mode(drakvuf) != VMI_PM_IA32E)
+        return {};
+
+    // PVOID *BaseAddress, PSIZE_T RegionSize
+    const addr_t address_ptr = drakvuf_get_function_argument(drakvuf, info, 2), size_ptr = drakvuf_get_function_argument(drakvuf, info, 3);
+    auto vmi = vmi_lock_guard(drakvuf);
+    uint64_t address = 0, size = 0;
+    if (!read_guest(vmi, info->regs->cr3, address_ptr, &address, sizeof(address)) || !read_guest(vmi, info->regs->cr3, size_ptr, &size, sizeof(size)))
+        return {};
+
+    const addr_t own = info->attached_proc_data.base_addr;
+    addr_t process = own, dtb = 0;
+    if (process_handle != ~0ULL && !drakvuf_get_process_by_handle(drakvuf, info, process_handle, &process, &dtb))
+        return {};
+    mmvad_info_t vad{};
+    if (!drakvuf_find_mmvad(drakvuf, process, address, &vad))
+        return {};
+
+    if (drakvuf_mmvad_type(drakvuf, &vad) == VAD_IMAGE_MAP)
+    {
+        executable_memory memory{ "MEM_IMAGE" };
+        if (!plugin->image)
+            return memory;
+        // The kernel protects whole pages, up to that of the last byte
+        const uint64_t last_byte = size > ~address ? ~0ULL : address + (size ? size - 1 : 0);
+        const uint64_t first = (address >> 12) - vad.starting_vpn;
+        const uint64_t last = std::min(last_byte >> 12, vad.ending_vpn) - vad.starting_vpn;
+        const auto data = plugin->image->has_data(vad.node_addr, vad.ending_vpn - vad.starting_vpn + 1, first, last,
+                [&](addr_t from, void* to, size_t n)
+        {
+            return read_guest(vmi, info->regs->cr3, from, to, n);
+        });
+        if (data)
+            memory.use = *data ? "IMAGE_DATA" : "IMAGE_CODE";
+        return memory;
+    }
+    if (!drakvuf_mmvad_private_memory(drakvuf, &vad))
+        return executable_memory{ "MEM_MAPPED" };
+    executable_memory memory{ "MEM_PRIVATE" };
+    if (process == own && is_stack(drakvuf, info, vmi, vad))
+        memory.use = "STACK";
+    return memory;
+}
+
 static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     // HANDLE ProcessHandle
@@ -988,6 +1075,32 @@ static event_response_t protect_virtual_memory_hook_cb(drakvuf_t drakvuf, drakvu
     auto plugin = get_trap_plugin<win_procmon>(info);
     // The loader's first calls are of this kind
     retry_process_start(plugin, drakvuf, info);
+
+    if (new_protect & PAGE_EXECUTE_ANY)
+    {
+        if (!plugin->image && !plugin->said_no_image)
+        {
+            plugin->said_no_image = true;
+            fmt::print(plugin->m_output_format, "procmon", drakvuf, nullptr,
+                keyval("Event", fmt::Rstr("not_tracked")),
+                keyval("Reason", fmt::Qstr("the parts of an image are not in this Windows' profile: whether a program makes its data executable is not known"))
+            );
+        }
+        std::optional<fmt::Rstr<const char*>> type, use;
+        if (const auto memory = find_executable_memory(plugin, drakvuf, info, process_handle))
+        {
+            type = fmt::Rstr(memory->type);
+            if (memory->use)
+                use = fmt::Rstr(memory->use);
+        }
+        fmt::print(plugin->m_output_format, "procmon", drakvuf, info,
+            keyval("ProcessHandle", fmt::Xval(process_handle)),
+            keyval("NewProtectWin32", fmt::Qstr(stringify_protection_attributes(new_protect))),
+            keyval("MemType", type),
+            keyval("MemUse", use)
+        );
+        return VMI_EVENT_RESPONSE_NONE;
+    }
 
     fmt::print(plugin->m_output_format, "procmon", drakvuf, info,
         keyval("ProcessHandle", fmt::Xval(process_handle)),
@@ -1046,6 +1159,23 @@ static event_response_t adjust_privileges_token_cb(drakvuf_t drakvuf, drakvuf_tr
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+static std::optional<image_parts> find_image_parts(drakvuf_t drakvuf)
+{
+    image_parts parts{};
+    addr_t flags = 0, protection = 0;
+    size_t last_bit = 0;
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_MMVAD", "Subsection", &parts.subsection) ||
+        !drakvuf_get_kernel_struct_size(drakvuf, "_CONTROL_AREA", &parts.control_area_size) ||
+        !drakvuf_get_kernel_struct_member_rva(drakvuf, "_SUBSECTION", "ControlArea", &parts.control_area) ||
+        !drakvuf_get_kernel_struct_member_rva(drakvuf, "_SUBSECTION", "NextSubsection", &parts.next) ||
+        !drakvuf_get_kernel_struct_member_rva(drakvuf, "_SUBSECTION", "PtesInSubsection", &parts.ptes) ||
+        !drakvuf_get_kernel_struct_member_rva(drakvuf, "_SUBSECTION", "u", &flags) ||
+        !drakvuf_get_bitfield_offset_and_size(drakvuf, "_MMSUBSECTION_FLAGS", "Protection", &protection, &parts.protection_bit, &last_bit))
+        return {};
+    parts.flags = flags + protection;
+    return parts;
+}
+
 static void process_visitor(drakvuf_t drakvuf, addr_t process, void* visitor_ctx)
 {
     struct process_visitor_ctx* ctx = reinterpret_cast<struct process_visitor_ctx*>(visitor_ctx);
@@ -1075,6 +1205,8 @@ win_procmon::win_procmon(drakvuf_t drakvuf, output_format_t output) : pluginex(d
     // Not in the profile of a 32-bit Windows
     if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "_PEB32", "ProcessParameters", &this->peb32_process_parameters))
         this->peb32_process_parameters = 0;
+
+    this->image = find_image_parts(drakvuf);
 
     breakpoint_in_system_process_searcher bp;
     if (!register_trap(nullptr, create_user_process_hook_cb, bp.for_syscall_name("NtCreateUserProcess")) ||

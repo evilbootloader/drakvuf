@@ -214,6 +214,7 @@ sources += procmon/linux.cpp
 sources += procmon/linux.h
 sources += procmon/linux_utils.cpp
 sources += procmon/linux_utils.h
+sources += procmon/image_parts.h
 sources += procmon/private.h
 sources += procmon/win.cpp
 sources += procmon/win.h
