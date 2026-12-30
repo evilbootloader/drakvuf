@@ -539,6 +539,14 @@ static const dll_t* image_model(userhook* plugin, const userhook::image_key_t& k
     return nullptr;
 }
 
+static void notify_placed(drakvuf_t drakvuf, userhook* plugin, const dll_t& dll, const hook_target_entry_t& target)
+{
+    const hook_target_view_t placed(target.target_name, target.offset, target.state);
+    for (const auto& reg : plugin->plugins)
+        if (reg.placed_cb)
+            reg.placed_cb(drakvuf, target.pid, &dll.v, placed, reg.extra);
+}
+
 static void notify_hooked(drakvuf_t drakvuf, userhook* plugin, dll_t* dll_meta)
 {
     std::vector<hook_target_view_t> targets;
@@ -552,6 +560,9 @@ static void notify_hooked(drakvuf_t drakvuf, userhook* plugin, dll_t* dll_meta)
     {
         reg.post_cb(drakvuf, (const dll_view_t*)dll_meta, targets, reg.extra);
     }
+    for (const auto& target : dll_meta->targets)
+        if (!target.expect.empty() && target.state == HOOK_OK)
+            notify_placed(drakvuf, plugin, *dll_meta, target);
 }
 
 // Whether a process has the image's page under one of the image's breakpoints. It
@@ -1063,6 +1074,7 @@ static void place_waiting_targets(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
                 target.state = HOOK_OK;
                 PRINT_DEBUG("[USERHOOK] Hook %s at 0x%llx: its code is there now\n",
                     target.target_name.c_str(), (unsigned long long)target.target_addr);
+                notify_placed(drakvuf, plugin, dll, target);
             }
             else
                 dll.has_waiting = true;

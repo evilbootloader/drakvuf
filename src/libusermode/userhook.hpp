@@ -208,6 +208,9 @@ typedef void (*dll_pre_hook_cb)(drakvuf_t, const std::string&, const dll_view_t*
 typedef void (*dll_post_hook_cb)(drakvuf_t, const dll_view_t*, const std::vector<hook_target_view_t>& targets, void*);
 // A process, or a part of it, is not hooked, and why
 typedef void (*not_hooked_cb)(drakvuf_t, vmi_pid_t, const char* reason, void*);
+// A target of a "when:" line is hooked: its code is there, as the DLL's others
+// are or later, when it was unpacked
+typedef void (*hook_placed_cb)(drakvuf_t, vmi_pid_t, const dll_view_t*, const hook_target_view_t& target, void*);
 
 struct usermode_cb_registration
 {
@@ -215,6 +218,7 @@ struct usermode_cb_registration
     dll_post_hook_cb post_cb;
     void* extra;
     not_hooked_cb limit_cb = nullptr;
+    hook_placed_cb placed_cb = nullptr;
 };
 
 class wanted_hooks_t

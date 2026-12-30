@@ -799,6 +799,28 @@ static void on_not_hooked(drakvuf_t drakvuf, vmi_pid_t pid, const char* reason, 
     );
 }
 
+/*
+ * One record for each function of a second run's list that is hooked in a
+ * process (`when:`, sandboxd/stagehints.py): its code is there in this run too.
+ * It is for the packer to say when, and whether at all.
+ */
+static void on_hook_placed(drakvuf_t drakvuf, vmi_pid_t pid, const dll_view_t* dll, const hook_target_view_t& target, void* extra)
+{
+    apimon* plugin = (apimon*)extra;
+    unicode_string_t* name = drakvuf_read_unicode_va(drakvuf, dll->mmvad.file_name_ptr, 0);
+    const std::string path = name && name->contents ? (const char*)name->contents : "";
+    if (name)
+        vmi_free_unicode_str(name);
+
+    fmt::print(plugin->m_output_format, "apimon", drakvuf, nullptr,
+        keyval("Event", fmt::Rstr("hook_placed")),
+        keyval("PID", fmt::Nval(pid)),
+        keyval("DllName", fmt::Estr(path)),
+        keyval("Function", fmt::Qstr(target.target_name)),
+        keyval("Rva", fmt::Xval(target.offset))
+    );
+}
+
 static void on_dll_hooked(drakvuf_t drakvuf, const dll_view_t* dll, const std::vector<hook_target_view_t>& targets, void* extra)
 {
     apimon* plugin = (apimon*)extra;
@@ -1224,7 +1246,8 @@ true,
         .pre_cb = on_dll_discovered,
         .post_cb = on_dll_hooked,
         .extra = (void*)this,
-        .limit_cb = on_not_hooked
+        .limit_cb = on_not_hooked,
+        .placed_cb = on_hook_placed
     };
     drakvuf_register_usermode_callback(drakvuf, &reg);
 
