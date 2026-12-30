@@ -131,6 +131,7 @@ public:
     std::unique_ptr<libhook::SyscallHook> open_file_hook;
     std::unique_ptr<libhook::SyscallHook> open_directory_object_hook;
     std::unique_ptr<libhook::SyscallHook> query_attributes_file_hook;
+    std::unique_ptr<libhook::SyscallHook> create_mailslot_hook;
     std::unique_ptr<libhook::SyscallHook> query_full_attributes_file_hook;
     std::unique_ptr<libhook::SyscallHook> set_information_file_hook;
     std::unique_ptr<libhook::SyscallHook> read_file_hook;
