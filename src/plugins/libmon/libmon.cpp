@@ -24,8 +24,9 @@ static constexpr unsigned DEFERRED_HIT_BUDGET = 16;
 // not be read: that reads the whole table.
 static constexpr gint64 RESOLVE_INTERVAL_US = 50 * 1000;
 
-// How often the hooks of a process that made hooked code writable are looked
-// after at its calls: a page walk for each of its few hundred hooks.
+// How often all hooks of a process that made hooked code writable are looked
+// after at its calls: a page walk for each of its few hundred. For what the
+// page faults do not show (follow_copied_pages).
 static constexpr gint64 COPIED_PAGES_INTERVAL_US = 100 * 1000;
 
 // The hooks of one process and of all together, placed and waiting. The lists
@@ -48,6 +49,11 @@ static constexpr uint64_t AUXV_AT_PHDR = 3;
 // A read fault on a file brings in the pages around it too (fault_around_bytes,
 // 64 KiB by default), so a fault this near a cold hook may have brought its page
 static constexpr addr_t FAULT_AROUND = 0x10000;
+
+static addr_t page_of(addr_t va)
+{
+    return va & ~(addr_t)(VMI_PS_4KB - 1);
+}
 
 /*
  * The guest changes page tables under us: a fork makes the stack copy-on-write,
@@ -690,29 +696,38 @@ void libmon::place_cold(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t 
         if (targets.empty())
             this->cold.erase(it);
     }
+    this->hold_fault_hook();
+}
 
-    if (this->cold.empty())
+void libmon::hold_fault_hook()
+{
+    if (this->cold.empty() && this->writable_code.empty())
         this->fault_hook.reset();
     else if (!this->fault_hook)
     {
         this->fault_hook = createSyscallHook("handle_mm_fault", &libmon::fault_cb);
         if (!this->fault_hook)
-            PRINT_DEBUG("[LIBMON] handle_mm_fault not hookable: cold executable hooks stay unplaced\n");
+            PRINT_DEBUG("[LIBMON] handle_mm_fault not hookable: cold executable hooks stay unplaced, and those on copied pages are lost\n");
     }
 }
 
 event_response_t libmon::fault_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
-    auto it = this->cold.find(info->proc_data.pid);
-    if (it == this->cold.end())
-        return VMI_EVENT_RESPONSE_NONE;
-
     // handle_mm_fault(vma, address, flags, regs); (mm, vma, address, flags)
     // before Linux 4.8. Whichever is the address, the other is a kernel
     // pointer or a few flag bits and near no hook.
     addr_t second = drakvuf_get_function_argument(drakvuf, info, 2);
     addr_t third = drakvuf_get_function_argument(drakvuf, info, 3);
-    bool near = std::any_of(it->second.begin(), it->second.end(), [&](const deferred_hook& target)
+
+    // In code that can be written: the fault may be the one that copies the
+    // page. Of whichever process, as another one can write to it too.
+    bool near = std::any_of(this->writable_code.begin(), this->writable_code.end(), [&](const auto& code)
+    {
+        return code.second.count(page_of(second)) || code.second.count(page_of(third));
+    });
+
+    auto it = this->cold.find(info->proc_data.pid);
+    near = near || (it != this->cold.end() && std::any_of(it->second.begin(), it->second.end(), [&](const deferred_hook& target)
     {
         // Code that is unpacked is written to a page long after the fault
         // that brought the page, and made executable with no fault at all:
@@ -723,14 +738,19 @@ event_response_t libmon::fault_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
         addr_t low = target.va > FAULT_AROUND ? target.va - FAULT_AROUND : 0;
         addr_t high = target.va + FAULT_AROUND;
         return (second >= low && second < high) || (third >= low && third < high);
-    });
+    }));
     if (!near)
         return VMI_EVENT_RESPONSE_NONE;
 
     // The page is there when the fault returns, and the instruction that
     // faulted has not run: the first call of a function is caught too.
     auto key = std::make_pair(info->proc_data.pid, info->proc_data.tid);
-    auto hook = this->createReturnHook(info, &libmon::fault_ret_cb);
+    auto hook = this->createReturnHook<fault_result>(info, &libmon::fault_ret_cb);
+    if (hook)
+    {
+        auto params = libhook::GetTrapParams<fault_result>(hook->trap_);
+        params->pages = { page_of(second), page_of(third) };
+    }
     if (hook)
         this->fault_returns[key] = std::move(hook);
     return VMI_EVENT_RESPONSE_NONE;
@@ -738,13 +758,18 @@ event_response_t libmon::fault_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 
 event_response_t libmon::fault_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
-    auto params = libhook::GetTrapParams(info);
+    auto params = libhook::GetTrapParams<fault_result>(info);
     if (!params->verifyResultCallParams(drakvuf, info))
         return VMI_EVENT_RESPONSE_NONE;
 
     vmi_pid_t pid = info->proc_data.pid;
     flush_translations(drakvuf, info->regs->cr3);
     this->place_cold(drakvuf, info, pid);
+
+    for (const auto& [owner, code] : this->writable_code)
+        for (addr_t page : params->pages)
+            if (code.count(page))
+                this->follow_copied_pages(drakvuf, info, owner, page, VMI_PS_4KB);
 
     this->fault_returns.erase(std::make_pair(pid, info->proc_data.tid));
     return VMI_EVENT_RESPONSE_NONE;
@@ -765,6 +790,10 @@ void libmon::on_fork(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t par
     auto parent = this->libs.find(parent_pid);
     if (parent == this->libs.end() || this->libs.count(pid))
         return;
+
+    // The parent's copies are the child's too, until one of them writes again
+    if (auto code = this->writable_code.find(parent_pid); code != this->writable_code.end())
+        this->writable_code[pid] = std::set<addr_t>(code->second);
 
     // Everything known of the parent holds in the child: the same files at
     // the same addresses. Hooks in libraries and in the executable alike --
@@ -877,6 +906,10 @@ bool libmon::place_hook(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t 
     it->second.by_pid[pid].push_back(hooked_function{ &entry, so_path, so_base, va });
     this->hooked_keys.insert(key);
 
+    // Whether this page can be written is not known here
+    if (auto code = this->writable_code.find(pid); code != this->writable_code.end())
+        code->second.insert(page_of(va));
+
     // Not attributed to `info`: this can run off the CR3 tick, where the
     // process executing is unrelated to the one being hooked. Pass no trap
     // info and name the target process explicitly.
@@ -929,7 +962,8 @@ std::optional<addr_t> libmon::find_shared_pa(drakvuf_t drakvuf, vmi_pid_t pid,
 
     for (const auto& [other_pid, other] : this->libs)
     {
-        if (other_pid == pid)
+        // Nor is a page the other has written to the file's any more
+        if (other_pid == pid || other.code_writable || other.copied_pages)
             continue;
 
         for (const auto& [other_base, library] : *other.loaded)
@@ -1115,42 +1149,103 @@ void libmon::drop_hooks(vmi_pid_t pid, Drop drop)
     }
 }
 
+std::set<addr_t> libmon::hooked_pages(vmi_pid_t pid, addr_t start, uint64_t len) const
+{
+    std::set<addr_t> pages;
+    for (auto it = this->hooked_keys.lower_bound({ pid, start }); it != this->hooked_keys.end() && it->first == pid && it->second - start < len; ++it)
+        pages.insert(page_of(it->second));
+
+    // One that waits for its page is placed on what is in the page cache
+    if (auto waiting = this->deferred.find(pid); waiting != this->deferred.end())
+        for (const auto& target : waiting->second)
+            if (target.va >= start && target.va - start < len && target.va != SYMBOL_ABSENT)
+                pages.insert(page_of(target.va));
+    return pages;
+}
+
 event_response_t libmon::mprotect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     constexpr uint64_t WRITE = 2;       // PROT_WRITE
 
     // do_mprotect_pkey(start, len, prot, pkey)
     const vmi_pid_t pid = info->proc_data.pid;
-    const addr_t start = drakvuf_get_function_argument(drakvuf, info, 1) & ~(addr_t)(VMI_PS_4KB - 1);
+    const addr_t start = page_of(drakvuf_get_function_argument(drakvuf, info, 1));
     const uint64_t len = drakvuf_get_function_argument(drakvuf, info, 2);
     const uint64_t prot = drakvuf_get_function_argument(drakvuf, info, 3);
 
-    auto hooked = this->hooked_keys.lower_bound({ pid, start });
-    const bool in_library = hooked != this->hooked_keys.end() && hooked->first == pid && hooked->second - start < len;
-    if (!in_library && !this->rendezvous->is_hooked(pid, start, len))
+    const auto pages = this->hooked_pages(pid, start, len);
+    const bool in_rendezvous = this->rendezvous->is_hooked(pid, start, len);
+    if (pages.empty() && !in_rendezvous)
         return VMI_EVENT_RESPONSE_NONE;
 
     auto proc = this->libs.find(pid);
     if (proc == this->libs.end())
         return VMI_EVENT_RESPONSE_NONE;
 
-    // Before the protection changes: what was copied until now is there
-    if (proc->second.code_writable)
-        this->follow_copied_pages(drakvuf, info, pid);
-    else if (prot & WRITE)
+    // Pages of its own that it put in place of the library's
+    this->follow_copied_pages(drakvuf, info, pid, start, len);
+
+    if (!(prot & WRITE))
+    {
+        // Until this has returned, and if it fails, they are as they were
+        if (this->writable_code.count(pid))
+            if (auto hook = this->createReturnHook<protect_result>(info, &libmon::mprotect_ret_cb))
+            {
+                auto params = libhook::GetTrapParams<protect_result>(hook->trap_);
+                params->start = start;
+                params->len = len;
+                this->protect_returns[std::make_pair(pid, info->proc_data.tid)] = std::move(hook);
+            }
+        return VMI_EVENT_RESPONSE_NONE;
+    }
+
+    if (!pages.empty())
+        this->writable_code[pid].insert(pages.begin(), pages.end());
+    this->hold_fault_hook();
+    if (!proc->second.code_writable)
     {
         proc->second.code_writable = true;
-        this->print_not_tracked(pid, "it made hooked code writable: calls can be missing from then on");
+        if (!this->fault_hook || in_rendezvous)
+            this->print_not_tracked(pid, "it made hooked code writable: calls can be missing from then on");
+        else
+            fmt::print(m_output_format, "libmon", drakvuf, nullptr,
+                keyval("Event", fmt::Rstr("code_writable")),
+                keyval("PID", fmt::Nval(pid)),
+                keyval("Address", fmt::Xval(start)),
+                keyval("Length", fmt::Xval(len)),
+                keyval("Protection", fmt::Nval(prot))
+            );
     }
     return VMI_EVENT_RESPONSE_NONE;
 }
 
-void libmon::follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid)
+event_response_t libmon::mprotect_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto params = libhook::GetTrapParams<protect_result>(info);
+    if (!params->verifyResultCallParams(drakvuf, info))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    const vmi_pid_t pid = info->proc_data.pid;
+    auto code = this->writable_code.find(pid);
+    if (code != this->writable_code.end() && !static_cast<uint32_t>(info->regs->rax))
+    {
+        auto& pages = code->second;
+        for (auto page = pages.lower_bound(params->start); page != pages.end() && *page - params->start < params->len; )
+            page = pages.erase(page);
+        if (pages.empty())
+            this->writable_code.erase(code);
+        this->hold_fault_hook();
+    }
+
+    this->protect_returns.erase(std::make_pair(pid, info->proc_data.tid));
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+void libmon::follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid, addr_t start, uint64_t len)
 {
     auto proc = this->libs.find(pid);
     if (proc == this->libs.end())
         return;
-    proc->second.checked_at = g_get_monotonic_time();
     const addr_t dtb = proc->second.dtb;
     flush_translations(drakvuf, dtb);
 
@@ -1162,6 +1257,9 @@ void libmon::follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, v
             continue;
         for (const auto& hook : hooks->second)
         {
+            if (hook.va < start || hook.va - start >= len)
+                continue;
+
             // Not there at all: not touched since, or the kernel took it back
             addr_t now = 0;
             vmi_lock_guard vmi(drakvuf);
@@ -1171,6 +1269,7 @@ void libmon::follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, v
     }
     if (moved.empty())
         return;
+    proc->second.copied_pages = true;
 
     this->drop_hooks(pid, [&](const hooked_function& hook)
     {
@@ -1179,8 +1278,15 @@ void libmon::follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, v
             return other.va == hook.va;
         });
     });
+
+    bool placed = true;
     for (const auto& hook : moved)
-        this->place_hook(drakvuf, info, pid, dtb, *hook.config, hook.so_path, hook.so_base, hook.va);
+        placed = this->place_hook(drakvuf, info, pid, dtb, *hook.config, hook.so_path, hook.so_base, hook.va) && placed;
+    if (!placed && !proc->second.hooks_lost)
+    {
+        proc->second.hooks_lost = true;
+        this->print_not_tracked(pid, "a hook could not be placed on the process's own copy of a page: calls can be missing from then on");
+    }
 }
 
 // dlclose. The same reasoning as on_process_reset(), for one library rather
@@ -1230,6 +1336,16 @@ void libmon::on_so_removed(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const s
         return true;
     });
 
+    if (auto code = this->writable_code.find(so.pid); code != this->writable_code.end())
+    {
+        auto& pages = code->second;
+        for (auto page = pages.begin(); page != pages.end(); )
+            page = this->hooked_pages(so.pid, *page, VMI_PS_4KB).empty() ? pages.erase(page) : std::next(page);
+        if (pages.empty())
+            this->writable_code.erase(code);
+        this->hold_fault_hook();
+    }
+
     PRINT_DEBUG("[LIBMON] pid %d: %s unloaded, dropped %u hook(s)\n",
         so.pid, so.path->c_str(), dropped);
 }
@@ -1240,6 +1356,8 @@ void libmon::on_so_removed(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const s
 void libmon::on_process_reset(vmi_pid_t pid, bool mapped)
 {
     this->executables.erase(pid);
+    for (auto it = this->protect_returns.begin(); it != this->protect_returns.end(); )
+        it = it->first.first == pid ? this->protect_returns.erase(it) : std::next(it);
 
     // An exit is one of the few things that happen all the time in a guest,
     // which makes it a clock to look at the list on
@@ -1255,8 +1373,8 @@ void libmon::on_process_reset(vmi_pid_t pid, bool mapped)
     this->libs.erase(pid);
 
     this->cold.erase(pid);
-    if (this->cold.empty())
-        this->fault_hook.reset();
+    this->writable_code.erase(pid);
+    this->hold_fault_hook();
     for (auto it = this->fault_returns.begin(); it != this->fault_returns.end(); )
         it = it->first.first == pid ? this->fault_returns.erase(it) : std::next(it);
 
@@ -1308,7 +1426,10 @@ event_response_t libmon::function_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
     auto proc = plugin->libs.find(info->proc_data.pid);
     if (proc != plugin->libs.end() && proc->second.code_writable
         && g_get_monotonic_time() - proc->second.checked_at > COPIED_PAGES_INTERVAL_US)
-        plugin->follow_copied_pages(drakvuf, info, info->proc_data.pid);
+    {
+        proc->second.checked_at = g_get_monotonic_time();
+        plugin->follow_copied_pages(drakvuf, info, info->proc_data.pid, 0, ~(uint64_t)0);
+    }
 
     return VMI_EVENT_RESPONSE_NONE;
 }

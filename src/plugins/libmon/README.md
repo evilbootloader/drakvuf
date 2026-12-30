@@ -47,6 +47,9 @@ which is the function name. `hook_placed` reports each function hooked in a
 process, `executable` each program seen and `hooks_added` the lines the list
 gained while running. `not_tracked` says why a process was given up on, which is
 the only signal available in a release build where `PRINT_DEBUG` is compiled out.
+`code_writable` is a process that made hooked library code writable, once, with
+the `Address`, `Length` and `Protection` it asked for: hot-patching frameworks do
+that, and so does who wants to be rid of the breakpoints; no call is lost by it.
 `calls_dropped` counts calls that are in no other record: too many had not
 returned (see Limitations).
 
@@ -143,12 +146,18 @@ Several points are less obvious than they look:
   (`return_tracker.h`, shared with apimon); past that the oldest are reported
   without it. The other limits say so in a `not_tracked` record. A forked child shares its parent's list until one of
   them loads a library.
-- The breakpoints are on the page cache's pages. A process that writes to a
-  library's code has a copy of the page from then on, without them. It is said
-  (`not_tracked`) when it makes hooked code writable, and its hooks are placed
-  again on its own pages at its next `mprotect` of hooked code and, at most every
-  100 ms, at calls of its other hooks; what it calls in between is not seen. A
-  write that needs no `mprotect` (`/proc/PID/mem`, `ptrace`) is not noticed.
+- The breakpoints are on the page cache's pages, and a process that writes to a
+  library's code has a copy of the page from then on, without them. When a
+  process makes hooked code writable there is a record of it (`code_writable`),
+  and until it takes the right away again every page fault of the guest is looked
+  at (`handle_mm_fault`): when the one that copied a hooked page returns, before
+  the write is done, the hooks of that page are placed on the copy, with another
+  `hook_placed` each. Not covered: a write that needs no `mprotect`
+  (`/proc/PID/mem`, `ptrace`); memory that a process maps over the library
+  (`MAP_FIXED`, `mremap`) and never gives to `mprotect`; the breakpoint on the
+  rendezvous, whose loss is said (`not_tracked`). Without `handle_mm_fault` in
+  the kernel profile `code_writable` is a `not_tracked` too, and the hooks follow
+  at the next `mprotect` and, at most every 100 ms, at calls of others.
 - glibc and x86-64 only. musl's linker is not handled, and 32-bit `r_debug`
   and `link_map` layouts differ.
 - Statically linked binaries have no interpreter, so no `link_map` to observe:

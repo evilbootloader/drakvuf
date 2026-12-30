@@ -1,6 +1,7 @@
 #ifndef _INCLUDE_LIBMON
 #define _INCLUDE_LIBMON
 
+#include <array>
 #include <deque>
 #include <map>
 #include <memory>
@@ -85,7 +86,9 @@ private:
         shared_so_map loaded;
         bool hooks_full = false;    // it has all the hooks it can have, which has been reported
         bool code_writable = false; // it made hooked code writable, which has been reported
-        gint64 checked_at = 0;      // ... and when its hooks were last looked after (follow_copied_pages)
+        gint64 checked_at = 0;      // ... and when all its hooks were last looked after (follow_copied_pages)
+        bool copied_pages = false;  // it has pages of its own where it had the file's
+        bool hooks_lost = false;    // one could not follow its page, which has been reported
         // The executable, which the dynamic linker lists without a name
         addr_t exe_start = 0;
         addr_t exe_end = 0;
@@ -152,8 +155,16 @@ private:
     // process's page faults, not on a tick.
     void place_cold(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid);
 
-    // handle_mm_fault of a process with cold executable hooks, and its return,
-    // when the page is there and the instruction has not run yet
+    // The pages a fault can be about: which argument is the address depends on
+    // the kernel
+    struct fault_result : public PluginResult
+    {
+        std::array<addr_t, 2> pages{};
+    };
+
+    // handle_mm_fault of a process with cold executable hooks or on hooked code
+    // that can be written, and its return, when the page is there and the
+    // instruction has not run yet
     event_response_t fault_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t fault_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
@@ -236,14 +247,27 @@ private:
      * A breakpoint is on a page of the page cache, and a process that writes
      * to such a page has a copy of its own from then on, without breakpoints.
      * To write it has to make the page writable first, which no program does
-     * with a library's code: that is said once, and from then on the process's
-     * hooks are placed again on the pages it has now -- when it changes the
-     * protection of hooked code again, and at calls of its other hooks.
-     * What is called in between is not seen, and neither is a write that asks
-     * for no protection (/proc/PID/mem, ptrace).
+     * with a library's code: that is said once, and for as long as such code
+     * can be written its page faults are watched. The one that copies the page
+     * returns before the write is done, and the hooks on the page are placed
+     * again on the copy there: no call is missed.
+     * Not seen is a write that asks for no protection (/proc/PID/mem, ptrace),
+     * and memory mapped over the library that is never given to mprotect.
      */
     event_response_t mprotect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
-    void follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid);
+    event_response_t mprotect_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    // Places the hooks of a process in [start, start + len) again where its
+    // page is another one than the breakpoint's
+    void follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid, addr_t start, uint64_t len);
+    // The pages in [start, start + len) with a hook of a process, or one that waits
+    std::set<addr_t> hooked_pages(vmi_pid_t pid, addr_t start, uint64_t len) const;
+
+    // The call that takes the right to write away, until it returns
+    struct protect_result : public PluginResult
+    {
+        addr_t start = 0;
+        uint64_t len = 0;
+    };
 
     // Remove the hooks of a process accepted by drop, and the breakpoints
     // with them once no process has a hook on them.
@@ -304,10 +328,16 @@ private:
     // is no other process to reach the frame through, and the page arrives when
     // the program first runs something on it -- which the fault hook waits for.
     std::map<vmi_pid_t, std::vector<deferred_hook>> cold;
-    // Held only while something is cold: it fires on every page fault of the guest
+    // The pages of hooked code that a process made writable and did not take
+    // the right from again. No ordinary program has any.
+    std::map<vmi_pid_t, std::set<addr_t>> writable_code;
+    // Held only while something is cold or hooked code can be written: it
+    // fires on every page fault of the guest
     std::unique_ptr<libhook::SyscallHook> fault_hook;
+    void hold_fault_hook();
     // The faults being waited out, by (pid, tid)
     std::map<std::pair<vmi_pid_t, uint32_t>, std::unique_ptr<libhook::ReturnHook>> fault_returns;
+    std::map<std::pair<vmi_pid_t, uint32_t>, std::unique_ptr<libhook::ReturnHook>> protect_returns;
     // When the retry tick last looked up symbols for a process, which is the expensive part
     std::map<vmi_pid_t, gint64> last_resolve;
     // The process the retry tick goes on with, so a long list is worked through in turns
