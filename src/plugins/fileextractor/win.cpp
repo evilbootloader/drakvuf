@@ -609,6 +609,65 @@ bool FAILED(unsigned long rax)
     return (rax & 0x80000000) != 0;
 }
 
+// The caller holds the lock as long as it uses it
+file_cache win_fileextractor::open_file_cache(vmi_instance_t vmi, drakvuf_trap_info_t* info, addr_t file_obj)
+{
+    const auto read = [vmi, dtb = info->regs->cr3](uint64_t from, void* to, size_t size)
+    {
+        ACCESS_CONTEXT(ctx,
+            .translate_mechanism = VMI_TM_PROCESS_DTB,
+            .dtb = dtb,
+            .addr = from
+        );
+        return VMI_SUCCESS == vmi_read(vmi, &ctx, size, to, nullptr);
+    };
+    uint64_t pointers = 0, area = 0;
+    if (!read(file_obj + this->offsets[FILE_OBJECT_SECTIONOBJECTPOINTER], &pointers, sizeof(pointers)) || !pointers ||
+        !read(pointers + this->offsets[SECTIONOBJECTPOINTER_DATASECTIONOBJECT], &area, sizeof(area)))
+        area = 0;
+
+    const file_cache::layout layout
+    {
+        .control_area_size = this->control_area_size,
+        .control_area = this->offsets[SUBSECTION_CONTROLAREA],
+        .base = this->offsets[SUBSECTION_SUBSECTIONBASE],
+        .next = this->offsets[SUBSECTION_NEXTSUBSECTION],
+        .starting_sector = this->offsets[SUBSECTION_STARTINGSECTOR],
+        .ptes = this->offsets[SUBSECTION_PTESINSUBSECTION],
+    };
+    return file_cache(layout, area, read, [vmi](uint64_t from, void* to, size_t size)
+    {
+        return VMI_SUCCESS == vmi_read_pa(vmi, from, size, to, nullptr);
+    });
+}
+
+// Where the data of a write that is done begins in the file. Of one to the file's end only a file object
+// that is used by one call at a time knows it: its position is behind the data.
+std::optional<uint64_t> win_fileextractor::get_written_position(vmi_instance_t vmi, drakvuf_trap_info_t* info, const writefile_result_t& write)
+{
+    if ((write.byteoffset & 0xffffffff) != FILE_WRITE_TO_END_OF_FILE)
+        return write.byteoffset;
+
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3,
+        .addr = write.file_obj + this->offsets[FILE_OBJECT_FLAGS]
+    );
+    uint32_t flags = 0;
+    uint64_t end = 0;
+    if (VMI_SUCCESS != vmi_read_32(vmi, &ctx, &flags) || !(flags & FO_SYNCHRONOUS_IO) ||
+        !get_file_object_currentbyteoffset(vmi, info, write.file_obj, &end) || end < write.len)
+        return {};
+    return end - write.len;
+}
+
+/*
+ * The program's buffer is read when the call returns, and the kernel took the data from it before that:
+ * another thread can have changed it in between, or while the call was made and back again. What the
+ * kernel took is in the file cache. Where that has something else, or has not got it (a file that is
+ * written past the cache, none or one in a trace), the file is copied again at its last close. That
+ * comparison decides nothing else: what the copy has is what was in the buffer.
+ */
 event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
     drakvuf_trap_info_t* info)
 {
@@ -637,7 +696,29 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
         task = task_it->second.get();
 
     bool same = true;
-    size_t page = 0;
+    size_t page = 0, looked_at = 0;
+    vmi_lock_guard vmi(drakvuf);
+    auto cache = open_file_cache(vmi, info, params_copy.file_obj);
+    auto cached = file_cache::found::same;
+    const auto position = get_written_position(vmi, info, params_copy);
+    const bool look = task && !this->is32bit && !this->trust.is_lost();
+    const auto compare = [&](const uint8_t* data, size_t size)
+    {
+        same = params_copy.at_call.same(page++, data, size) && same;
+        if (look)
+            cached = std::max(cached, position ? cache.compare(*position + looked_at, data, size) : file_cache::found::absent);
+        looked_at += size;
+    };
+    const auto is_what_was_written = [&]
+    {
+        if (look && looked_at && this->trust.count(cached == file_cache::found::same))
+            fmt::print(this->format, "fileextractor", drakvuf, nullptr,
+                keyval("Event", fmt::Rstr("not_tracked")),
+                keyval("Reason", fmt::Qstr("nothing that was written is found in this Windows' file cache: a buffer that is changed "
+                        "during a write, and back before it returns, is not seen"))
+            );
+        return same && cached == file_cache::found::same;
+    };
     if (task && task->injection_in_flight())
     {
         if (!task->room_to_defer(len, this->deferred_total))
@@ -657,10 +738,10 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
         const bool read = read_mem_chunks(info->regs->cr3, str, byteoffset, len,
                 [&](uint64_t chunk_offset, const uint8_t* data, size_t chunk_size)
         {
-            same = params_copy.at_call.same(page++, data, chunk_size) && same;
+            compare(data, chunk_size);
             task->defer(chunk_offset, data, chunk_size, this->deferred_total);
         });
-        if (!read || !same)
+        if (!is_what_was_written() || !read)
             task->changed_unseen = true;
         PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] Deferred NtWriteFile return\n"
             , info->event_uid
@@ -679,13 +760,13 @@ event_response_t win_fileextractor::writefile_ret_cb(drakvuf_t drakvuf,
     const bool read = !stored || read_mem_chunks(info->regs->cr3, str, byteoffset, len,
             [&](uint64_t chunk_offset, const uint8_t* data, size_t chunk_size)
     {
-        same = params_copy.at_call.same(page++, data, chunk_size) && same;
+        compare(data, chunk_size);
         stored = stored && save_file_chunk_rb(idx, chunk_offset, data, chunk_size);
     });
     if (task && !stored)
         mark_incomplete(info, *task, WRITE_LOST);
     // The kernel has it, or had something else, and so has the file when it is closed
-    if (task && (!read || !same))
+    if (task && (!is_what_was_written() || !read))
         task->changed_unseen = true;
 
     PRINT_DEBUG("[FILEEXTRACTOR] [%8zu] [%d:%d] On NtWriteFile return handled\n"

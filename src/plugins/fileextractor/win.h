@@ -109,6 +109,7 @@
 #include "plugins/plugins_ex.h"
 #include "helpers/exclude_matcher.h"
 #include "helpers/pending_returns.h"
+#include "file_cache.h"
 #include "private.h"
 
 #include <functional>
@@ -163,6 +164,7 @@ private:
     uint64_t extracted_total{0};    // the data in all copies, against MAX_TOTAL_BYTES
     uint64_t holes_total{0};        // what they span beyond it, against MAX_HOLE_BYTES
     uint64_t deferred_total{0};     // what the writes that wait hold, against DEFERRED_MAX_TOTAL_BYTES
+    cache_trust trust;
 
     /* Hooks */
     std::unique_ptr<libhook::SyscallHook> setinformation_hook;
@@ -293,6 +295,8 @@ private:
     void defer_write(vmi_instance_t, drakvuf_trap_info_t*, task_t&);
     void apply_deferred_writes(drakvuf_trap_info_t*, task_t&);
     void finish_deferred_close(drakvuf_trap_info_t*, task_t&);
+    file_cache open_file_cache(vmi_instance_t, drakvuf_trap_info_t*, addr_t file_obj);
+    std::optional<uint64_t> get_written_position(vmi_instance_t, drakvuf_trap_info_t*, const writefile_result_t&);
     void hook_write_return(vmi_instance_t, drakvuf_trap_info_t*, task_t&, uint64_t str, uint64_t len, std::optional<uint64_t> byteoffset);
     std::optional<uint64_t> get_write_position(vmi_instance_t, drakvuf_trap_info_t*, const task_t&, addr_t write_offset_addr);
     task_t* close_cb_get_task(drakvuf_trap_info_t*);

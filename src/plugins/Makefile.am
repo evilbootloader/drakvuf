@@ -151,6 +151,7 @@ endif
 if PLUGIN_FILEEXTRACTOR
 sources += fileextractor/fileextractor.cpp
 sources += fileextractor/fileextractor.h
+sources += fileextractor/file_cache.h
 sources += fileextractor/private.h
 sources += fileextractor/win.cpp
 sources += fileextractor/win.h

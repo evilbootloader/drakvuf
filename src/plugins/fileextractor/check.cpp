@@ -2,6 +2,7 @@
 #include "plugins/helpers/exclude_matcher.h"
 #include "plugins/helpers/pending_returns.h"
 #include "plugins/helpers/linux_compat_syscall.h"
+#include "file_cache.h"
 #include "private.h"
 #include "linux_copy.h"
 
@@ -113,6 +114,106 @@ START_TEST(test_followed_files_have_a_limit)
     while (followed.crowded())
         followed.remove(98304);
     ck_assert(!followed.full(98304));
+}
+END_TEST
+
+// A file of 5 pages in two subsections, with a page that is in no use, one in transition and one paged out
+struct cached_file
+{
+    static constexpr uint64_t AREA = 0xffff900000001000, SIZE = 0x80, FIRST = AREA + SIZE, SECOND = 0xffff900000002000, PTES = 0xffffa00000000000;
+    static constexpr file_cache::layout LAYOUT = { SIZE, 0, 8, 0x10, 0x24, 0x2c };
+
+    std::map<uint64_t, uint64_t> words;
+    std::map<uint64_t, std::string> frames;
+
+    explicit cached_file(uint32_t unit = 1)
+    {
+        words[FIRST] = AREA, words[FIRST + 8] = PTES, words[FIRST + 0x10] = SECOND, words[FIRST + 0x24] = 0, words[FIRST + 0x2c] = 3;
+        words[SECOND] = AREA, words[SECOND + 8] = PTES + 0x1000, words[SECOND + 0x10] = 0, words[SECOND + 0x24] = 3 * unit, words[SECOND + 0x2c] = 2;
+        // Valid, valid and not to be executed, in transition; not in memory, a pointer to another prototype
+        words[PTES] = 0x7863, words[PTES + 8] = 0x8a00000000008121, words[PTES + 0x10] = 0x98c0;
+        words[PTES + 0x1000] = 0x80, words[PTES + 0x1008] = 0xffff9000abcd0c00;
+        for (uint64_t frame = 7; frame <= 9; frame++)
+            frames[frame] = std::string(4096, 'a' + frame - 7);
+    }
+    file_cache open(uint64_t area = AREA)
+    {
+        return file_cache(LAYOUT, area, [this](uint64_t from, void* to, size_t size)
+        {
+            const auto it = words.find(from);
+            return it != words.end() && memcpy(to, &it->second, size);
+        }, [this](uint64_t from, void* to, size_t size)
+        {
+            const auto it = frames.find(from / 4096);
+            return it != frames.end() && memcpy(to, it->second.data() + from % 4096, size);
+        });
+    }
+    static file_cache::found look(file_cache& cache, uint64_t at, const std::string& data)
+    {
+        return cache.compare(at, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    }
+};
+
+START_TEST(test_cached_pages)
+{
+    using found = file_cache::found;
+    for (uint32_t unit = 1; unit <= 8; unit *= 8)
+    {
+        cached_file file(unit);
+        auto cache = file.open();
+        // A page of the program's buffer lies across two of the file
+        const std::string across = std::string(96, 'a') + std::string(4000, 'b');
+        ck_assert(file.look(cache, 4000, across) == found::same);
+        ck_assert(file.look(cache, 4001, across) == found::different);
+        ck_assert(file.look(cache, 0, "a") == found::same);
+        ck_assert(file.look(cache, 3 * 4096 - 1, "c") == found::same);
+        ck_assert(file.look(cache, 3 * 4096 - 1, "cd") == found::absent);
+        ck_assert(file.look(cache, 3 * 4096 - 1, "xd") == found::different);
+        ck_assert(file.look(cache, 4 * 4096, "d") == found::absent);
+        ck_assert(file.look(cache, 5 * 4096, "d") == found::absent);
+        ck_assert(file.look(cache, ~0ULL, "d") == found::absent);
+        // Of the first part again
+        ck_assert(file.look(cache, 100, std::string(4096 - 100, 'a')) == found::same);
+        // A frame that is beyond the guest's memory
+        file.frames.erase(8);
+        ck_assert(file.look(cache, 4096, "b") == found::absent);
+    }
+}
+END_TEST
+
+START_TEST(test_cache_that_is_somewhere_else)
+{
+    using found = file_cache::found;
+    cached_file file;
+    auto none = file.open(0);
+    ck_assert(file.look(none, 0, "a") == found::absent);
+    auto other = file.open(cached_file::AREA + 8);
+    ck_assert(file.look(other, 0, "a") == found::absent);
+    // The second subsection begins where the first one does not end
+    file.words[cached_file::SECOND + 0x24] = 5;
+    file.words[cached_file::PTES + 0x1000] = 0x7863;
+    auto odd = file.open();
+    ck_assert(file.look(odd, 0, "a") == found::same);
+    ck_assert(file.look(odd, 3 * 4096, "a") == found::absent);
+    // A list that a driver has closed to a ring
+    cached_file ring;
+    ring.words[cached_file::SECOND + 0x10] = cached_file::SECOND;
+    auto endless = ring.open();
+    ck_assert(ring.look(endless, ~0ULL, "a") == found::absent);
+
+    cache_trust trust;
+    for (unsigned i = 1; i < cache_trust::MAX_WRITES; i++)
+        ck_assert(!trust.count(false));
+    ck_assert(!trust.is_lost());
+    ck_assert(trust.count(false));
+    ck_assert(trust.is_lost());
+    ck_assert(!trust.count(false));
+    // One page that was found is enough
+    trust = {};
+    ck_assert(!trust.count(true));
+    for (unsigned i = 0; i < 2 * cache_trust::MAX_WRITES; i++)
+        ck_assert(!trust.count(false));
+    ck_assert(!trust.is_lost());
 }
 END_TEST
 
@@ -401,6 +502,8 @@ static Suite* fileextractor_suite(void)
     tcase_add_test(tc_core, test_calls_of_an_ended_process_go);
     tcase_add_test(tc_core, test_changed_buffer_is_seen);
     tcase_add_test(tc_core, test_long_name_is_not_excluded);
+    tcase_add_test(tc_core, test_cached_pages);
+    tcase_add_test(tc_core, test_cache_that_is_somewhere_else);
     tcase_add_test(tc_core, test_linux_holes_do_not_use_up_the_copies);
     tcase_add_test(tc_core, test_linux_numbers_of_the_64_bit_entry);
     tcase_add_test(tc_core, test_linux_32_bit_arguments_of_two_halves);
