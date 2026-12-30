@@ -114,6 +114,7 @@
 #include <libusermode/userhook.hpp>
 #include "plugins/plugins_ex.h"
 #include "private.h"
+#include "tcp_owner.h"
 
 struct socketmon_config
 {
@@ -136,6 +137,7 @@ public:
     output_format_t format;
     win_build_info_t build;
     wanted_hooks_t wanted_hooks;
+    tcp_owner owner;
 
     drakvuf_trap_t tcpip_trap[2] =
     {

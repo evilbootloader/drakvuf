@@ -492,6 +492,18 @@ if check.found()
             test('procdump2_check', procdump2_check)
         endif
 
+        if get_option('plugin-socketmon')
+            # tcp_owner.h is header-only, so nothing to link against.
+            socketmon_check = executable('socketmon_check',
+                sources : 'socketmon/check.cpp',
+                include_directories : incdir,
+                dependencies : [deps, check],
+                link_with : libdrakvuf,
+                install : false
+            )
+            test('socketmon_check', socketmon_check)
+        endif
+
         if get_option('plugin-regmon')
             # value_text.h and kernel_copy.h are header-only, so nothing to link against.
             regmon_check = executable('regmon_check',

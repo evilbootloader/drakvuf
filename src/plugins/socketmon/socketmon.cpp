@@ -379,14 +379,25 @@ static void print_udp_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, socketm
     );
 }
 
-static void print_tcpe(drakvuf_t drakvuf, drakvuf_trap_info_t* info, socketmon* s, proc_data_t const& owner_proc_data,
+// `owner`: null where it is not known
+static void print_tcpe(drakvuf_t drakvuf, drakvuf_trap_info_t* info, socketmon* s, proc_data_t const* owner,
     int addressfamily, char const* lip, int localport, char const* rip, int remoteport)
 {
+    std::optional<fmt::Estr<const char*>> name;
+    std::optional<fmt::Nval<int64_t>> user;
+    std::optional<fmt::Nval<vmi_pid_t>> pid, ppid;
+    if (owner)
+    {
+        name = fmt::Estr(owner->name);
+        user = fmt::Nval(owner->userid);
+        pid = fmt::Nval(owner->pid);
+        ppid = fmt::Nval(owner->ppid);
+    }
     fmt::print(s->format, "socketmon", drakvuf, info,
-        keyval("Owner", fmt::Estr(owner_proc_data.name)),
-        keyval("OwnerId", fmt::Nval(owner_proc_data.userid)),
-        keyval("OwnerPID", fmt::Nval(owner_proc_data.pid)),
-        keyval("OwnerPPID", fmt::Nval(owner_proc_data.ppid)),
+        keyval("Owner", name),
+        keyval("OwnerId", user),
+        keyval("OwnerPID", pid),
+        keyval("OwnerPPID", ppid),
         keyval("Protocol", fmt::Rstr(tcp_addressfamily_string(addressfamily))),
         keyval("LocalIp", fmt::Rstr(lip ?: "")),
         keyval("LocalPort", fmt::Nval(localport)),
@@ -444,9 +455,9 @@ static event_response_t tcpe_old_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info
         goto done;
 
     if (family == AF_INET)
-        print_tcpe(drakvuf, info, s, owner_proc_data, family, "127.0.0.1", tcpe.localport, rip, tcpe.remoteport);
+        print_tcpe(drakvuf, info, s, &owner_proc_data, family, "127.0.0.1", tcpe.localport, rip, tcpe.remoteport);
     else
-        print_tcpe(drakvuf, info, s, owner_proc_data, family, "::1", tcpe.localport, rip, tcpe.remoteport);
+        print_tcpe(drakvuf, info, s, &owner_proc_data, family, "::1", tcpe.localport, rip, tcpe.remoteport);
 
 done:
     g_free(const_cast<char*>(owner_proc_data.name));
@@ -518,6 +529,24 @@ static char* tcp_get_addr(vmi_instance_t vmi, addr_t rcx, uint16_t buildnumber, 
     return read_ip_string(vmi, ctx, ptr + offsets[REMOTE_ADDR_OFF1], &family);
 }
 
+static addr_t tcp_get_owner(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_instance_t vmi, socketmon* s, addr_t block)
+{
+    tcp_owner::block values{};
+    // Its end may be on a page that is not there
+    if (VMI_SUCCESS != vmi_read_va(vmi, block + tcp_owner::FIRST, 4, sizeof(values), values.data(), nullptr))
+        for (size_t i = 0; i < values.size(); i++)
+            if (VMI_SUCCESS != vmi_read_64_va(vmi, block + tcp_owner::FIRST + i * sizeof(values[i]), 4, &values[i]))
+                values[i] = 0;
+
+    return s->owner.find(values, info->attached_proc_data.base_addr, [&](addr_t address)
+    {
+        vmi_pid_t pid = 0;
+        // Aligned, and the kernel's: most of the block is counters and flags
+        return !(address & 15) && address >> 47 == 0x1ffff && drakvuf_is_process(drakvuf, info->regs->cr3, address) &&
+            drakvuf_get_process_pid(drakvuf, address, &pid) && pid > 0;
+    });
+}
+
 static event_response_t tcp_tcb_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     socketmon* s = (socketmon*)info->trap->data;
@@ -529,7 +558,18 @@ static event_response_t tcp_tcb_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     auto remote         = tcp_get_addr  (vmi, arg, s->build.buildnumber, family);
     auto local          = family == AF_INET ? "127.0.0.1" : "::1";
 
-    print_tcpe(drakvuf, info, s, info->attached_proc_data, family, local, lport, remote, rport);
+    // Not the process that runs now: of many connects at once Windows makes some later, in a thread of its own
+    proc_data_t owner{};
+    const addr_t process = tcp_get_owner(drakvuf, info, vmi, s, arg);
+    const bool known = process && drakvuf_get_process_data(drakvuf, process, &owner);
+    print_tcpe(drakvuf, info, s, known ? &owner : nullptr, family, local, lport, remote, rport);
+    if (known)
+        g_free(const_cast<char*>(owner.name));
+    if (s->owner.given_up())
+        fmt::print(s->format, "socketmon", drakvuf, nullptr,
+            keyval("Event", fmt::Rstr("not_tracked")),
+            keyval("Reason", fmt::Qstr("whose a TCP connection is was not found in this Windows' connections: their records name nobody"))
+        );
 
     g_free(remote);
     return VMI_EVENT_RESPONSE_NONE;

@@ -198,6 +198,7 @@ if PLUGIN_SOCKETMON
 sources += socketmon/socketmon.cpp
 sources += socketmon/socketmon.h
 sources += socketmon/private.h
+sources += socketmon/tcp_owner.h
 endif
 
 if PLUGIN_REGMON
@@ -549,6 +550,11 @@ endif
 
 if PLUGIN_UNIXSOCKETMON
 # What it tests is header-only, so nothing to link against.
+check_PROGRAMS += socketmon/check
+socketmon_check_SOURCES = socketmon/check.cpp
+socketmon_check_CFLAGS = $(CHECK_CFLAGS)
+socketmon_check_LDADD = $(CHECK_LIBS)
+
 check_PROGRAMS += unixsocketmon/check
 unixsocketmon_check_SOURCES = unixsocketmon/check.cpp
 unixsocketmon_check_CFLAGS = $(CHECK_CFLAGS)
