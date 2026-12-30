@@ -552,6 +552,7 @@ event_response_t regmon::log_reg_value_change( drakvuf_t drakvuf, drakvuf_trap_i
     const size_t bytes = value.data ? value.data->size() + value.after_nul.size() : 0;
     auto write = std::make_shared<value_write_t>();
     write->data = data;
+    write->name = value.name;
     const bool followed_now = follow(info, !whole, bytes, [=](drakvuf_trap_info_t* now) mutable
     {
         registry_value_t then = std::move(write->taken);
@@ -745,7 +746,40 @@ event_response_t regmon::delete_value_key_cb( drakvuf_t drakvuf, drakvuf_trap_in
     */
     uint64_t key_handle = drakvuf_get_function_argument(drakvuf, info, 1);
     addr_t value_name_addr = drakvuf_get_function_argument(drakvuf, info, 2);
+    if (!this->drop_value_hook)
+        say_once(this->said_no_drop_hook, "CmDeleteValueKey is not in this Windows' profile: a deleted value's name that is changed during the call, "
+            "and back before it returns, is not seen");
     return log_reg_value_change( drakvuf, info, key_handle, value_name_addr, {} );
+}
+
+event_response_t regmon::drop_value_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
+{
+    /*
+    NTSTATUS CmDeleteValueKey(
+      PVOID           Key,
+      PUNICODE_STRING ValueName,
+      ...
+    );
+
+    As CmSetValueKey, but nothing else that it is given says whether the second argument is the name:
+    it is once it has been the name of a call. The guest's own programs delete some ten to eighty values
+    in a trace.
+    */
+    auto call = find_value_write(info);
+    if (!call || call->write->data)
+        return VMI_EVENT_RESPONSE_NONE;
+
+    take_kernel_copy(info, *call, drakvuf_get_function_argument(drakvuf, info, 2), {});
+    auto& taken = call->write->taken.name;
+    if (taken && call->write->name && is_same_value_name(*call->write->name, *taken))
+        this->drop_name_known = true;
+    if (taken && !this->drop_name_known)
+    {
+        taken.reset();
+        say_once(this->said_no_drop_copy, "CmDeleteValueKey has not had the name of a call yet: until then a deleted value's name that is changed "
+            "during the call, and back before it returns, is not seen");
+    }
+    return VMI_EVENT_RESPONSE_NONE;
 }
 
 event_response_t regmon::create_key_cb( drakvuf_t drakvuf, drakvuf_trap_info_t* info )
@@ -1012,4 +1046,5 @@ regmon::regmon(drakvuf_t drakvuf, output_format_t output)
     restore_key_hook = createSyscallHook("NtRestoreKey", &regmon::restore_key_cb);
     // Internal, so it need not be there
     store_value_hook = createSyscallHook("CmSetValueKey", &regmon::store_value_cb);
+    drop_value_hook = createSyscallHook("CmDeleteValueKey", &regmon::drop_value_cb);
 }

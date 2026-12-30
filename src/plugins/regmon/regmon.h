@@ -145,6 +145,7 @@ struct value_write_t
 {
     std::optional<data_argument_t> data;    // none when it is deleted
     registry_value_t taken;                 // what the kernel has in memory of its own, where that was seen
+    std::optional<std::string> name;        // at the entry of the call
 };
 
 class regmon: public pluginex
@@ -172,6 +173,7 @@ public:
     std::unique_ptr<libhook::SyscallHook> replace_key_hook;
     std::unique_ptr<libhook::SyscallHook> restore_key_hook;
     std::unique_ptr<libhook::SyscallHook> store_value_hook;
+    std::unique_ptr<libhook::SyscallHook> drop_value_hook;
 
     /* Callbacks */
     event_response_t delete_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -192,6 +194,7 @@ public:
     event_response_t replace_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t restore_key_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t store_value_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t drop_value_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* Calls that are followed to their return */
     // An ordinary trace has 1100 to 1700, and a thread one at a time. More at once are calls that do not return.
@@ -215,6 +218,9 @@ public:
     void say_once(bool& said, const char* what);
     bool said_no_hook = false;
     bool said_no_copy = false;
+    bool said_no_drop_hook = false;
+    bool said_no_drop_copy = false;
+    bool drop_name_known = false;           // where CmDeleteValueKey has the name
     void forget(const std::pair<uint64_t, addr_t>& id);
     event_response_t return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     virtual bool stop_impl() override;
