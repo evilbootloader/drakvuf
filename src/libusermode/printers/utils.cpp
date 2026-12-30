@@ -341,6 +341,78 @@ ndr_text ndr_strings(const uint8_t* buf, size_t len, size_t max_strings)
     return out;
 }
 
+static uint32_t le32(const uint8_t* buf)
+{
+    uint32_t value;
+    memcpy(&value, buf, sizeof(value));
+    return value;
+}
+
+ndr_text ndr_bstrs(const uint8_t* buf, size_t len, size_t max_strings)
+{
+    ndr_text out;
+    for (size_t at = 0; at < len && len - at >= 12; at += 4)
+    {
+        const uint32_t units = le32(buf + at);
+        if (!units || units > len / 2)
+            continue;
+        size_t text = 0;
+        if (le32(buf + at + 4) == 2 * units && le32(buf + at + 8) == units)
+            text = at + 12;
+        else if (at % 8 == 0 && len - at >= 16 && !le32(buf + at + 4) && le32(buf + at + 8) == 2 * units && le32(buf + at + 12) == units)
+            text = at + 16;
+        if (!text || units > (len - text) / 2)
+            continue;
+        if (out.strings.size() == max_strings)
+        {
+            out.cut = true;
+            break;
+        }
+        out.strings.push_back(utf16le_to_utf8(buf + text, units));
+        out.after = text + 2 * size_t(units);
+        at = ((out.after + 3) & ~size_t(3)) - 4;
+    }
+    return out;
+}
+
+std::optional<wmi_request> wmi_method(const std::string& interface, uint32_t method)
+{
+    if (interface == "IWbemLevel1Login")
+        return method == 6 ? std::make_optional(wmi_request{ 1, 2, false }) : std::nullopt;     // NTLMLogin(namespace, locale)
+    switch (method)
+    {
+        case 3:             // OpenNamespace
+        case 6: case 7:     // GetObject, and here and below the same with a sink for the answer: ...Async
+        case 10: case 11:   // DeleteClass
+        case 16: case 17:   // DeleteInstance
+        case 18: case 19:   // CreateInstanceEnum
+            return wmi_request{ 0, 1, false };
+        case 8: case 9:     // PutClass
+        case 14: case 15:   // PutInstance
+            return wmi_request{ 0, 0, true };
+        case 20: case 21:   // ExecQuery(language, query)
+        case 22: case 23:   // ExecNotificationQuery
+            return wmi_request{ 2, 2, false };
+        case 24: case 25:   // ExecMethod(object, method, ..., the method's parameters)
+            return wmi_request{ 2, 2, true };
+        default:
+            return {};
+    }
+}
+
+byte_range wmi_object(const uint8_t* buf, size_t len)
+{
+    constexpr uint32_t SIGNATURE = 0x12345678;
+    constexpr size_t HEAD = 8;
+    for (size_t at = 0; at < len && len - at > HEAD; at += 4)
+    {
+        const size_t size = le32(buf + at + 4);
+        if (le32(buf + at) == SIGNATURE && size)
+            return { at, std::min(size + HEAD, len - at), size + HEAD > len - at };
+    }
+    return {};
+}
+
 bool bits_strings_fit(const std::string& interface, uint32_t method, size_t found)
 {
     if (interface == "IBackgroundCopyManager")
@@ -367,20 +439,45 @@ bool bits_strings_fit(const std::string& interface, uint32_t method, size_t foun
     }
 }
 
+namespace
+{
+struct guid
+{
+    uint32_t data1;
+    uint16_t data2, data3;
+    uint8_t data4[8];
+};
+static_assert(sizeof(guid) == 16, "as in guest memory");
+
+struct named_guid
+{
+    guid id;
+    const char* name;
+};
+}
+
+template <size_t N>
+static const char* find_guid(const named_guid (&known)[N], const uint8_t* iid)
+{
+    for (const auto& entry : known)
+        if (!memcmp(&entry.id, iid, sizeof(guid)))
+            return entry.name;
+    return nullptr;
+}
+
+const char* wmi_interface(const uint8_t* iid)
+{
+    static const named_guid known[] =
+    {
+        { { 0x9556dc99, 0x828c, 0x11cf, { 0xa3, 0x7e, 0x00, 0xaa, 0x00, 0x32, 0x40, 0xc7 } }, "IWbemServices" },
+        { { 0xf309ad18, 0xd86a, 0x11d0, { 0xa0, 0x75, 0x00, 0xc0, 0x4f, 0xb6, 0x88, 0x20 } }, "IWbemLevel1Login" },
+    };
+    return find_guid(known, iid);
+}
+
 const char* bits_interface(const uint8_t* iid)
 {
-    struct guid
-    {
-        uint32_t data1;
-        uint16_t data2, data3;
-        uint8_t data4[8];
-    };
-    static_assert(sizeof(guid) == 16, "as in guest memory");
-    static const struct
-    {
-        guid id;
-        const char* name;
-    } known[] =
+    static const named_guid known[] =
     {
         { { 0x37668d37, 0x507e, 0x4160, { 0x93, 0x16, 0x26, 0x30, 0x6d, 0x15, 0x0b, 0x12 } }, "IBackgroundCopyJob" },
         { { 0x54b50739, 0x686f, 0x45eb, { 0x9d, 0xff, 0xd6, 0xa9, 0xa0, 0xfa, 0xa9, 0xaf } }, "IBackgroundCopyJob2" },
@@ -389,10 +486,7 @@ const char* bits_interface(const uint8_t* iid)
         { { 0xe847030c, 0xbbba, 0x4657, { 0xaf, 0x6d, 0x48, 0x4a, 0xa4, 0x2b, 0xf1, 0xfe } }, "IBackgroundCopyJob5" },
         { { 0x5ce34c0d, 0x0dc9, 0x4c1f, { 0x89, 0x7c, 0xda, 0xa1, 0xb7, 0x8c, 0xee, 0x7c } }, "IBackgroundCopyManager" },
     };
-    for (const auto& entry : known)
-        if (!memcmp(&entry.id, iid, sizeof(guid)))
-            return entry.name;
-    return nullptr;
+    return find_guid(known, iid);
 }
 
 std::optional<std::string> format_sockaddr(const uint8_t* buf, size_t len, bool linux)

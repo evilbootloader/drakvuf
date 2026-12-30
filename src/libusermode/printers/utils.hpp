@@ -188,4 +188,44 @@ const char* bits_interface(const uint8_t* iid);
  */
 bool bits_strings_fit(const std::string& interface, uint32_t method, size_t found);
 
+/*
+ * The BSTR parameters of a marshalled COM request, in their order, as UTF-8.
+ * Each is a FLAGGED_WORD_BLOB: how many characters there are, how many bytes,
+ * how many characters again, and then those, without a NUL; the first count is
+ * 64-bit where the two sides speak NDR64. Found by that shape, like
+ * ndr_strings. An empty one and a NULL are not among them.
+ */
+ndr_text ndr_bstrs(const uint8_t* buf, size_t len, size_t max_strings);
+
+/*
+ * The name of an interface programs talk to WMI through (MS-WMI), by the 16
+ * bytes of its IID; NULL for any other.
+ */
+const char* wmi_interface(const uint8_t* iid);
+
+/*
+ * What a method of that interface has in its request: the fewest and the most
+ * strings (an optional one is NULL in some), and whether an object is one of its
+ * parameters. Nothing for a method that says nothing about what is asked for.
+ */
+struct wmi_request
+{
+    size_t least, most;
+    bool object;
+};
+std::optional<wmi_request> wmi_method(const std::string& interface, uint32_t method);
+
+/*
+ * Where in a request the bytes of an IWbemClassObject are (MS-WMIO's
+ * EncodingUnit: a signature, the object's length, the object): the values an
+ * ExecMethod gives the method, the instance a PutInstance makes. An offset and
+ * a size, 0 where there is none; `size` is what is there of it.
+ */
+struct byte_range
+{
+    size_t offset = 0, size = 0;
+    bool cut = false;
+};
+byte_range wmi_object(const uint8_t* buf, size_t len);
+
 #endif

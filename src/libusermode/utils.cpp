@@ -275,9 +275,11 @@ std::unique_ptr<ArgumentPrinter> make_arg_printer(
     {
         return std::make_unique<ProcessEntryPrinter>(name, type == "pprocessentry32w", config);
     }
+    // Named for the first service it knew. An engine that does not know the
+    // name reports every call: a list and an engine of different ages still go together.
     else if (type == "bits_rpc_message")
     {
-        return std::make_unique<BitsMessagePrinter>(name, config);
+        return std::make_unique<RpcMessagePrinter>(name, config);
     }
     // buffer[Len] / obuffer[Len]: Len is resolved to an index by parse_arguments
     else if ((type.rfind("buffer[", 0) == 0 || type.rfind("obuffer[", 0) == 0) && type.back() == ']')

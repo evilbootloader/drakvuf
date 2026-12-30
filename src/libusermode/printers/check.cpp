@@ -258,6 +258,29 @@ struct request
     {
         return ndr_strings(bytes.data(), bytes.size(), max);
     }
+    // A BSTR: the engine's mark of a pointer, then the FLAGGED_WORD_BLOB
+    request& bstr(const std::u16string& s)
+    {
+        number(0x72657355, width).number(s.size(), width).number(2 * s.size(), 4).number(s.size(), 4);
+        for (char16_t c : s)
+            number(c, 2);
+        return *this;
+    }
+    ndr_text bstrs(size_t max = 100) const
+    {
+        return ndr_bstrs(bytes.data(), bytes.size(), max);
+    }
+    // An IWbemClassObject by value: the OBJREF's length twice, its head, then MS-WMIO's
+    request& object(const std::vector<uint8_t>& block, uint32_t said)
+    {
+        number(0x20000, width).number(48 + 8 + block.size(), width).number(48 + 8 + block.size(), 4);
+        number(0x574f454d, 4).number(4, 4);
+        for (int i = 0; i < 40; ++i)
+            bytes.push_back(0x5a);
+        number(0x12345678, 4).number(said, 4);
+        bytes.insert(bytes.end(), block.begin(), block.end());
+        return *this;
+    }
 };
 
 using strings = std::vector<std::string>;
@@ -331,6 +354,67 @@ START_TEST(test_ndr_strings_none)
     ck_assert(message(4).number(2, 4).number(1, 4).number(2, 4).number('a', 2).number(0, 2).read().strings.empty());
     ck_assert(message(4).number(2, 4).number(0, 4).number(2, 4).number('a', 2).number('b', 2).read().strings.empty());
     ck_assert(message(4).number(3, 4).number(0, 4).number(3, 4).number('a', 2).number(0, 2).number(0, 2).read().strings.empty());
+}
+END_TEST
+
+START_TEST(test_ndr_bstrs)
+{
+    for (size_t width : { 4, 8 })
+    {
+        // IWbemServices::ExecQuery(L"WQL", L"SELECT ...", flags, no context)
+        auto query = message(width).orpcthis().bstr(u"WQL").bstr(u"SELECT * FROM Win32_BIOS").number(0x30, 4).number(0, width);
+        ck_assert(query.bstrs().strings == (strings{ "WQL", "SELECT * FROM Win32_BIOS" }) && !query.bstrs().cut);
+        ck_assert(query.bstrs(1).cut && query.bstrs(1).strings.size() == 1);
+        // No [string] is among them, nor the other way round
+        ck_assert(query.read().strings.empty() && message(width).orpcthis().string(u"C:\\x").bstrs().strings.empty());
+        // Where the last one ends: what comes after it is looked at from there
+        ck_assert(message(width).bstr(u"ab").bstrs().after == message(width).bstr(u"ab").bytes.size());
+
+        // Every length short of the string, as where a page of the message is not there
+        const auto whole = message(width).bstr(u"Win32_Process");
+        for (size_t size = 0; size < whole.bytes.size(); ++size)
+            ck_assert(ndr_bstrs(whole.bytes.data(), size, 100).strings.empty());
+
+        // An empty one, a count past the end, counts that do not agree
+        ck_assert(message(width).bstr(u"").bstrs().strings.empty());
+        ck_assert(message(width).number(0x40000000, width).number(0x80000000, 4).number(0x40000000, 4).number('a', 2).bstrs().strings.empty());
+        ck_assert(message(width).number(1, width).number(3, 4).number(1, 4).number('a', 2).number('b', 2).bstrs().strings.empty());
+    }
+}
+END_TEST
+
+START_TEST(test_wmi_object)
+{
+    const std::vector<uint8_t> block(100, 0x11);
+    const auto call = message(4).orpcthis().bstr(u"Win32_Process").bstr(u"Create").object(block, block.size());
+    const auto found = wmi_object(call.bytes.data(), call.bytes.size());
+    ck_assert(found.size == 108 && !found.cut && found.offset + found.size == call.bytes.size());
+    // Longer than what is there of it: what is there
+    const auto part = wmi_object(call.bytes.data(), call.bytes.size() - 40);
+    ck_assert(part.size == 68 && part.cut);
+    const auto huge = message(4).object(block, 0xffffffff);
+    ck_assert(wmi_object(huge.bytes.data(), huge.bytes.size()).cut);
+    // None: no signature, one without a length behind it, one at the very end
+    ck_assert(!wmi_object(block.data(), block.size()).size && !wmi_object(block.data(), 0).size);
+    const auto end = message(4).number(0x12345678, 4).number(9, 4);
+    ck_assert(!wmi_object(end.bytes.data(), end.bytes.size()).size && !wmi_object(end.bytes.data(), 4).size);
+}
+END_TEST
+
+START_TEST(test_wmi_interface)
+{
+    // {9556dc99-828c-11cf-a37e-00aa003240c7} and {f309ad18-d86a-11d0-a075-00c04fb68820} as they are in memory
+    uint8_t services[] = { 0x99, 0xdc, 0x56, 0x95, 0x8c, 0x82, 0xcf, 0x11, 0xa3, 0x7e, 0x00, 0xaa, 0x00, 0x32, 0x40, 0xc7 };
+    const uint8_t login[] = { 0x18, 0xad, 0x09, 0xf3, 0x6a, 0xd8, 0xd0, 0x11, 0xa0, 0x75, 0x00, 0xc0, 0x4f, 0xb6, 0x88, 0x20 };
+    ck_assert(wmi_interface(services) == std::string("IWbemServices") && wmi_interface(login) == std::string("IWbemLevel1Login"));
+    services[0] ^= 1;
+    ck_assert(!wmi_interface(services) && !bits_interface(login));
+
+    const std::string s = "IWbemServices";
+    ck_assert(wmi_method(s, 20)->least == 2 && !wmi_method(s, 20)->object && wmi_method(s, 24)->object && wmi_method(s, 14)->object);
+    ck_assert(wmi_method(s, 6)->least == 0 && wmi_method(s, 6)->most == 1);
+    // QueryObjectSink says nothing, and a number no method has
+    ck_assert(!wmi_method(s, 5) && !wmi_method(s, 26) && wmi_method("IWbemLevel1Login", 6) && !wmi_method("IWbemLevel1Login", 24));
 }
 END_TEST
 
@@ -425,6 +509,9 @@ Suite* escape_str_suite(void)
     tcase_add_test(tc_core, test_process_entry);
     tcase_add_test(tc_core, test_ndr_strings);
     tcase_add_test(tc_core, test_ndr_strings_none);
+    tcase_add_test(tc_core, test_ndr_bstrs);
+    tcase_add_test(tc_core, test_wmi_object);
+    tcase_add_test(tc_core, test_wmi_interface);
     tcase_add_test(tc_core, test_bits_interface);
     tcase_add_test(tc_core, test_bits_strings_fit);
 

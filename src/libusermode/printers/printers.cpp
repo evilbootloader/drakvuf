@@ -932,7 +932,7 @@ std::string ContextPrinter::print(drakvuf_t drakvuf, drakvuf_trap_info* info, ui
     return quoted(name, config, argument, joined(fields, ";"));
 }
 
-std::optional<std::vector<std::string>> BitsMessagePrinter::select(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
+std::optional<std::vector<std::string>> RpcMessagePrinter::select(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const
 {
     if (!argument)
         return std::nullopt;
@@ -947,8 +947,9 @@ std::optional<std::vector<std::string>> BitsMessagePrinter::select(drakvuf_t dra
     if (!read.ptr(argument + (read.is32 ? 0x18 : 0x28), iface) || !iface ||
         read.bytes(iface + 4, iid, sizeof(iid)) != sizeof(iid))
         return std::nullopt;
-    const char* interface_name = bits_interface(iid);
-    if (!interface_name)
+    const char* job = bits_interface(iid);
+    const char* wmi_name = job ? nullptr : wmi_interface(iid);
+    if (!job && !wmi_name)
         return std::nullopt;
 
     uint32_t numbers[2] = {};   // BufferLength, ProcNum
@@ -956,12 +957,54 @@ std::optional<std::vector<std::string>> BitsMessagePrinter::select(drakvuf_t dra
         return std::nullopt;
     const uint32_t length = numbers[0];
     const uint32_t method = numbers[1] & 0x7fff;    // without RPC_FLAGS_VALID_BIT
+    if (wmi_name && !wmi_method(wmi_name, method))
+        return std::nullopt;
 
     addr_t buffer = 0;
     std::vector<uint8_t> message(std::min<size_t>(length, MAX_MESSAGE));
     size_t got = 0;
-    if (!message.empty() && reported < MAX_ALL && read.ptr(argument + (read.is32 ? 0x8 : 0x10), buffer) && buffer)
+    if (!message.empty() && (job ? reported : wmi_reported) < MAX_ALL && read.ptr(argument + (read.is32 ? 0x8 : 0x10), buffer) && buffer)
         got = read.bytes(buffer, message.data(), message.size());
+    message.resize(got);
+    return job ? bits(job, method, buffer, message, length) : wmi(wmi_name, method, buffer, message, length);
+}
+
+std::optional<std::vector<std::string>> RpcMessagePrinter::wmi(const char* interface_name, uint32_t method, addr_t buffer,
+    const std::vector<uint8_t>& message, size_t length) const
+{
+    const auto request = wmi_method(interface_name, method);
+    const size_t got = message.size();
+    // NTLMLogin's are [string] parameters, IWbemServices' are BSTRs
+    const auto text = method == 6 && !strcmp(interface_name, "IWbemLevel1Login") ? ndr_strings(message.data(), got, MAX_STRINGS)
+        : ndr_bstrs(message.data(), got, MAX_STRINGS);
+    // After the strings: one of them can hold any bytes
+    const size_t after = std::min((text.after + 3) & ~size_t(3), got);
+    auto object = request->object ? wmi_object(message.data() + after, got - after) : byte_range{};
+    const size_t count = text.strings.size();
+    if (!count && !object.size && got == length && !request->least)
+        return std::nullopt;    // GetObject of nothing, which is an empty class
+    wmi_reported += got;
+
+    std::vector<std::string> fields{ std::string("Interface=") + interface_name, "ProcNum=" + std::to_string(method) };
+    for (const auto& s : text.strings)
+        fields.push_back(quoted("String", config, buffer, s));
+    if (object.size)
+    {
+        object.cut = object.cut || object.size > MAX_OBJECT;
+        fields.push_back(BufferPrinter::print_bytes("Object", config, buffer + after + object.offset,
+                message.data() + after + object.offset, std::min(object.size, MAX_OBJECT)));
+    }
+    if (got < length)
+        fields.push_back("Unread=" + std::to_string(length - got));
+    else if (object.cut || text.cut || count < request->least || count > request->most)
+        fields.push_back("Unread=" + std::to_string(length));   // which of it is what is not known
+    return fields;
+}
+
+std::optional<std::vector<std::string>> RpcMessagePrinter::bits(const char* interface_name, uint32_t method, addr_t buffer,
+    const std::vector<uint8_t>& message, size_t length) const
+{
+    const size_t got = message.size();
     const auto text = ndr_strings(message.data(), got, MAX_STRINGS);
     const bool fits = bits_strings_fit(interface_name, method, text.strings.size());
     if (text.strings.empty() && got == length && fits)

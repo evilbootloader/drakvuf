@@ -174,7 +174,7 @@ public:
         return print(drakvuf, info, argument);
     }
     // For a function programs call too often to report every call of
-    // (BitsMessagePrinter): whether this argument decides that, and then,
+    // (RpcMessagePrinter): whether this argument decides that, and then,
     // asked before anything else is done for the call, what the record gets
     // beside the argument itself -- nothing: no record.
     virtual bool selects() const
@@ -563,20 +563,27 @@ public:
  * that give a BITS job or the BITS manager a string: a URL and the local
  * file it is for, a job's name, the command to run when it is done. The
  * transfer is made by the service, and no other record in the caller names
- * them. The record's further arguments: Interface, ProcNum, a String each,
- * Type (CreateJob's), and Unread, how many bytes of the message are missing.
+ * them. And those that ask WMI for something: a namespace, a query, a class or
+ * an instance, a method and what it is given, which WMI's processes then do.
+ * The record's further arguments: Interface, ProcNum, a String each, Type
+ * (CreateJob's), Object (the bytes of a WMI object, which the report decodes:
+ * wmi_calls.py), and Unread, how many bytes of the message are missing.
  *
  * The caller writes the message and can send as many as it likes, so what is
  * read of all of them has an end: after it a call has Unread alone.
  */
-class BitsMessagePrinter : public ArgumentPrinter
+class RpcMessagePrinter : public ArgumentPrinter
 {
 public:
     // Of one message: two hundred files, BITS' own limit for a job, with
     // names of 80 characters
     static constexpr size_t MAX_MESSAGE = 64 * 1024;
     static constexpr size_t MAX_STRINGS = 1024;
-    // Of all messages of one hook line that had text, in one run
+    // Of a WMI object: the parameters of Win32_Process.Create come to about
+    // 3 KiB, the class's own description of them included
+    static constexpr size_t MAX_OBJECT = 16 * 1024;
+    // Of all messages of one hook line that had text, in one run, BITS' and
+    // WMI's each: Windows' own programs ask WMI too
     static constexpr size_t MAX_ALL = 16 * 1024 * 1024;
 
     using ArgumentPrinter::ArgumentPrinter;
@@ -588,8 +595,13 @@ public:
     std::optional<std::vector<std::string>> select(drakvuf_t drakvuf, drakvuf_trap_info* info, uint64_t argument) const;
 
 private:
+    std::optional<std::vector<std::string>> bits(const char* interface, uint32_t method, addr_t buffer,
+        const std::vector<uint8_t>& message, size_t length) const;
+    std::optional<std::vector<std::string>> wmi(const char* interface, uint32_t method, addr_t buffer,
+        const std::vector<uint8_t>& message, size_t length) const;
+
     // The callbacks of several vCPUs run at once (--parallel-events)
-    mutable std::atomic<size_t> reported{ 0 };
+    mutable std::atomic<size_t> reported{ 0 }, wmi_reported{ 0 };
 };
 
 /*
