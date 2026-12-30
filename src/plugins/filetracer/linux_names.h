@@ -134,6 +134,7 @@ struct kernel_name_function
 static constexpr kernel_name_function kernel_name_functions[] =
 {
     { "do_filp_open", { 2, 0 } },       // every open, and what is executed
+    { "do_renameat2", { 2, 4 } },       // rename, renameat, renameat2
 };
 
 #endif
