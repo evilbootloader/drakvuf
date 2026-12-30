@@ -289,6 +289,7 @@ endif
 if PLUGIN_APIMON
 sources += apimon/apimon.cpp
 sources += apimon/apimon.h
+sources += apimon/last_error.h
 sources += apimon/unwind.h
 sources += apimon/crypto.cpp
 sources += apimon/crypto.h

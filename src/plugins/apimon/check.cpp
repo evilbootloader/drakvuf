@@ -103,6 +103,7 @@
  ***************************************************************************/
 #include "unwind.h"
 #include "crypto.h"
+#include "last_error.h"
 
 #include <cstdlib>
 #include <map>
@@ -402,6 +403,58 @@ START_TEST(test_generated_key)
 }
 END_TEST
 
+// A TEB of a process with ptr_t's pointers at `teb`, its own address in it as `self`
+template <typename ptr_t>
+static memory teb_memory(uint64_t teb, ptr_t self, uint32_t error)
+{
+    memory m;
+    const uint8_t blank[0x80] = {};
+    m.put(teb, blank, sizeof(blank));
+    m.put(teb + 6 * sizeof(ptr_t), &self, sizeof(self));
+    m.put(teb + (sizeof(ptr_t) == 4 ? 0x34 : 0x68), &error, sizeof(error));
+    return m;
+}
+
+START_TEST(test_last_error)
+{
+    const uint32_t WSAEWOULDBLOCK = 10035;
+    const uint64_t teb = 0xc9f7e1b000;
+    const auto wide = teb_memory<uint64_t>(teb, teb, WSAEWOULDBLOCK);
+    ck_assert(read_last_error(wide.reader_fn(), teb, false) == WSAEWOULDBLOCK);
+    const auto narrow = teb_memory<uint32_t>(0x7ed000, 0x7ed000, WSAEWOULDBLOCK);
+    ck_assert(read_last_error(narrow.reader_fn(), 0x7ed000, true) == WSAEWOULDBLOCK);
+    ck_assert(read_last_error(teb_memory<uint64_t>(teb, teb, 0).reader_fn(), teb, false) == 0U);
+
+    // No TEB: the base is 0, or elsewhere, or its page is not there
+    ck_assert(!read_last_error(wide.reader_fn(), 0, false));
+    ck_assert(!read_last_error(teb_memory<uint64_t>(teb, teb + 0x2000, WSAEWOULDBLOCK).reader_fn(), teb, false));
+    ck_assert(!read_last_error(memory{}.reader_fn(), teb, false));
+}
+END_TEST
+
+START_TEST(test_returns_no_reason)
+{
+    ck_assert(returns_no_reason("connect", 0xffffffff) && returns_no_reason("CreateFileW", ~0ULL));
+    ck_assert(returns_no_reason("StartServiceW", 0) && returns_no_reason("StartServiceW", 0x7ff600000000));
+    ck_assert(!returns_no_reason("StartServiceW", 1) && !returns_no_reason("socket", 0x184));
+    // 0 is success, and a failure is its own reason
+    ck_assert(!returns_no_reason("NtClose", 0) && !returns_no_reason("LdrLoadDll", 0) && !returns_no_reason("RegOpenKeyExW", 0));
+    ck_assert(!returns_no_reason("GetLastError", 0) && !returns_no_reason("GetCurrentProcess", ~0ULL));
+}
+END_TEST
+
+static Suite* last_error_suite(void)
+{
+    Suite* s = suite_create("apimon last error");
+    TCase* tc_core = tcase_create("Core");
+
+    tcase_add_test(tc_core, test_last_error);
+    tcase_add_test(tc_core, test_returns_no_reason);
+    suite_add_tcase(s, tc_core);
+
+    return s;
+}
+
 static Suite* crypto_suite(void)
 {
     Suite* s = suite_create("apimon CryptGenKey");
@@ -435,6 +488,7 @@ int main(void)
 {
     SRunner* sr = srunner_create(unwind_suite());
     srunner_add_suite(sr, crypto_suite());
+    srunner_add_suite(sr, last_error_suite());
 
     srunner_run_all(sr, CK_NORMAL);
     int number_failed = srunner_ntests_failed(sr);

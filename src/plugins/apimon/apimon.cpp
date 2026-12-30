@@ -114,6 +114,7 @@
 #include "plugins/helpers/object_attributes.h"
 #include "apimon.h"
 #include "crypto.h"
+#include "last_error.h"
 
 namespace
 {
@@ -377,6 +378,30 @@ std::map<std::string, std::string> ShellExecuteExW_hook(
 }
 
 
+std::optional<uint32_t> apimon::last_error(drakvuf_t drakvuf, drakvuf_trap_info* info)
+{
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = info->regs->cr3
+    );
+    vmi_reader_guard vmi(drakvuf);
+    const x64_unwind::reader read = [&](uint64_t addr, void* buf, size_t size) -> bool
+    {
+        ctx.addr = addr;
+        size_t got = 0;
+        return VMI_SUCCESS == vmi_read(vmi, &ctx, size, buf, &got) && got == size;
+    };
+    const bool is32 = drakvuf_process_is32bit(drakvuf, info);
+    return read_last_error(read, is32 ? info->regs->fs_base : info->regs->gs_base, is32);
+}
+
+// A program sets an error, writes to a debugger, and asks for the error: what it
+// was before says whether the call left it (antidebug_outputdebugstring)
+static bool leaves_the_error(const std::string& name)
+{
+    return name.compare(0, strlen("OutputDebugString"), "OutputDebugString") == 0;
+}
+
 void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call, std::optional<uint64_t> return_value, bool returned)
 {
     const auto& module_name = call.module_name;
@@ -446,6 +471,22 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
     if (returned)
         fmt_retval = fmt::Xval<uint64_t>(info->regs->rax);
 
+    // Why a call failed, where its return value cannot say: read for the calls
+    // that returned FALSE, a null handle or -1 alone. 0 is not printed, null is
+    // a TEB that could not be read. What a successful call returned 0 for is
+    // its own: the error is then left over from an earlier one.
+    using error_field = decltype(keyval("LastError", std::optional<fmt::Nval<uint32_t>>()));
+    std::optional<error_field> last, before;
+    const bool asked = leaves_the_error(call.target_name);
+    if (returned && return_value && (asked || returns_no_reason(call.target_name, *return_value)))
+    {
+        const auto error = last_error(drakvuf, info);
+        if (!error || *error)
+            last = keyval("LastError", error ? std::make_optional(fmt::Nval(*error)) : std::nullopt);
+        if (asked && call.error_before != error)
+            before = keyval("LastErrorBefore", call.error_before ? std::make_optional(fmt::Nval(*call.error_before)) : std::nullopt);
+    }
+
     // capemon's caller: the first return address outside the system DLLs
     // (find_caller). FromModule stays the module of the return address
     // itself. No parentcaller, the next such address: no CAPE signature
@@ -457,6 +498,8 @@ void apimon::usermode_print(drakvuf_trap_info* hit_info, const apimon_call& call
         keyval("Caller", fmt::Xval(call.caller)),
         call.caller_known ? std::nullopt : std::make_optional(unknown),
         keyval("ReturnValue", fmt_retval),
+        last,
+        before,
         keyval("FromModule", module_opt),
         keyval("Arguments", fmt_args)
     );
@@ -501,7 +544,9 @@ static event_response_t usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* i
 
     // Read at the hook: the registers holding the arguments are not preserved
     // across the call, and an in parameter may be freed or changed by then
-    apimon_call call{ target->target_name, target->clsid, &printers, {}, {}, ret_addr, 0, true, std::nullopt };
+    apimon_call call{ target->target_name, target->clsid, &printers, {}, {}, ret_addr, 0, true, std::nullopt, std::nullopt };
+    if (!target->no_retval && leaves_the_error(target->target_name))
+        call.error_before = apimon::last_error(drakvuf, info);
     call.caller = plugin->find_caller(drakvuf, info, ret_addr, call.caller_known);
     auto& fmt_args = call.args;
 

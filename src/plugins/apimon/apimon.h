@@ -166,6 +166,8 @@ struct apimon_call
     addr_t caller;
     bool caller_known;      // or caller is ret_addr because the stack could not be followed
     std::optional<std::string> module_name;
+    // Of OutputDebugString only: the thread's last error at the hook (last_error)
+    std::optional<uint32_t> error_before;
 
     size_t heap_bytes() const
     {
@@ -220,6 +222,9 @@ public:
     std::shared_ptr<const std::vector<x64_unwind::runtime_function>> unwind_table(
         drakvuf_t drakvuf, drakvuf_trap_info* info, const apimon_module& module);
     addr_t find_caller(drakvuf_t drakvuf, drakvuf_trap_info* info, addr_t ret_addr, bool& known);
+
+    // The thread's last error, as the program would be told it; nothing where it cannot be read
+    static std::optional<uint32_t> last_error(drakvuf_t drakvuf, drakvuf_trap_info* info);
 
     // returned: false for a call whose return is not seen. It has no ReturnValue, and what it was
     // to fill in is not in its Arguments.
