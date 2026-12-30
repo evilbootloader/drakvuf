@@ -160,15 +160,20 @@ public:
     event_response_t query_full_attributes_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t set_information_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t query_information_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t open_directory_object_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t read_write_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
     /* File info parsing */
-    std::tuple<bool, win_objattrs_t> objattr_read(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attrs);
+    std::tuple<bool, win_objattrs_t> objattr_read(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attrs, bool is_file = true);
+    std::optional<std::string> read_root_name(drakvuf_trap_info_t* info, addr_t attrs);
     std::tuple<bool, file_basic_information_t> basic_file_info_read(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t basic_file_info);
     std::tuple<bool, file_network_open_information_t> net_file_info_read(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t net_file_info);
     std::tuple<bool, file_disposition_information_ex_t> file_disposition_information_ex_read(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t disposition_info);
 
     void read_attrs(drakvuf_trap_info_t* info, win_data* params);
     bool get_opened_attrs(drakvuf_trap_info_t* info, win_data* params, uint32_t handle);
+    bool get_asked_attrs(drakvuf_trap_info_t* info, win_data* params);
+    bool is_name_lost(drakvuf_trap_info_t* info, const win_data* params);
 
     /* Helper functions */
     bool print_set_information(drakvuf_trap_info_t* info, uint32_t handle, const char* file, addr_t fileinfo, uint32_t fileinfoclass);
@@ -180,9 +185,10 @@ public:
     void print_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs);
     void print_create_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle, uint32_t io_information, const win_objattrs_t& attrs, win_data* params, uint64_t status);
     void print_open_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle, uint32_t io_information, const win_objattrs_t& attrs, win_data* params, uint64_t status);
-    void print_file_read_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle);
-    void print_file_query_full_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_network_open_information_t& file_info, uint64_t status);
-    void print_file_query_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_basic_information_t& file_info, uint64_t status);
+    bool print_file_read_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle);
+    void read_or_write_file(drakvuf_trap_info_t* info);
+    void print_file_query_full_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_network_open_information_t* file_info, uint64_t status);
+    void print_file_query_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_basic_information_t* file_info, uint64_t status);
     void print_basic_file_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, const file_basic_information_t& basic_file_info, uint64_t status);
     void print_file_net_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t src_file_handle, const file_network_open_information_t& file_info, uint64_t status);
 

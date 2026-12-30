@@ -138,22 +138,22 @@ static auto build_security_descriptor(const win_objattrs_t& attrs)
     return security_descriptor;
 }
 
-void win_filetracer::print_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs)
-{
-    auto security_descriptor = build_security_descriptor(attrs);
-    fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-        keyval("FileName", fmt::Estr(attrs.file_path)),
-        flagsval("ObjectAttributes", attrs.obj_attrs),
-        keyval("SecurityDescriptor", security_descriptor)
-    );
-}
-
 // null where there is none, "(null)" would be a file of that name in the report
 static std::optional<fmt::Estr<std::string>> name_or_null(const std::string& name)
 {
     if (name.empty())
         return {};
     return fmt::Estr(name);
+}
+
+void win_filetracer::print_file_obj_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs)
+{
+    auto security_descriptor = build_security_descriptor(attrs);
+    fmt::print(this->m_output_format, "filetracer", drakvuf, info,
+        keyval("FileName", name_or_null(attrs.file_path)),
+        flagsval("ObjectAttributes", attrs.obj_attrs),
+        keyval("SecurityDescriptor", security_descriptor)
+    );
 }
 
 void win_filetracer::print_create_file_obj_info(drakvuf_t drakvuf,
@@ -220,11 +220,46 @@ void win_filetracer::print_open_file_obj_info(drakvuf_t drakvuf,
     );
 }
 
-std::tuple<bool, win_objattrs_t> win_filetracer::objattr_read(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attrs)
+// A call that gives no ObjectName works on the file that RootDirectory is open on. Empty where it gives
+// neither, nothing where that could not be read, or there is a name.
+std::optional<std::string> win_filetracer::read_root_name(drakvuf_trap_info_t* info, addr_t attrs)
+{
+    addr_t name = 0, root = 0;
+    {
+        auto vmi = vmi_lock_guard(this->drakvuf);
+        ACCESS_CONTEXT(ctx,
+            .translate_mechanism = VMI_TM_PROCESS_DTB,
+            .dtb = info->regs->cr3,
+            .addr = attrs + this->offsets[_OBJECT_ATTRIBUTES_ObjectName]
+        );
+        if ( VMI_SUCCESS != vmi_read_addr(vmi, &ctx, &name) || name )
+            return {};
+        ctx.addr = attrs + this->offsets[_OBJECT_ATTRIBUTES_RootDirectory];
+        if ( VMI_SUCCESS != vmi_read_addr(vmi, &ctx, &root) )
+            return {};
+    }
+    if (!root)
+        return std::string();
+
+    char* path = drakvuf_get_filename_from_handle(this->drakvuf, info, root);
+    if (!path)
+        return {};
+    std::string root_name = path;
+    g_free(path);
+    return root_name;
+}
+
+std::tuple<bool, win_objattrs_t> win_filetracer::objattr_read(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t attrs, bool is_file)
 {
     if (!attrs) return {};
 
     char* file_path = drakvuf_get_filename_from_object_attributes(drakvuf, info, attrs);
+    if (!file_path && is_file)
+    {
+        const auto root_name = read_root_name(info, attrs);
+        if (root_name && !root_name->empty())
+            file_path = g_strdup(root_name->c_str());
+    }
     if (!file_path)
         return {};
 
@@ -430,11 +465,12 @@ std::tuple<bool, file_network_open_information_t> win_filetracer::net_file_info_
     return std::make_tuple(true, std::move(ret));
 }
 
-void win_filetracer::print_file_read_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle)
+// False without a name: the handle is no file's, or it could not be read
+bool win_filetracer::print_file_read_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info, uint32_t handle)
 {
     char* file = drakvuf_get_filename_from_handle(drakvuf, info, handle);
     if ( !file )
-        return;
+        return false;
 
     fmt::print(this->m_output_format, "filetracer", drakvuf, info,
         keyval("FileName", fmt::Qstr(file)),
@@ -442,6 +478,7 @@ void win_filetracer::print_file_read_info(drakvuf_t drakvuf, drakvuf_trap_info_t
     );
 
     g_free(file);
+    return true;
 }
 
 static bool is_absolute_path(char const* file_name)
@@ -569,27 +606,27 @@ void win_filetracer::print_file_net_info(drakvuf_t drakvuf, drakvuf_trap_info_t*
     g_free(filename_);
 }
 
-void win_filetracer::print_file_query_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_basic_information_t& file_info, uint64_t status)
+void win_filetracer::print_file_query_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_basic_information_t* file_info, uint64_t status)
 {
     auto security_descriptor = build_security_descriptor(attrs);
 
-    if (!status)
+    if (!status && file_info)
     {
         fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-            keyval("FileName", fmt::Estr(attrs.file_path)),
+            keyval("FileName", name_or_null(attrs.file_path)),
             flagsval("ObjectAttributes", attrs.obj_attrs),
             keyval("SecurityDescriptor", security_descriptor),
-            keyval("CreationTime", fmt::Nval(file_info.creation_time)),
-            keyval("LastAccessTime", fmt::Nval(file_info.last_access_time)),
-            keyval("LastWriteTime", fmt::Nval(file_info.last_write_time)),
-            keyval("ChangeTime", fmt::Nval(file_info.change_time)),
-            flagsval("FileAttributes", file_info.file_attributes)
+            keyval("CreationTime", fmt::Nval(file_info->creation_time)),
+            keyval("LastAccessTime", fmt::Nval(file_info->last_access_time)),
+            keyval("LastWriteTime", fmt::Nval(file_info->last_write_time)),
+            keyval("ChangeTime", fmt::Nval(file_info->change_time)),
+            flagsval("FileAttributes", file_info->file_attributes)
         );
     }
     else
     {
         fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-            keyval("FileName", fmt::Estr(attrs.file_path)),
+            keyval("FileName", name_or_null(attrs.file_path)),
             flagsval("ObjectAttributes", attrs.obj_attrs),
             keyval("SecurityDescriptor", security_descriptor),
             keyval("Status", fmt::Xval(status))
@@ -597,29 +634,29 @@ void win_filetracer::print_file_query_attributes(drakvuf_t drakvuf, drakvuf_trap
     }
 }
 
-void win_filetracer::print_file_query_full_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_network_open_information_t& file_info, uint64_t status)
+void win_filetracer::print_file_query_full_attributes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const win_objattrs_t& attrs, const file_network_open_information_t* file_info, uint64_t status)
 {
     auto security_descriptor = build_security_descriptor(attrs);
 
-    if (!status)
+    if (!status && file_info)
     {
         fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-            keyval("FileName", fmt::Estr(attrs.file_path)),
+            keyval("FileName", name_or_null(attrs.file_path)),
             flagsval("ObjectAttributes", attrs.obj_attrs),
             keyval("SecurityDescriptor", security_descriptor),
-            keyval("CreationTime", fmt::Nval(file_info.creation_time)),
-            keyval("LastAccessTime", fmt::Nval(file_info.last_access_time)),
-            keyval("LastWriteTime", fmt::Nval(file_info.last_write_time)),
-            keyval("ChangeTime", fmt::Nval(file_info.change_time)),
-            keyval("AllocationSize", fmt::Xval(file_info.allocation_size)),
-            keyval("EndOfFile", fmt::Xval(file_info.end_of_file)),
-            flagsval("FileAttributes", file_info.file_attributes)
+            keyval("CreationTime", fmt::Nval(file_info->creation_time)),
+            keyval("LastAccessTime", fmt::Nval(file_info->last_access_time)),
+            keyval("LastWriteTime", fmt::Nval(file_info->last_write_time)),
+            keyval("ChangeTime", fmt::Nval(file_info->change_time)),
+            keyval("AllocationSize", fmt::Xval(file_info->allocation_size)),
+            keyval("EndOfFile", fmt::Xval(file_info->end_of_file)),
+            flagsval("FileAttributes", file_info->file_attributes)
         );
     }
     else
     {
         fmt::print(this->m_output_format, "filetracer", drakvuf, info,
-            keyval("FileName", fmt::Estr(attrs.file_path)),
+            keyval("FileName", name_or_null(attrs.file_path)),
             flagsval("ObjectAttributes", attrs.obj_attrs),
             keyval("SecurityDescriptor", security_descriptor),
             keyval("Status", fmt::Xval(status))
@@ -770,6 +807,8 @@ bool win_filetracer::print_set_information(drakvuf_trap_info_t* info, uint32_t h
     return print_rename_file_info(info, handle, file, fileinfo, fileinfoclass);
 }
 
+static constexpr uint32_t STATUS_DATATYPE_MISALIGNMENT = 0x80000002, STATUS_ACCESS_VIOLATION = 0xC0000005;
+
 static bool NT_SUCCESS(uint64_t status)
 {
     return !(status & 0x80000000);
@@ -788,6 +827,27 @@ void win_filetracer::read_attrs(drakvuf_trap_info_t* info, win_data* params)
     std::tie(params->attrs_read, params->attrs) = objattr_read(this->drakvuf, info, params->obj_attr);
 }
 
+// Not of a call that gives no name, or that the kernel refused because it could not read it either
+bool win_filetracer::is_name_lost(drakvuf_trap_info_t* info, const win_data* params)
+{
+    const auto status = static_cast<uint32_t>(info->regs->rax);
+    if (params->attrs_read || !params->obj_attr || status == STATUS_ACCESS_VIOLATION || status == STATUS_DATATYPE_MISALIGNMENT)
+        return false;
+    const auto root_name = read_root_name(info, params->obj_attr);
+    return !root_name || !root_name->empty();
+}
+
+// False where there is nothing to print: a call without a name
+bool win_filetracer::get_asked_attrs(drakvuf_trap_info_t* info, win_data* params)
+{
+    if (params->attrs_read)
+        return true;
+    if (!is_name_lost(info, params))
+        return false;
+    print_unread(info, "The name that a file call was given could not be read");
+    return true;
+}
+
 // The attributes for the record of a file that was or was not opened. Where they were not in memory at
 // the call, the kernel has fetched them since. The name of a file that is open is then the one the
 // kernel has, not what the attributes say by now.
@@ -798,7 +858,7 @@ bool win_filetracer::get_opened_attrs(drakvuf_trap_info_t* info, win_data* param
 
     read_attrs(info, params);
     if (!NT_SUCCESS(info->regs->rax))
-        return params->attrs_read;
+        return get_asked_attrs(info, params);
 
     if (char* name = drakvuf_get_filename_from_handle(this->drakvuf, info, handle))
     {
@@ -1025,10 +1085,33 @@ event_response_t win_filetracer::open_directory_object_cb(drakvuf_t drakvuf, dra
     */
     addr_t attrs = drakvuf_get_function_argument(drakvuf, info, 3);
 
-    auto [succ, file_attrs] = objattr_read(drakvuf, info, attrs);
+    auto [succ, file_attrs] = objattr_read(drakvuf, info, attrs, false);
     if (succ)
+    {
         print_file_obj_info(drakvuf, info, file_attrs);
+        return VMI_EVENT_RESPONSE_NONE;
+    }
 
+    if (!attrs)
+        return VMI_EVENT_RESPONSE_NONE;
+    auto hook = this->createReturnHook<win_data>(info, &win_filetracer::open_directory_object_ret_cb, info->trap->name);
+    if (!hook)
+        return VMI_EVENT_RESPONSE_NONE;
+    libhook::GetTrapParams<win_data>(hook->trap_)->obj_attr = attrs;
+    this->follow_to_return(info, std::move(hook));
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+event_response_t win_filetracer::open_directory_object_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto params = libhook::GetTrapParams<win_data>(info);
+
+    std::tie(params->attrs_read, params->attrs) = objattr_read(drakvuf, info, params->obj_attr, false);
+    if (get_asked_attrs(info, params))
+        print_file_obj_info(drakvuf, info, params->attrs);
+
+    auto hookID = make_hook_id(info, params->target_rsp);
+    this->ret_hooks.erase(hookID);
     return VMI_EVENT_RESPONSE_NONE;
 }
 
@@ -1041,9 +1124,9 @@ event_response_t win_filetracer::query_attributes_file_ret_cb(drakvuf_t drakvuf,
         read_attrs(info, params);
     auto [succ, file_info] = basic_file_info_read(drakvuf, info, params->file_information);
 
-    // The answer to a call that failed is its status alone
-    if (params->attrs_read && (succ || info->regs->rax))
-        print_file_query_attributes(drakvuf, info, params->attrs, file_info, info->regs->rax);
+    // The answer to a call that failed is its status alone, and so is one that is gone from memory
+    if (get_asked_attrs(info, params))
+        print_file_query_attributes(drakvuf, info, params->attrs, succ ? &file_info : nullptr, info->regs->rax);
 
     auto hookID = make_hook_id(info, params->target_rsp);
     this->ret_hooks.erase(hookID);
@@ -1090,9 +1173,9 @@ event_response_t win_filetracer::query_full_attributes_file_ret_cb(drakvuf_t dra
         read_attrs(info, params);
     auto [succ, file_info] = net_file_info_read(drakvuf, info, params->file_information);
 
-    // The answer to a call that failed is its status alone
-    if (params->attrs_read && (succ || info->regs->rax))
-        print_file_query_full_attributes(drakvuf, info, params->attrs, file_info, info->regs->rax);
+    // The answer to a call that failed is its status alone, and so is one that is gone from memory
+    if (get_asked_attrs(info, params))
+        print_file_query_full_attributes(drakvuf, info, params->attrs, succ ? &file_info : nullptr, info->regs->rax);
 
     auto hookID = make_hook_id(info, params->target_rsp);
     this->ret_hooks.erase(hookID);
@@ -1199,6 +1282,39 @@ event_response_t win_filetracer::set_information_file_cb(drakvuf_t drakvuf, drak
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+void win_filetracer::read_or_write_file(drakvuf_trap_info_t* info)
+{
+    const uint64_t handle = drakvuf_get_function_argument(this->drakvuf, info, 1);
+    if (!handle || print_file_read_info(this->drakvuf, info, handle))
+        return;
+
+    // The kernel says whether it is a file. Chrome and Edge write some hundred times to a handle that is none.
+    auto hook = this->createReturnHook<win_data>(info, &win_filetracer::read_write_file_ret_cb, info->trap->name);
+    if (!hook)
+        return;
+    libhook::GetTrapParams<win_data>(hook->trap_)->handle = handle;
+    this->follow_to_return(info, std::move(hook));
+}
+
+event_response_t win_filetracer::read_write_file_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto params = libhook::GetTrapParams<win_data>(info);
+    const uint32_t handle = params->handle;
+
+    if (NT_SUCCESS(info->regs->rax) && !print_file_read_info(drakvuf, info, handle))
+    {
+        print_unread(info, "The name of a file that was read or written could not be read");
+        fmt::print(this->m_output_format, "filetracer", drakvuf, info,
+            keyval("FileName", name_or_null("")),
+            keyval("FileHandle", fmt::Xval(handle))
+        );
+    }
+
+    auto hookID = make_hook_id(info, params->target_rsp);
+    this->ret_hooks.erase(hookID);
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
 event_response_t win_filetracer::read_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     /*
@@ -1214,10 +1330,8 @@ event_response_t win_filetracer::read_file_cb(drakvuf_t drakvuf, drakvuf_trap_in
       _In_opt_ PULONG           Key
     );
     */
-    uint64_t handle = drakvuf_get_function_argument(drakvuf, info, 1);
-    if (handle)
-        print_file_read_info(drakvuf, info, handle);
-    return 0;
+    read_or_write_file(info);
+    return VMI_EVENT_RESPONSE_NONE;
 }
 
 event_response_t win_filetracer::write_file_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
@@ -1235,10 +1349,8 @@ event_response_t win_filetracer::write_file_cb(drakvuf_t drakvuf, drakvuf_trap_i
       PULONG           Key
     );
     */
-    uint64_t handle = drakvuf_get_function_argument(drakvuf, info, 1);
-    if (handle)
-        print_file_read_info(drakvuf, info, handle);
-    return 0;
+    read_or_write_file(info);
+    return VMI_EVENT_RESPONSE_NONE;
 }
 
 #define FileBasicInformation 4
