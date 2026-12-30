@@ -127,6 +127,7 @@ public:
 
     /* Hooks */
     std::unique_ptr<libhook::SyscallHook> create_file_hook;
+    std::unique_ptr<libhook::SyscallHook> create_pipe_hook;
     std::unique_ptr<libhook::SyscallHook> open_file_hook;
     std::unique_ptr<libhook::SyscallHook> open_directory_object_hook;
     std::unique_ptr<libhook::SyscallHook> query_attributes_file_hook;

@@ -1482,6 +1482,7 @@ win_filetracer::win_filetracer(drakvuf_t drakvuf, const filetracer_config* c, ou
     }
 
     create_file_hook = createSyscallHook("NtCreateFile", &win_filetracer::create_file_cb);
+    create_pipe_hook = createSyscallHook("NtCreateNamedPipeFile", &win_filetracer::late_name_cb);
     open_file_hook = createSyscallHook("NtOpenFile", &win_filetracer::open_file_cb);
     open_directory_object_hook = createSyscallHook("NtOpenDirectoryObject", &win_filetracer::open_directory_object_cb);
     query_attributes_file_hook = createSyscallHook("NtQueryAttributesFile", &win_filetracer::query_attributes_file_cb);
