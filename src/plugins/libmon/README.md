@@ -50,6 +50,9 @@ the only signal available in a release build where `PRINT_DEBUG` is compiled out
 `code_writable` is a process that made hooked library code writable, once, with
 the `Address`, `Length` and `Protection` it asked for: hot-patching frameworks do
 that, and so does who wants to be rid of the breakpoints; no call is lost by it.
+`code_written` is such code written to through the kernel: `PID` is whose it is,
+`Writer` who wrote (itself, by `/proc/self/mem`, or a debugger, or an injector),
+once for each pair, with the `Address` and `Length` of the first write.
 `calls_dropped` counts calls that are in no other record: too many had not
 returned (see Limitations).
 
@@ -153,9 +156,11 @@ Several points are less obvious than they look:
   at (`handle_mm_fault`): when the one that copied a hooked page returns, before
   the write is done, the hooks of that page are placed on the copy, with another
   `hook_placed` each. The rendezvous breakpoint in ld.so moves in the same way.
-  Not covered: a write that needs no `mprotect` (`/proc/PID/mem`, `ptrace`), and
-  memory that a process maps over the library (`MAP_FIXED`, `mremap`) and never
-  gives to `mprotect`. Without `handle_mm_fault` in
+  A write that needs no `mprotect` (`/proc/PID/mem`, `ptrace`) is made in the
+  kernel's `__access_remote_vm`, where a breakpoint waits for the ones to hooked
+  code; every other call of it is a read (`ps`, a debugger) and costs one trap.
+  Not covered: memory that a process maps over the library (`MAP_FIXED`,
+  `mremap`) and never gives to `mprotect`. Without `handle_mm_fault` in
   the kernel profile `code_writable` is a `not_tracked` too, and the hooks follow
   at the next `mprotect` and, at most every 100 ms, at calls of others.
 - glibc and x86-64 only. musl's linker is not handled, and 32-bit `r_debug`

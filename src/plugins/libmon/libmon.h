@@ -89,6 +89,7 @@ private:
         gint64 checked_at = 0;      // ... and when all its hooks were last looked after (follow_copied_pages)
         bool copied_pages = false;  // it has pages of its own where it had the file's
         bool hooks_lost = false;    // one could not follow its page, which has been reported
+        std::set<vmi_pid_t> writers;    // who wrote to its hooked code through the kernel, which has been reported
         // The executable, which the dynamic linker lists without a name
         addr_t exe_start = 0;
         addr_t exe_end = 0;
@@ -251,8 +252,11 @@ private:
      * can be written its page faults are watched. The one that copies the page
      * returns before the write is done, and the hooks on the page are placed
      * again on the copy there: no call is missed.
-     * Not seen is a write that asks for no protection (/proc/PID/mem, ptrace),
-     * and memory mapped over the library that is never given to mprotect.
+     * A write to /proc/PID/mem or by ptrace asks for no protection. It is made
+     * for the writer in __access_remote_vm, by another process or its own, and
+     * the hooks are placed again where that returns.
+     * Not seen is memory mapped over the library that is never given to
+     * mprotect.
      */
     event_response_t mprotect_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
     event_response_t mprotect_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
@@ -261,6 +265,17 @@ private:
     void follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid, addr_t start, uint64_t len);
     // The pages in [start, start + len) with a hook of a process, or one that waits
     std::set<addr_t> hooked_pages(vmi_pid_t pid, addr_t start, uint64_t len) const;
+
+    event_response_t remote_write_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t remote_write_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+
+    // A write through the kernel to a process's memory, until it returns
+    struct remote_write_result : public PluginResult
+    {
+        std::vector<vmi_pid_t> targets;     // the processes that have it
+        addr_t start = 0;
+        uint32_t size = 0;
+    };
 
     // The call that takes the right to write away, until it returns
     struct protect_result : public PluginResult
@@ -338,6 +353,7 @@ private:
     // The faults being waited out, by (pid, tid)
     std::map<std::pair<vmi_pid_t, uint32_t>, std::unique_ptr<libhook::ReturnHook>> fault_returns;
     std::map<std::pair<vmi_pid_t, uint32_t>, std::unique_ptr<libhook::ReturnHook>> protect_returns;
+    std::map<std::pair<vmi_pid_t, uint32_t>, std::unique_ptr<libhook::ReturnHook>> remote_returns;
     // When the retry tick last looked up symbols for a process, which is the expensive part
     std::map<vmi_pid_t, gint64> last_resolve;
     // The process the retry tick goes on with, so a long list is worked through in turns
@@ -367,6 +383,8 @@ private:
     std::unique_ptr<libhook::Cr3Hook> cr3_hook;
 
     std::unique_ptr<libhook::SyscallHook> mprotect_hook;
+    std::unique_ptr<libhook::SyscallHook> remote_write_hook;
+    addr_t task_mm = 0;         // task_struct.mm
 
 #ifdef DRAKVUF_DEBUG
     // Debug builds: the pages return breakpoints were placed on, to match the

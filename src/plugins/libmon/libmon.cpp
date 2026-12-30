@@ -147,6 +147,15 @@ true,
     if (!this->mprotect_hook)
         PRINT_DEBUG("[LIBMON] do_mprotect_pkey not hookable: hooks on pages a process copies are lost unsaid\n");
 
+    if (drakvuf_get_kernel_struct_member_rva(drakvuf, "task_struct", "mm", &this->task_mm))
+        this->remote_write_hook = createSyscallHook("__access_remote_vm", &libmon::remote_write_cb);
+    if (!this->remote_write_hook)
+        fmt::print(m_output_format, "libmon", drakvuf, nullptr,
+            keyval("Event", fmt::Rstr("not_tracked")),
+            keyval("Reason", fmt::Qstr(std::string("__access_remote_vm is not in the kernel profile: a process whose library code is written by ptrace or"
+                        " through /proc/PID/mem loses the hooks on it, and nothing says so")))
+        );
+
     // Last, with the callbacks in place, since this reports the libraries those
     // processes already have. It has to happen at all because an injected
     // sample is one of them: main.cpp runs inject_cmd() before start_plugins(),
@@ -802,6 +811,7 @@ void libmon::on_fork(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t par
     process_libs child = parent->second;
     child.proc_base = child_base;
     child.dtb = dtb;
+    child.writers.clear();
     this->libs[pid] = std::move(child);
 
     if (!this->room_for_hooks(pid, this->hooks_of(parent_pid)))
@@ -1244,6 +1254,73 @@ event_response_t libmon::mprotect_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t*
     return VMI_EVENT_RESPONSE_NONE;
 }
 
+event_response_t libmon::remote_write_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    constexpr uint64_t WRITE = 1;       // FOLL_WRITE
+
+    // __access_remote_vm(mm, addr, buf, len, gup_flags). Nearly every call only
+    // reads: a command line for ps, or what a debugger looks at.
+    if (!(drakvuf_get_function_argument(drakvuf, info, 5) & WRITE))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    const addr_t mm = drakvuf_get_function_argument(drakvuf, info, 1);
+    const addr_t start = drakvuf_get_function_argument(drakvuf, info, 2);
+    const uint32_t size = drakvuf_get_function_argument(drakvuf, info, 4);
+    const uint64_t len = page_of(start + size + VMI_PS_4KB - 1) - page_of(start);
+
+    std::vector<vmi_pid_t> targets;
+    for (const auto& [pid, proc] : this->libs)
+    {
+        if (this->hooked_pages(pid, page_of(start), len).empty())
+            continue;
+        addr_t its_mm = 0;
+        vmi_lock_guard vmi(drakvuf);
+        if (VMI_SUCCESS == vmi_read_addr_va(vmi, proc.proc_base + this->task_mm, 0, &its_mm) && its_mm == mm)
+            targets.push_back(pid);
+    }
+    if (targets.empty())
+        return VMI_EVENT_RESPONSE_NONE;
+
+    if (auto hook = this->createReturnHook<remote_write_result>(info, &libmon::remote_write_ret_cb))
+    {
+        auto params = libhook::GetTrapParams<remote_write_result>(hook->trap_);
+        params->targets = std::move(targets);
+        params->start = start;
+        params->size = size;
+        this->remote_returns[std::make_pair(info->proc_data.pid, info->proc_data.tid)] = std::move(hook);
+    }
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
+event_response_t libmon::remote_write_ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
+{
+    auto params = libhook::GetTrapParams<remote_write_result>(info);
+    if (!params->verifyResultCallParams(drakvuf, info))
+        return VMI_EVENT_RESPONSE_NONE;
+
+    const vmi_pid_t writer = info->proc_data.pid;
+    const int32_t written = info->regs->rax;
+    for (vmi_pid_t pid : params->targets)
+    {
+        auto proc = this->libs.find(pid);
+        if (proc == this->libs.end() || written <= 0)
+            continue;
+        this->follow_copied_pages(drakvuf, info, pid, page_of(params->start),
+            page_of(params->start + params->size + VMI_PS_4KB - 1) - page_of(params->start));
+        if (proc->second.writers.insert(writer).second)
+            fmt::print(m_output_format, "libmon", drakvuf, nullptr,
+                keyval("Event", fmt::Rstr("code_written")),
+                keyval("PID", fmt::Nval(pid)),
+                keyval("Writer", fmt::Nval(writer)),
+                keyval("Address", fmt::Xval(params->start)),
+                keyval("Length", fmt::Xval(static_cast<uint64_t>(written)))
+            );
+    }
+
+    this->remote_returns.erase(std::make_pair(info->proc_data.pid, info->proc_data.tid));
+    return VMI_EVENT_RESPONSE_NONE;
+}
+
 void libmon::follow_copied_pages(drakvuf_t drakvuf, drakvuf_trap_info_t* info, vmi_pid_t pid, addr_t start, uint64_t len)
 {
     auto proc = this->libs.find(pid);
@@ -1363,8 +1440,9 @@ void libmon::on_so_removed(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const s
 void libmon::on_process_reset(vmi_pid_t pid, bool mapped)
 {
     this->executables.erase(pid);
-    for (auto it = this->protect_returns.begin(); it != this->protect_returns.end(); )
-        it = it->first.first == pid ? this->protect_returns.erase(it) : std::next(it);
+    for (auto* waiting : { &this->protect_returns, &this->remote_returns })
+        for (auto it = waiting->begin(); it != waiting->end(); )
+            it = it->first.first == pid ? waiting->erase(it) : std::next(it);
 
     // An exit is one of the few things that happen all the time in a guest,
     // which makes it a clock to look at the list on
