@@ -765,6 +765,13 @@ bool drakvuf_linux_find_vma_file(drakvuf_t drakvuf, addr_t process_addr, addr_t 
 bool drakvuf_linux_file_page_frame(drakvuf_t drakvuf, addr_t process_addr, addr_t vaddr,
     addr_t* pa) NOEXCEPT;
 
+/* The same for page `index` of a kernel `struct file`: what the file has there
+ * now, whatever wrote it. Without a VMA list too. False also for a file that
+ * is not kept in the page cache under its own inode: /proc, an overlay, one
+ * opened with O_DIRECT. */
+bool drakvuf_linux_file_cache_frame(drakvuf_t drakvuf, addr_t file, uint64_t index,
+    addr_t* pa) NOEXCEPT;
+
 // Microsoft PreviousMode KTHREAD explanation:
 // https://msdn.microsoft.com/en-us/library/windows/hardware/ff559860(v=vs.85).aspx
 bool drakvuf_get_current_thread_previous_mode(drakvuf_t drakvuf,

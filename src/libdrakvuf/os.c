@@ -833,6 +833,20 @@ bool drakvuf_linux_file_page_frame(drakvuf_t drakvuf, addr_t process_addr, addr_
     return ret;
 }
 
+bool drakvuf_linux_file_cache_frame(drakvuf_t drakvuf, addr_t file, uint64_t index, addr_t* pa)
+{
+    bool ret = false;
+
+    if ( drakvuf->osi.file_cache_frame )
+    {
+        drakvuf_reader_lock(drakvuf);
+        ret = drakvuf->osi.file_cache_frame(drakvuf, file, index, pa);
+        drakvuf_reader_unlock(drakvuf);
+    }
+
+    return ret;
+}
+
 bool drakvuf_exportsyms_to_va_at_base(drakvuf_t drakvuf, addr_t process_addr, addr_t module_base,
     const char* const* syms, size_t count, addr_t* vas)
 {

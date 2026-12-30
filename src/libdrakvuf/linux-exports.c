@@ -946,7 +946,8 @@ bool linux_find_vma_file(drakvuf_t drakvuf, addr_t eprocess_base, addr_t vaddr, 
  * read fault will map is that one. So: the VMA gives the file and the page's
  * index in it (vm_pgoff + pages into the VMA), the file's address_space keeps
  * its pages in an xarray (i_pages), and a struct page's place in the vmemmap
- * array is its frame number.
+ * array is its frame number. linux_file_cache_frame() is the second half, for
+ * who has the file itself.
  *
  * Everything read here is kernel memory the process cannot write. The entry
  * found is believed only when the page says the same of itself -- its
@@ -962,17 +963,36 @@ bool linux_find_vma_file(drakvuf_t drakvuf, addr_t eprocess_base, addr_t vaddr, 
 
 bool linux_file_page_frame(drakvuf_t drakvuf, addr_t eprocess_base, addr_t vaddr, addr_t* pa)
 {
-    vmi_instance_t vmi = drakvuf_vmi(drakvuf);
-
     addr_t start = 0, end = 0, file = 0, vma = 0;
     if (!find_vma_at(drakvuf, eprocess_base, vaddr, &start, &end, &file, &vma) || !file)
         return false;
 
-    addr_t pgoff_rva, mapping_rva, pages_rva, head_rva, shift_rva, slots_rva;
+    addr_t pgoff_rva = 0, pgoff = 0;
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_DTB,
+        .dtb = drakvuf->kpgd
+    );
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "vm_area_struct", "vm_pgoff", &pgoff_rva))
+        return false;
+    ctx.addr = vma + pgoff_rva;
+    if (VMI_FAILURE == vmi_read_addr(drakvuf_vmi(drakvuf), &ctx, &pgoff))
+        return false;
+
+    addr_t frame = 0;
+    if (!linux_file_cache_frame(drakvuf, file, pgoff + ((vaddr - start) >> 12), &frame))
+        return false;
+    *pa = frame | (vaddr & 0xfff);
+    return true;
+}
+
+bool linux_file_cache_frame(drakvuf_t drakvuf, addr_t file, uint64_t index, addr_t* pa)
+{
+    vmi_instance_t vmi = drakvuf_vmi(drakvuf);
+
+    addr_t mapping_rva, pages_rva, head_rva, shift_rva, slots_rva;
     addr_t page_mapping_rva, page_index_rva, page_flags_rva;
     size_t page_size = 0;
-    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "vm_area_struct", "vm_pgoff", &pgoff_rva) ||
-        !drakvuf_get_kernel_struct_member_rva(drakvuf, "file", "f_mapping", &mapping_rva) ||
+    if (!drakvuf_get_kernel_struct_member_rva(drakvuf, "file", "f_mapping", &mapping_rva) ||
         !drakvuf_get_kernel_struct_member_rva(drakvuf, "address_space", "i_pages", &pages_rva) ||
         !drakvuf_get_kernel_struct_member_rva(drakvuf, "xarray", "xa_head", &head_rva) ||
         !drakvuf_get_kernel_struct_member_rva(drakvuf, "xa_node", "shift", &shift_rva) ||
@@ -1014,18 +1034,13 @@ bool linux_file_page_frame(drakvuf_t drakvuf, addr_t eprocess_base, addr_t vaddr
             return false;
     }
 
-    addr_t pgoff = 0, mapping = 0, entry = 0;
-    ctx.addr = vma + pgoff_rva;
-    if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &pgoff))
-        return false;
+    addr_t mapping = 0, entry = 0;
     ctx.addr = file + mapping_rva;
     if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &mapping) || !mapping)
         return false;
     ctx.addr = mapping + pages_rva + head_rva;
     if (VMI_FAILURE == vmi_read_addr(vmi, &ctx, &entry))
         return false;
-
-    const uint64_t index = pgoff + ((vaddr - start) >> 12);
 
     // An internal entry (low bits 10, above the first page) is a node; the
     // head being a page itself means the file has the one page, index 0
@@ -1080,7 +1095,7 @@ bool linux_file_page_frame(drakvuf_t drakvuf, addr_t eprocess_base, addr_t vaddr
     if ((page - vmemmap) % page_size)
         return false;
 
-    *pa = (((page - vmemmap) / page_size) << 12) | (vaddr & 0xfff);
+    *pa = ((page - vmemmap) / page_size) << 12;
     return true;
 }
 

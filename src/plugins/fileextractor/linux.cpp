@@ -106,11 +106,13 @@
 #include <inttypes.h>
 #include <sys/stat.h>
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstring>
 #include <mutex>
 #include <optional>
 #include <fstream>
+#include <sstream>
 
 #include <libvmi/libvmi.h>
 #include <libdrakvuf/libdrakvuf.h>
@@ -574,12 +576,26 @@ std::string linux_fileextractor::make_dump_filename(const std::string& original_
 
 void linux_fileextractor::print_extraction_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
     const std::string& filename, uint64_t size,
-    const std::string& dump_path, const char* reason, uint64_t base)
+    const std::string& dump_path, const char* reason, uint64_t base, const changed_bytes_t* changed)
 {
     /* Where in the file the copy begins, when that is not its beginning */
     std::optional<fmt::Nval<uint64_t>> offset;
     if (base)
         offset = fmt::Nval(base);
+    /* No other record has these, not even empty */
+    std::vector<std::pair<std::string, fmt::Aarg>> only_where_changed;
+    if (changed)
+    {
+        const auto hex = [](const std::vector<uint8_t>& bytes)
+        {
+            std::ostringstream text;
+            fmt::BinaryString(bytes.data(), bytes.size()).format(text);
+            return fmt::Rstr(text.str());
+        };
+        only_where_changed.emplace_back(keyval("ChangedAt", fmt::Nval<unsigned long>(changed->at)));
+        only_where_changed.emplace_back(keyval("BytesAtCall", hex(changed->read)));
+        only_where_changed.emplace_back(keyval("BytesInFile", hex(changed->in_file)));
+    }
 
     const char* process_name = !this->ending
         ? drakvuf_get_process_name(drakvuf, drakvuf_get_current_process(drakvuf, info), false)
@@ -591,7 +607,8 @@ void linux_fileextractor::print_extraction_info(drakvuf_t drakvuf, drakvuf_trap_
         keyval("Size", fmt::Nval(size)),
         keyval("DumpFile", fmt::Estr(dump_path)),
         keyval("Offset", offset),
-        keyval("ProcessName", fmt::Estr(process_name))
+        keyval("ProcessName", fmt::Estr(process_name)),
+        std::move(only_where_changed)
     );
 
     if (process_name)
@@ -1135,6 +1152,7 @@ void linux_fileextractor::end_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info
     if (read_position(drakvuf, write.file->opened, &position, &flags, &size))
     {
         const uint64_t end = write.appends && write.positioned ? size : position;
+        write.placed = write.positioned && !write.appends ? true : end >= made && end - made == write.at;
         if ((write.appends || !write.positioned) && end >= made && end - made != write.at)
         {
             if (!write.appends && !(write.file->said & SAID_MOVED))
@@ -1200,7 +1218,8 @@ void linux_fileextractor::store_write(drakvuf_t drakvuf, drakvuf_trap_info_t* in
     {
         unsigned found = 0;
         const bool was_new = file.is_new;
-        if (!store_bytes(drakvuf, info, write, at, count, size_before, &found))
+        changed_bytes_t changed;
+        if (!store_bytes(drakvuf, info, write, at, count, size_before, &found, &changed))
             found |= SAID_NOT_STORED;
         else
         {
@@ -1216,6 +1235,9 @@ void linux_fileextractor::store_write(drakvuf_t drakvuf, drakvuf_trap_info_t* in
         if (found & SAID_REWRITTEN)
             print_extraction_info(drakvuf, info, file.filename, count, file.dump_path,
                 "WriteFile over what was written before; the copy has the last content");
+        if (found & SAID_CHANGED)
+            print_extraction_info(drakvuf, info, file.filename, count, file.dump_path,
+                "WriteFile of bytes that changed during the call; the copy has what the file got", 0, &changed);
         if (found & SAID_NOT_STORED)
             print_extraction_failure(drakvuf, info, file.filename, "A write could not be stored: the copy is incomplete");
     }
@@ -1228,10 +1250,69 @@ void linux_fileextractor::store_write(drakvuf_t drakvuf, drakvuf_trap_info_t* in
     }
 }
 
+/* What the file has where `n` bytes went, in place of what was read from the
+ * process: another thread, or another process with the same memory, can have
+ * changed that before the kernel took it, and put it back since. False when it
+ * is the same, or when the file's page cache does not have it. */
+bool linux_fileextractor::take_from_file(drakvuf_t drakvuf, const file_info_t& file, uint64_t at, const uint8_t* bytes, size_t n,
+    std::vector<uint8_t>& in_file, changed_bytes_t* changed)
+{
+    static constexpr size_t SHOWN = 32;
+
+    if (this->ending || !file.regular || !file.opened.inode)
+        return false;
+    {
+        /* Closed meanwhile, and given to another file */
+        addr_t inode = 0;
+        vmi_reader_guard vmi(drakvuf);
+        if (VMI_SUCCESS != vmi_read_addr_va(vmi, file.opened.file + this->file_f_inode, 0, &inode) || inode != file.opened.inode)
+            return false;
+    }
+
+    std::array<uint8_t, VMI_PS_4KB> page;
+    bool other = false;
+    for (size_t done = 0, part = 0; done < n; done += part)
+    {
+        const uint64_t from = at + done;
+        part = std::min<uint64_t>(n - done, VMI_PS_4KB - from % VMI_PS_4KB);
+
+        addr_t frame = 0, again = 0;
+        if (!drakvuf_linux_file_cache_frame(drakvuf, file.opened.file, from / VMI_PS_4KB, &frame))
+        {
+            /* Most likely none of them is there */
+            if (!done)
+                return false;
+            continue;
+        }
+        size_t got = 0;
+        {
+            vmi_reader_guard vmi(drakvuf);
+            vmi_read_pa(vmi, frame + from % VMI_PS_4KB, part, page.data(), &got);
+        }
+        if (got < part || !memcmp(page.data(), bytes + done, part) ||
+            /* The kernel took the page for something else while it was read */
+            !drakvuf_linux_file_cache_frame(drakvuf, file.opened.file, from / VMI_PS_4KB, &again) || again != frame)
+            continue;
+
+        if (!other)
+        {
+            other = true;
+            in_file.assign(bytes, bytes + n);
+            const size_t first = std::mismatch(page.data(), page.data() + part, bytes + done).first - page.data();
+            const size_t shown = std::min(SHOWN, part - first);
+            changed->at = from + first;
+            changed->read.assign(bytes + done + first, bytes + done + first + shown);
+            changed->in_file.assign(page.data() + first, page.data() + first + shown);
+        }
+        memcpy(in_file.data() + done, page.data(), part);
+    }
+    return other;
+}
+
 /* The bytes themselves, at `at` of the copy, which ended at `size_before`.
  * `found` is given what there is to say of them. */
 bool linux_fileextractor::store_bytes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_write_t& write,
-    uint64_t at, uint64_t count, uint64_t size_before, unsigned* found)
+    uint64_t at, uint64_t count, uint64_t size_before, unsigned* found, changed_bytes_t* changed)
 {
     static constexpr uint64_t CHUNK = 1ULL << 20;
 
@@ -1242,7 +1323,7 @@ bool linux_fileextractor::store_bytes(drakvuf_t drakvuf, drakvuf_trap_info_t* in
     if (!dump.is_open())
         return false;
 
-    std::vector<uint8_t> buffer, before;
+    std::vector<uint8_t> buffer, before, in_file;
     unsigned absent = 0;
     auto part = write.parts.begin();
     uint64_t in_part = 0;
@@ -1286,6 +1367,15 @@ bool linux_fileextractor::store_bytes(drakvuf_t drakvuf, drakvuf_trap_info_t* in
             absent = 0;
             n = got;
             bytes = buffer.data();
+        }
+
+        changed_bytes_t here;
+        if (write.placed && take_from_file(drakvuf, file, write.at + done, bytes, n, in_file, &here))
+        {
+            bytes = in_file.data();
+            if (!(*found & SAID_CHANGED))
+                *changed = here;
+            *found |= SAID_CHANGED;
         }
 
         /* A header written again with its content is no news, a payload

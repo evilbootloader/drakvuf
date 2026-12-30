@@ -260,6 +260,7 @@ private:
         WAY_SPLICE = 256,
         WAY_COPY_FILE_RANGE = 512,
         WAY_MAPPING = 1024,
+        SAID_CHANGED = 2048,
     };
     /* Of pwritev2's flags */
     static constexpr uint64_t RWF_APPEND = 0x10, RWF_NOAPPEND = 0x20;
@@ -281,6 +282,7 @@ private:
         uint64_t count{0};              /* as asked for */
         std::vector<uint8_t> data;      /* its beginning, as far as it was there at the call */
         uint64_t at{0};                 /* where in the file, as far as the call says */
+        bool placed{false};             /* and it is there: nobody else moved the position */
         bool positioned{false};         /* the call says where (pwrite64) */
         uint64_t rwf{0};
         bool appends{false};            /* at the file's end, whatever the call says (O_APPEND) */
@@ -293,6 +295,14 @@ private:
         proc_data_t process{};          /* without its name */
         std::string process_name;
     };
+    /* Where a write left other bytes in the file than were read from the
+     * process, and the first of both */
+    struct changed_bytes_t
+    {
+        uint64_t at{0};
+        std::vector<uint8_t> read, in_file;
+    };
+
     using thread_t = std::pair<uint64_t, uint64_t>;     /* pid, tid */
     std::map<thread_t, pending_write_t> in_flight;      /* a thread makes one call at a time */
     followed_files in_flight_files;
@@ -355,7 +365,9 @@ private:
     void end_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info, bool returned);
     void store_write(drakvuf_t drakvuf, drakvuf_trap_info_t* info, pending_write_t& write, uint64_t made);
     bool store_bytes(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const pending_write_t& write,
-        uint64_t at, uint64_t count, uint64_t size_before, unsigned* found);
+        uint64_t at, uint64_t count, uint64_t size_before, unsigned* found, changed_bytes_t* changed);
+    bool take_from_file(drakvuf_t drakvuf, const file_info_t& file, uint64_t at, const uint8_t* bytes, size_t n,
+        std::vector<uint8_t>& in_file, changed_bytes_t* changed);
 
     /* Syscall argument extraction */
     bool get_pt_regs_and_nr(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t* pt_regs_addr, uint64_t* nr);
@@ -375,7 +387,7 @@ private:
     /* Output */
     void print_extraction_info(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
         const std::string& filename, uint64_t size,
-        const std::string& dump_path, const char* reason, uint64_t base = 0);
+        const std::string& dump_path, const char* reason, uint64_t base = 0, const changed_bytes_t* changed = nullptr);
     void print_extraction_failure(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename, const char* message,
         const std::string& source = "");
     void print_extraction_exclusion(drakvuf_t drakvuf, drakvuf_trap_info_t* info, const std::string& filename);

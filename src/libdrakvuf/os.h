@@ -234,6 +234,10 @@ typedef struct os_interface
     bool (*file_page_frame)
     (drakvuf_t drakvuf, addr_t process_addr, addr_t vaddr, addr_t* pa);
 
+    /* Linux only: the same for page `index` of a kernel file object */
+    bool (*file_cache_frame)
+    (drakvuf_t drakvuf, addr_t file, uint64_t index, addr_t* pa);
+
     /* Linux only: several symbols in one pass, and the module's GNU build ID */
     bool (*exportsyms_to_va_at_base)
     (drakvuf_t drakvuf, addr_t process_addr, addr_t module_base, const char* const* syms, size_t count, addr_t* vas);
