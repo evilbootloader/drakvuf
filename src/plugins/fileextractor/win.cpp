@@ -106,6 +106,7 @@
 #include <inttypes.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <array>
 #include <cassert>
 #include <sstream>
 #include <string>
@@ -2066,7 +2067,8 @@ bool win_fileextractor::save_file_chunk_rb(int file_sequence_number, uint64_t cu
 }
 
 // Passes the pages of a write's buffer to sink with their file offsets. False when one could not be
-// read: it is passed as zeros, so that the ones after it are where they belong.
+// read: it is passed as zeros, so that the ones after it are where they belong. Each is a copy: the
+// guest's other processors run on, and what a sink compares has to be what it stores.
 bool win_fileextractor::read_mem_chunks(uint64_t cr3, addr_t str, uint64_t offset, size_t size,
     const std::function<void(uint64_t, const uint8_t*, size_t)>& sink)
 {
@@ -2091,7 +2093,7 @@ bool win_fileextractor::read_mem_chunks(uint64_t cr3, addr_t str, uint64_t offse
 
     try
     {
-        static const uint8_t zeros[VMI_PS_4KB] = {};
+        std::array<uint8_t, VMI_PS_4KB> page;
         std::vector<void*> access_ptrs(num_pages, nullptr);
 
         if (VMI_SUCCESS != vmi_mmap_guest(vmi, &ctx, num_pages, PROT_READ, access_ptrs.data()))
@@ -2105,8 +2107,11 @@ bool win_fileextractor::read_mem_chunks(uint64_t cr3, addr_t str, uint64_t offse
             if (write_size > VMI_PS_4KB - intra_page_offset)
                 write_size = VMI_PS_4KB - intra_page_offset;
 
-            const auto page = access_ptrs[i] ? static_cast<const uint8_t*>(access_ptrs[i]) : zeros;
-            sink(currentbyteoffset, page + intra_page_offset, write_size);
+            if (access_ptrs[i])
+                memcpy(page.data(), static_cast<const uint8_t*>(access_ptrs[i]) + intra_page_offset, write_size);
+            else
+                page.fill(0);
+            sink(currentbyteoffset, page.data(), write_size);
             // check for special offset
             if (((currentbyteoffset & 0xffffffff) ^ FILE_WRITE_TO_END_OF_FILE))
                 currentbyteoffset += write_size;
