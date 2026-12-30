@@ -249,6 +249,18 @@ public:
     }
 };
 
+// The same for a wide one (GetComputerNameW's)
+class OutputWideStringPrinter : public WideStringPrinter
+{
+public:
+    using WideStringPrinter::WideStringPrinter;
+
+    bool reads_output() const
+    {
+        return true;
+    }
+};
+
 class Binary16StringPrinter : public ArgumentPrinter
 {
 public:

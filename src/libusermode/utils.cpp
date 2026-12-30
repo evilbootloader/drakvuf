@@ -263,6 +263,10 @@ std::unique_ptr<ArgumentPrinter> make_arg_printer(
     {
         return std::make_unique<OutputAsciiPrinter>(name, config);
     }
+    else if (type == "olpwstr")
+    {
+        return std::make_unique<OutputWideStringPrinter>(name, config);
+    }
     else if (type == "psid")
     {
         return std::make_unique<SidPrinter>(name, config);

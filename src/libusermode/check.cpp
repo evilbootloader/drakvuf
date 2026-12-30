@@ -404,6 +404,8 @@ START_TEST(test_filled_structure_arguments)
     ck_assert(dynamic_cast<const PointPrinter*>(cursor.argument_printers[0].get()) != nullptr);
     auto agent = test_parse_dll_entry("urlmon.dll,ObtainUserAgentString,log,dwOption:dword,pcszUAOut:olpstr,cbSize:pulong");
     ck_assert(agent.argument_printers[1]->reads_output());
+    auto computer = test_parse_dll_entry("kernel32.dll,GetComputerNameW,log,lpBuffer:olpwstr,nSize:pulong");
+    ck_assert(computer.argument_printers[0]->reads_output() && dynamic_cast<const WideStringPrinter*>(computer.argument_printers[0].get()));
     // A SID is the caller's own, NULL as every pointer
     auto member = test_parse_dll_entry("advapi32.dll,CheckTokenMembership,log,TokenHandle:lpvoid,SidToCheck:psid,IsMember:lpvoid");
     ck_assert(!member.argument_printers[1]->reads_output());
